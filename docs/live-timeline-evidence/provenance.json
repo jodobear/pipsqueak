@@ -9,7 +9,9 @@
     "e-sdk-pairs-512/policy.json": "de98a7d60ccdb16c6d12310a3d736c17b5190ef664e7e556e5d0b12d8239fda4",
     "e-sdk-corpus/REPORT.md": "1a89dcaa2a40ec753d9aa5ac8742bde5cf2ece0dfcbcb5ddd7b08853e2fdb566",
     "e-author-global/REPORT.md": "504b629784d28365643d1a8b1813bc5186cbc58107b016448f461638a90a7c14",
-    "e-author-global/measure.json": "13a2412590bdec5e4457c307c25145d87dbfe5c1e78e679377df693d1af29acf"
+    "e-author-global/measure.json": "13a2412590bdec5e4457c307c25145d87dbfe5c1e78e679377df693d1af29acf",
+    "e-sdk-release-512/rust/src/lib.rs": "bbbf474d5dce928aeb7d5ac075b7c417c15a858c74552a5325bd8e1487ac6f2d",
+    "e-sdk-release-512/child-dist/child.mjs": "acf6ecd2879f1f533fc28d46e007456660f882ada8378921fa1eeb7fdd78a30b"
   },
   "rustRead": {
     "revision": "abca682bb9deedab0e4b907c29dbcd75ecc7df1c",

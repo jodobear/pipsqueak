@@ -5,7 +5,9 @@
     "e-sdk-pairs-512/parent-o5sQy0/time.log": "736306f90f14dfd2981d6fead31b62afc831051d1c30fb2068d7d450bb48a023",
     "author-global-host-PjK6e1/before.log": "264880028fb5578346acf956a1e47aa24f1241a99f1cc144df7134a83228e465",
     "author-global-host-PjK6e1/after.log": "e4d2bdbaebccef0eb39e9e289ffc7a58c7f2cba835829c305d77dd4e1bcdec7f",
-    "author-global-host-PjK6e1/time.log": "862738837fb60af9077d3e87336fcb3cd00f0c612ed90116e6616c5581a85fad"
+    "author-global-host-PjK6e1/time.log": "862738837fb60af9077d3e87336fcb3cd00f0c612ed90116e6616c5581a85fad",
+    "author-global-host-PjK6e1/start.log": "67a2bc861ee90b1817c71a0c9558616f9cd2400941426409f118ee81cb3eb262",
+    "author-global-host-PjK6e1/end.log": "53894ee6500fc87e247637fbe76f60addcaf5d9320b1fdf956f02c3c8ead4fc8"
   },
   "sdk": {
     "ioPressureAvg10Percent": {
@@ -74,7 +76,17 @@
       "systemSeconds": 0.32,
       "wallSeconds": 32.48,
       "maxRSSKiB": 169172
+    },
+    "timedCPU5ThrottleCounts": {
+      "core": [
+        1868,
+        1868
+      ],
+      "package": [
+        194745,
+        194783
+      ]
     }
   },
-  "scope": "Before/after host snapshots and whole-runner resource summaries. Not per-pair measurements or read-timer memory."
+  "scope": "Before/after host snapshots and whole-runner resource summaries. Not per-pair measurements or read-timer memory. Timed-interval start/end counters separate from before/after. No causal attribution."
 }

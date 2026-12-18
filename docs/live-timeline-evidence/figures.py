@@ -13,41 +13,105 @@ def load(name):
 def spread(values):
     return median(values), min(values), max(values)
 
-def verify():
-    pairs = load('sdk-pairs.json')
-    observations = load('sdk-observations.json')
-    assert len(pairs) == 12
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def number(value, label, positive=False):
+    require(type(value) in (int, float) and math.isfinite(value), f'{label} must be finite')
+    require(value > 0 if positive else value >= 0, f'{label} outside allowed range')
+    return value
+
+
+def verify(pairs=None, observations=None, reads=None):
+    pairs = load('sdk-pairs.json') if pairs is None else pairs
+    observations = load('sdk-observations.json') if observations is None else observations
+    reads = load('rust-read-batches.json') if reads is None else reads
+    expected_pairs = {(v, t, i) for v in ('dense', 'sparse')
+                      for t in ('js', 'wasm') for i in (1, 2, 3)}
+    require(isinstance(pairs, list) and len(pairs) == len(expected_pairs), 'expected 12 SDK pairs')
+    keys = [(p['view'], p['partner'], p['index']) for p in pairs]
+    require(all(type(p['index']) is int for p in pairs) and set(keys) == expected_pairs,
+            'SDK pair identities must match exact view/partner/index set')
+    expected_observations = {f'{v}/{t}/{i}/{rt}' for v, t, i in expected_pairs
+                             for rt in ('rust', 'ts')}
+    require(isinstance(observations, dict) and set(observations) == expected_observations,
+            'observation keys must match all 24 SDK runs')
+    p95_hits = rate_hits = timestamp_count = 0
     for p in pairs:
+        require(set(p['runs']) == {'rust', 'ts'}, 'each SDK pair needs both runtimes')
+        expected_order = ['rust', 'ts'] if p['index'] % 2 else ['ts', 'rust']
+        if p['partner'] == 'wasm':
+            expected_order.reverse()
+        require(p['order'] == expected_order, 'SDK pair order mismatch')
         for rt, r in p['runs'].items():
             key = f"{p['view']}/{p['partner']}/{p['index']}/{rt}"
-            lat = sorted(obs - send for send, obs in observations[key])
-            assert len(lat) == r['eligible'] == (383 if p['view'] == 'dense' else 48)
-            assert lat[math.ceil(.95 * len(lat)) - 1] == r['p95Ms']
-            assert math.isclose(1149000 / r['pacedWindowMs'], r['pacedRate'])
-        assert p['p95Ratio'] == p['runs']['ts']['p95Ms'] / p['runs']['rust']['p95Ms']
-        assert p['rateRatio'] == p['runs']['rust']['pacedRate'] / p['runs']['ts']['pacedRate']
-        assert p['p95Ratio'] < 100 and p['rateRatio'] < 100
+            samples = observations[key]
+            count = 383 if p['view'] == 'dense' else 48
+            require(isinstance(samples, list) and len(samples) == count and type(r['eligible']) is int and r['eligible'] == count,
+                    f'{key} needs all {count} eligible observations')
+            lat = []
+            for sample in samples:
+                require(isinstance(sample, list) and len(sample) == 2, 'timestamp pair shape mismatch')
+                send, obs = sample
+                number(send, 'send timestamp')
+                number(obs, 'observation timestamp')
+                lat.append(number(obs - send, 'latency'))
+            timestamp_count += len(lat)
+            lat.sort()
+            require(lat[math.ceil(.95 * len(lat)) - 1] == number(r['p95Ms'], 'p95', positive=True),
+                    f'{key} p95 mismatch')
+            window = number(r['pacedWindowMs'], 'paced window', positive=True)
+            require(math.isclose(1149000 / window, number(r['pacedRate'], 'paced rate', positive=True)),
+                    f'{key} paced rate mismatch')
+        p95_ratio = p['runs']['ts']['p95Ms'] / p['runs']['rust']['p95Ms']
+        rate_ratio = p['runs']['rust']['pacedRate'] / p['runs']['ts']['pacedRate']
+        require(number(p['p95Ratio'], 'p95 ratio') == p95_ratio, 'p95 ratio mismatch')
+        require(number(p['rateRatio'], 'rate ratio') == rate_ratio, 'paced rate ratio mismatch')
+        p95_hits += p95_ratio >= 100
+        rate_hits += rate_ratio >= 100
+    expected_sizes = {512, 8192, 65536}
+    require(isinstance(reads, list) and len(reads) == len(expected_sizes), 'expected three Rust read sizes')
+    require(all(type(r['N']) is int for r in reads) and {r['N'] for r in reads} == expected_sizes,
+            'Rust read sizes must be 512, 8192, 65536 exactly once')
+    batch_count = 0
+    for size in reads:
+        require(set(size['phases']) == {'prefill', 'final'}, 'Rust read phases must be prefill and final')
+        for phase, p in size['phases'].items():
+            raw = p['raw']
+            require(isinstance(raw, list) and len(raw) == 7, 'expected seven read batches per phase')
+            require(all(type(x['pair']) is int for x in raw) and {x['pair'] for x in raw} == set(range(7)),
+                    'read batch indices must be 0..6 exactly once')
+            ratios = []
+            for x in raw:
+                require(type(x['rounds']) is int and x['rounds'] == 300, 'expected 300 rounds per read batch')
+                require(x['first'] == ('author' if x['pair'] % 2 == 0 else 'global'), 'read batch order mismatch')
+                ratios.append(number(x['global_ns'], 'global ns', positive=True) /
+                              number(x['author_ns'], 'author ns', positive=True))
+            require(median(ratios) == number(p['medianRatio'], 'read ratio'), 'read median ratio mismatch')
+            batch_count += len(raw)
+    reads = sorted(reads, key=lambda size: size['N'])
+    # Print results only after every input passes validation.
     for view in ['dense', 'sparse']:
         for partner in ['js', 'wasm']:
             rows = [p for p in pairs if p['view'] == view and p['partner'] == partner]
             print(view, partner, 'p95 TS/Rust median/min/max', spread([p['p95Ratio'] for p in rows]),
                   'paced Rust/TS', spread([p['rateRatio'] for p in rows]))
-    reads = load('rust-read-batches.json')
     for size in reads:
         for phase, p in size['phases'].items():
-            raw = p['raw']
-            assert len(raw) == 7 and all(x['rounds'] == 300 for x in raw)
-            ratios = [x['global_ns'] / x['author_ns'] for x in raw]
-            assert median(ratios) == p['medianRatio']
+            ratios = [x['global_ns'] / x['author_ns'] for x in p['raw']]
             print(size['N'], phase, 'global/author median/min/max', spread(ratios))
-    print('SDK: 0/12 hit 100x for p95; 0/12 for paced rate. 42 Rust read batches verified.')
+    print(f'SDK: {p95_hits}/{len(pairs)} hit 100x for p95; {rate_hits}/{len(pairs)} for paced rate. '
+          f'{batch_count} Rust read batches verified. {timestamp_count} timestamp pairs checked.')
     return pairs, reads
+
 
 def render(pairs, reads):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
-    from matplotlib.ticker import LogLocator, FuncFormatter
+    from matplotlib.ticker import FuncFormatter
     plt.rcParams.update({'font.family': 'DejaVu Sans', 'font.size': 12,
                          'axes.spines.top': False, 'axes.spines.right': False,
                          'figure.facecolor': 'white', 'axes.facecolor': 'white',
@@ -75,7 +139,8 @@ def render(pairs, reads):
     ax.legend(loc='upper center', bbox_to_anchor=(.5, 1.16), ncol=2, frameon=False)
     fig.suptitle('512-event SDK adapters', fontsize=18, x=.12, ha='left', y=.98, weight='bold')
     fig.text(.12,.89,'Dots: median of 3 runs; whiskers: observed min–max', fontsize=11)
-    fig.text(.12,.04,'Right labels: median paired TS/Rust p95 ratio. 0/12 hit 100x.\nConditional post hoc identity correction; native batching/output included.',fontsize=10)
+    hits = sum(p['p95Ratio'] >= 100 for p in pairs)
+    fig.text(.12,.04,f'Right labels: median paired TS/Rust p95 ratio. {hits}/{len(pairs)} hit 100x.\nConditional post hoc identity correction; native batching/output included.',fontsize=10)
     fig.subplots_adjust(left=.19,right=.96,top=.80,bottom=.22)
     fig.savefig(HERE/'sdk-p95.png',dpi=200);plt.close(fig)
     fig, axes = plt.subplots(1,2,figsize=(9,5.8),dpi=200)
