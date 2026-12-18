@@ -1,0 +1,404 @@
+[
+  {
+    "N": 512,
+    "verified_deliveries": 1278,
+    "phases": {
+      "prefill": {
+        "checkpoint": {
+          "author_visits": 16,
+          "global_visits": 128,
+          "name": "prefill",
+          "retained": 128,
+          "revision": 128,
+          "selected": 16,
+          "visible": 16,
+          "wrong_filter_after_limit_count": 6
+        },
+        "raw": [
+          {
+            "author_ns": 124839,
+            "first": "author",
+            "global_ns": 392753,
+            "pair": 0,
+            "rounds": 300
+          },
+          {
+            "author_ns": 124915,
+            "first": "global",
+            "global_ns": 382417,
+            "pair": 1,
+            "rounds": 300
+          },
+          {
+            "author_ns": 124592,
+            "first": "author",
+            "global_ns": 385201,
+            "pair": 2,
+            "rounds": 300
+          },
+          {
+            "author_ns": 124556,
+            "first": "global",
+            "global_ns": 384203,
+            "pair": 3,
+            "rounds": 300
+          },
+          {
+            "author_ns": 124084,
+            "first": "author",
+            "global_ns": 385105,
+            "pair": 4,
+            "rounds": 300
+          },
+          {
+            "author_ns": 124847,
+            "first": "global",
+            "global_ns": 385531,
+            "pair": 5,
+            "rounds": 300
+          },
+          {
+            "author_ns": 166138,
+            "first": "author",
+            "global_ns": 388903,
+            "pair": 6,
+            "rounds": 300
+          }
+        ],
+        "medianRatio": 3.0880277459610563
+      },
+      "final": {
+        "checkpoint": {
+          "author_visits": 50,
+          "global_visits": 399,
+          "name": "burst-24",
+          "retained": 512,
+          "revision": 895,
+          "selected": 64,
+          "visible": 50,
+          "wrong_filter_after_limit_count": 6
+        },
+        "raw": [
+          {
+            "author_ns": 344889,
+            "first": "author",
+            "global_ns": 1400071,
+            "pair": 0,
+            "rounds": 300
+          },
+          {
+            "author_ns": 343305,
+            "first": "global",
+            "global_ns": 1410175,
+            "pair": 1,
+            "rounds": 300
+          },
+          {
+            "author_ns": 342301,
+            "first": "author",
+            "global_ns": 1401460,
+            "pair": 2,
+            "rounds": 300
+          },
+          {
+            "author_ns": 342125,
+            "first": "global",
+            "global_ns": 1441380,
+            "pair": 3,
+            "rounds": 300
+          },
+          {
+            "author_ns": 343250,
+            "first": "author",
+            "global_ns": 1413082,
+            "pair": 4,
+            "rounds": 300
+          },
+          {
+            "author_ns": 348030,
+            "first": "global",
+            "global_ns": 1428511,
+            "pair": 5,
+            "rounds": 300
+          },
+          {
+            "author_ns": 347069,
+            "first": "author",
+            "global_ns": 1413139,
+            "pair": 6,
+            "rounds": 300
+          }
+        ],
+        "medianRatio": 4.104562825043818
+      }
+    }
+  },
+  {
+    "N": 8192,
+    "verified_deliveries": 24318,
+    "phases": {
+      "prefill": {
+        "checkpoint": {
+          "author_visits": 16,
+          "global_visits": 7808,
+          "name": "prefill",
+          "retained": 7808,
+          "revision": 15488,
+          "selected": 16,
+          "visible": 16,
+          "wrong_filter_after_limit_count": 6
+        },
+        "raw": [
+          {
+            "author_ns": 144632,
+            "first": "author",
+            "global_ns": 43232032,
+            "pair": 0,
+            "rounds": 300
+          },
+          {
+            "author_ns": 140283,
+            "first": "global",
+            "global_ns": 43313353,
+            "pair": 1,
+            "rounds": 300
+          },
+          {
+            "author_ns": 131969,
+            "first": "author",
+            "global_ns": 43388044,
+            "pair": 2,
+            "rounds": 300
+          },
+          {
+            "author_ns": 141980,
+            "first": "global",
+            "global_ns": 43188339,
+            "pair": 3,
+            "rounds": 300
+          },
+          {
+            "author_ns": 139444,
+            "first": "author",
+            "global_ns": 43473332,
+            "pair": 4,
+            "rounds": 300
+          },
+          {
+            "author_ns": 151127,
+            "first": "global",
+            "global_ns": 43043072,
+            "pair": 5,
+            "rounds": 300
+          },
+          {
+            "author_ns": 135555,
+            "first": "author",
+            "global_ns": 43119285,
+            "pair": 6,
+            "rounds": 300
+          }
+        ],
+        "medianRatio": 308.75696271109115
+      },
+      "final": {
+        "checkpoint": {
+          "author_visits": 50,
+          "global_visits": 399,
+          "name": "burst-24",
+          "retained": 8192,
+          "revision": 16255,
+          "selected": 64,
+          "visible": 50,
+          "wrong_filter_after_limit_count": 6
+        },
+        "raw": [
+          {
+            "author_ns": 368677,
+            "first": "author",
+            "global_ns": 1448148,
+            "pair": 0,
+            "rounds": 300
+          },
+          {
+            "author_ns": 367243,
+            "first": "global",
+            "global_ns": 1451660,
+            "pair": 1,
+            "rounds": 300
+          },
+          {
+            "author_ns": 371530,
+            "first": "author",
+            "global_ns": 1445990,
+            "pair": 2,
+            "rounds": 300
+          },
+          {
+            "author_ns": 358234,
+            "first": "global",
+            "global_ns": 1447061,
+            "pair": 3,
+            "rounds": 300
+          },
+          {
+            "author_ns": 359948,
+            "first": "author",
+            "global_ns": 1449344,
+            "pair": 4,
+            "rounds": 300
+          },
+          {
+            "author_ns": 359184,
+            "first": "global",
+            "global_ns": 1452024,
+            "pair": 5,
+            "rounds": 300
+          },
+          {
+            "author_ns": 356381,
+            "first": "author",
+            "global_ns": 1457929,
+            "pair": 6,
+            "rounds": 300
+          }
+        ],
+        "medianRatio": 4.026537166479603
+      }
+    }
+  },
+  {
+    "N": 65536,
+    "verified_deliveries": 196350,
+    "phases": {
+      "prefill": {
+        "checkpoint": {
+          "author_visits": 16,
+          "global_visits": 65152,
+          "name": "prefill",
+          "retained": 65152,
+          "revision": 130176,
+          "selected": 16,
+          "visible": 16,
+          "wrong_filter_after_limit_count": 6
+        },
+        "raw": [
+          {
+            "author_ns": 143796,
+            "first": "author",
+            "global_ns": 1250547534,
+            "pair": 0,
+            "rounds": 300
+          },
+          {
+            "author_ns": 148412,
+            "first": "global",
+            "global_ns": 1258412150,
+            "pair": 1,
+            "rounds": 300
+          },
+          {
+            "author_ns": 135727,
+            "first": "author",
+            "global_ns": 1239752791,
+            "pair": 2,
+            "rounds": 300
+          },
+          {
+            "author_ns": 149387,
+            "first": "global",
+            "global_ns": 1243572586,
+            "pair": 3,
+            "rounds": 300
+          },
+          {
+            "author_ns": 142268,
+            "first": "author",
+            "global_ns": 1251204441,
+            "pair": 4,
+            "rounds": 300
+          },
+          {
+            "author_ns": 142624,
+            "first": "global",
+            "global_ns": 1249969881,
+            "pair": 5,
+            "rounds": 300
+          },
+          {
+            "author_ns": 136435,
+            "first": "author",
+            "global_ns": 1249150604,
+            "pair": 6,
+            "rounds": 300
+          }
+        ],
+        "medianRatio": 8764.092165413955
+      },
+      "final": {
+        "checkpoint": {
+          "author_visits": 50,
+          "global_visits": 399,
+          "name": "burst-24",
+          "retained": 65536,
+          "revision": 130943,
+          "selected": 64,
+          "visible": 50,
+          "wrong_filter_after_limit_count": 6
+        },
+        "raw": [
+          {
+            "author_ns": 379771,
+            "first": "author",
+            "global_ns": 1408252,
+            "pair": 0,
+            "rounds": 300
+          },
+          {
+            "author_ns": 379589,
+            "first": "global",
+            "global_ns": 1408978,
+            "pair": 1,
+            "rounds": 300
+          },
+          {
+            "author_ns": 378963,
+            "first": "author",
+            "global_ns": 1415917,
+            "pair": 2,
+            "rounds": 300
+          },
+          {
+            "author_ns": 377193,
+            "first": "global",
+            "global_ns": 1438252,
+            "pair": 3,
+            "rounds": 300
+          },
+          {
+            "author_ns": 378146,
+            "first": "author",
+            "global_ns": 1425278,
+            "pair": 4,
+            "rounds": 300
+          },
+          {
+            "author_ns": 378990,
+            "first": "global",
+            "global_ns": 1436290,
+            "pair": 5,
+            "rounds": 300
+          },
+          {
+            "author_ns": 376637,
+            "first": "author",
+            "global_ns": 1441284,
+            "pair": 6,
+            "rounds": 300
+          }
+        ],
+        "medianRatio": 3.76912092154882
+      }
+    }
+  }
+]
