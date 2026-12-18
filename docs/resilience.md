@@ -26,12 +26,13 @@ capacity/eviction still applies; views are not separate authorization domains.
 
 Enter `close-secondary` plus newline. Runtime drops pending admission, live
 lease and local observer before one `secondary-closed` acknowledgement. Repeated
-close is inert, including when no secondary was configured. After acknowledgement,
-no secondary snapshots/status/errors follow. Committed rows stay in store.
+close is inert. Without configured secondary view, close emits no acknowledgement
+or secondary output. After acknowledgement, no secondary snapshots/status/errors follow. Committed rows stay in store.
 Acknowledgement proves local cancellation, not remote receipt. SDK sends CLOSE
 for admitted live demand; primary follow continues on same socket after EOSE.
-`stop` or stdin EOF still stops whole runtime. An immediate stop may supersede
-queued close acknowledgement.
+`stop` or stdin EOF still stops whole runtime. Ready stop/EOF takes precedence
+over pending close acknowledgement. CLI consumes one close signal; repeated lines
+cannot queue notifications, including through regular-file stdin.
 
 `--reconnect-attempts N` accepts 0..=3; default 0. Each configured primary-author
 live source gets independent lifetime budget. EOSE never resets budget. Retry
@@ -122,6 +123,9 @@ Output still requires draining stdout. SDK can coalesce intermediate reports
 and snapshots. Tests inject stale operation IDs over current socket; they do not
 establish arbitrary OS scheduling behavior. No SDK change or workaround used.
 
-Existing library `run` remains available. `run_with_commands` adds unbounded
-receiver of unit close-secondary notifications; stop future retains whole-client
-shutdown. Dropping command sender alone does not stop runtime.
+Existing library `run` remains available. `run_with_commands` accepts
+`tokio::sync::oneshot::Receiver<()>` for one close-secondary signal. Callers use
+`tokio::sync::oneshot::channel()` and consume sender with `send(())`. Stop future
+retains whole-client shutdown. Dropping sender alone does not close secondary or
+stop runtime. Receiver disables polling after send or sender drop; absent view
+never polls close signal.
