@@ -477,6 +477,26 @@ mod tests {
             .is_err()
         );
     }
+    #[test]
+    fn debug_omission_counts_utf8_before_escaping_and_keeps_small_rows_exact() {
+        for detail in ["x".repeat(8192), "é\n\"\\\u{0001}".repeat(400)] {
+            let original = serde_json::json!({"type":"error","operation":"live","relay":"ws://127.0.0.1:1","end":"closed","detail":detail});
+            let rows = records(original.clone(), BUFFER_BYTES).unwrap();
+            assert_eq!(rows.len(), 1);
+            let mut value: Value = serde_json::from_slice(&rows[0]).unwrap();
+            assert_eq!(value["detail_bytes"], detail.len());
+            assert_eq!(value["detail_omitted"], true);
+            assert_eq!(value["detail"], "");
+            value.as_object_mut().unwrap().remove("detail_bytes");
+            value.as_object_mut().unwrap().remove("detail_omitted");
+            value["detail"] = detail.into();
+            assert_eq!(value, original);
+        }
+        let value = serde_json::json!({"type":"error","detail":"small\n\"é"});
+        let mut expected = serde_json::to_vec(&value).unwrap();
+        expected.push(b'\n');
+        assert_eq!(records(value, BUFFER_BYTES).unwrap(), vec![expected]);
+    }
     fn large_history() -> Value {
         let work = serde_json::json!({"second":100,"primary_relay":"ws://127.0.0.1:12345","repair_relay":null,"resolved":false,"pending":{"authors":["a".repeat(64)],"kinds":[1],"limit":1,"since":100,"until":100},"status":"unauthorized"});
         serde_json::json!({"type":"history-end","end":"budget","requests":32,"request_budget":32,"relay":"ws://127.0.0.1:12345","counters":{},"counters_complete":true,"primary_pending":null,"unresolved_repairs":vec![work;16],"complete":false})
