@@ -644,7 +644,15 @@ async fn history_caps_ties_and_explicit_second_source_repair() {
 
 #[tokio::test]
 async fn history_budget_timeout_malformed_and_stop_preserve_pending() {
-    for mode in ["budget", "timeout", "deadline", "malformed", "stop", "eof"] {
+    for mode in [
+        "budget",
+        "timeout",
+        "deadline",
+        "malformed",
+        "malformed-final",
+        "stop",
+        "eof",
+    ] {
         let (author, rows) = signed_notes(2);
         let (listener, url) = listener().await;
         let stall = matches!(mode, "timeout" | "deadline" | "stop" | "eof");
@@ -653,7 +661,7 @@ async fn history_budget_timeout_malformed_and_stop_preserve_pending() {
             rows,
             vec![1],
             stall,
-            mode == "malformed",
+            matches!(mode, "malformed" | "malformed-final"),
             true,
         ));
         let cache = Cache::new("");
@@ -661,7 +669,11 @@ async fn history_budget_timeout_malformed_and_stop_preserve_pending() {
             &cache,
             &[url],
             &author,
-            if mode == "budget" { 1 } else { 8 },
+            if matches!(mode, "budget" | "malformed-final") {
+                1
+            } else {
+                8
+            },
             if mode == "deadline" { 100 } else { 2000 },
         );
         let mut app = App::start(&input);
@@ -727,7 +739,7 @@ async fn history_budget_timeout_malformed_and_stop_preserve_pending() {
                 assert_eq!(page["counters_known"], false);
             }
         }
-        if mode == "malformed" {
+        if matches!(mode, "malformed" | "malformed-final") {
             assert_eq!(page["undecodable"], 1);
         }
         if mode == "timeout" {
