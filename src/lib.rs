@@ -1,4 +1,5 @@
 //! Headless feed runtime. The SDK owns verification, ordering, and network reads.
+mod output;
 use applecider::{
     Filter,
     client::{FetchEnd, RelayFetch},
@@ -9,6 +10,7 @@ use applecider::{
     streams::Capacity,
 };
 use futures::{StreamExt, stream::FuturesUnordered};
+pub use output::run_stdout;
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
@@ -273,6 +275,7 @@ fn emit_report<E: std::fmt::Debug>(
 
 /// Drive a selected feed until the supplied stop future resolves.
 /// Output writes are flushed; callers should provide a promptly draining writer.
+/// A blocked synchronous write/flush cannot be interrupted by the stop future.
 pub async fn run(
     config: Config,
     store: EventStore,
@@ -284,13 +287,26 @@ pub async fn run(
 }
 
 /// Run with one close-secondary signal. Sender drop alone does not close or stop.
+/// As with [`run`], synchronous writers must drain promptly.
 pub async fn run_with_commands(
     config: Config,
     store: EventStore,
     out: &mut impl Write,
     stop: impl Future<Output = Result<()>>,
-    mut close_secondary: tokio::sync::oneshot::Receiver<()>,
+    close_secondary: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<()> {
+    run_inner(config, store, out, stop, close_secondary, async { Ok(()) }).await
+}
+
+async fn run_inner(
+    config: Config,
+    store: EventStore,
+    out: &mut impl Write,
+    stop: impl Future<Output = Result<()>>,
+    mut close_secondary: tokio::sync::oneshot::Receiver<()>,
+    cache_ready: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    tokio::pin!(stop);
     let size = Capacity::new(50)?;
     let filter = config.filter(1, 50);
     let mut last_ids = ids(&store.timeline(&filter, size));
@@ -313,6 +329,12 @@ pub async fn run_with_commands(
             out,
             json!({"type":"secondary-snapshot","phase":"cache","ids":secondary_ids}),
         )?;
+    }
+    // CLI must physically flush both cache records before contacting any relay.
+    tokio::select! {
+        biased;
+        result = &mut stop => { result?; return emit(out, json!({"type":"stopped"})); }
+        result = cache_ready => result?,
     }
     let (pool, network) = WebSocketPool::new(WebSocketRelayFactory, Default::default())?;
     let relays = config
@@ -362,7 +384,6 @@ pub async fn run_with_commands(
         }
     });
     let mut live = FuturesUnordered::new();
-    tokio::pin!(stop);
     let outcome: Result<()> = async {
         loop {
             tokio::select! {
