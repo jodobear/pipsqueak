@@ -644,7 +644,15 @@ async fn history_caps_ties_and_explicit_second_source_repair() {
 
 #[tokio::test]
 async fn history_budget_timeout_malformed_and_stop_preserve_pending() {
-    for mode in ["budget", "timeout", "deadline", "malformed", "stop", "eof"] {
+    for mode in [
+        "budget",
+        "timeout",
+        "deadline",
+        "malformed",
+        "malformed-final",
+        "stop",
+        "eof",
+    ] {
         let (author, rows) = signed_notes(2);
         let (listener, url) = listener().await;
         let stall = matches!(mode, "timeout" | "deadline" | "stop" | "eof");
@@ -653,7 +661,7 @@ async fn history_budget_timeout_malformed_and_stop_preserve_pending() {
             rows,
             vec![1],
             stall,
-            mode == "malformed",
+            matches!(mode, "malformed" | "malformed-final"),
             true,
         ));
         let cache = Cache::new("");
@@ -661,7 +669,11 @@ async fn history_budget_timeout_malformed_and_stop_preserve_pending() {
             &cache,
             &[url],
             &author,
-            if mode == "budget" { 1 } else { 8 },
+            if matches!(mode, "budget" | "malformed-final") {
+                1
+            } else {
+                8
+            },
             if mode == "deadline" { 100 } else { 2000 },
         );
         let mut app = App::start(&input);
@@ -678,9 +690,17 @@ async fn history_budget_timeout_malformed_and_stop_preserve_pending() {
         } else {
             loop {
                 let r = app.next().await;
-                let end = r["type"] == "history-end";
                 records.push(r);
-                if end {
+                // History reports and observations use independent channels. Wait
+                // for each positive control before asking runtime to stop.
+                let ended = records.iter().any(|r| r["type"] == "history-end");
+                let observed = records
+                    .iter()
+                    .any(|r| r["type"] == "snapshot" && r["phase"] == "live");
+                let profile = records
+                    .iter()
+                    .any(|r| r["type"] == "profile" && r["end"] == "eose");
+                if ended && observed && profile {
                     break;
                 }
             }
@@ -719,7 +739,8 @@ async fn history_budget_timeout_malformed_and_stop_preserve_pending() {
                 assert_eq!(page["counters_known"], false);
             }
         }
-        if mode == "malformed" {
+        if matches!(mode, "malformed" | "malformed-final") {
+            assert_eq!(end["end"], "interrupted", "{mode}: {end}");
             assert_eq!(page["undecodable"], 1);
         }
         if mode == "timeout" {
@@ -914,4 +935,623 @@ async fn repair_budget_and_timeout_leave_primary_and_second_unresolved() {
             usize::from(budget != 2)
         );
     }
+}
+
+#[test]
+fn resilience_options_validate_before_network() {
+    let cache = Cache::new("");
+    let base = args(&cache, &["ws://127.0.0.1:12345".into()], 100);
+    let (secondary, _) = signed_notes(0);
+    for extra in [
+        vec!["--reconnect-attempts", "0"],
+        vec!["--reconnect-attempts", "3"],
+        vec!["--secondary-author", &secondary],
+    ] {
+        let mut input = base.clone();
+        input.extend(extra.into_iter().map(str::to_owned));
+        assert!(Config::parse(input).is_ok());
+    }
+    for extra in [
+        vec!["--reconnect-attempts", "4"],
+        vec!["--reconnect-attempts", "-1"],
+        vec!["--secondary-author", AUTHOR],
+        vec!["--secondary-author", "bad"],
+        vec!["--reconnect-attempts", "1", "--reconnect-attempts", "2"],
+    ] {
+        let mut input = base.clone();
+        input.extend(extra.into_iter().map(str::to_owned));
+        assert!(Config::parse(input).is_err());
+    }
+}
+
+#[tokio::test]
+async fn secondary_close_keeps_primary_socket_and_rejects_stale_replies() {
+    let (secondary, notes) = signed_notes(2);
+    let (listener, url) = listener().await;
+    let secondary_filter = secondary.clone();
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        let (mut primary, mut other) = (Value::Null, Value::Null);
+        let mut closed_tx = Some(closed_tx);
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let r: Value = serde_json::from_str(&text).unwrap();
+            if r[0] == "REQ" {
+                if r[2]["authors"] == json!([secondary_filter]) {
+                    assert_eq!(
+                        r[2],
+                        json!({"authors":[secondary_filter],"kinds":[1],"limit":50})
+                    );
+                    other = r[1].clone();
+                    ws.send(Message::Text(
+                        json!(["EVENT", other, notes[0]]).to_string().into(),
+                    ))
+                    .await
+                    .unwrap();
+                } else if r[2]["kinds"] == json!([1]) {
+                    primary = r[1].clone();
+                }
+                ws.send(Message::Text(json!(["EOSE", r[1]]).to_string().into()))
+                    .await
+                    .unwrap();
+            } else if r[0] == "CLOSE" && r[1] == other {
+                assert!(!primary.is_null());
+                ws.send(Message::Text(
+                    json!(["EVENT", other, notes[1]]).to_string().into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(
+                    json!(["CLOSED", other, "blocked: stale"])
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let event: Value = serde_json::from_str(NOTE).unwrap();
+                ws.send(Message::Text(
+                    json!(["EVENT", primary, event]).to_string().into(),
+                ))
+                .await
+                .unwrap();
+                closed_tx.take().unwrap().send(()).unwrap();
+            }
+        }
+    });
+    let (other_listener, other_url) = crate::listener().await;
+    let other_task = tokio::spawn(async move { relay(other_listener, "eose", false).await });
+    let cache = Cache::new("");
+    let primary_url = url.clone();
+    let mut input = args(&cache, &[url, other_url], 1000);
+    input.extend(["--secondary-author".into(), secondary]);
+    let mut app = App::start(&input);
+    let (mut secondary_visible, mut primary_eose) = (false, false);
+    while !secondary_visible || !primary_eose {
+        let r = app.next().await;
+        secondary_visible |=
+            r["type"] == "secondary-snapshot" && r["ids"].as_array().unwrap().len() == 1;
+        primary_eose |= r["type"] == "live" && r["relay"] == primary_url && r["end"] == "eose";
+    }
+    app.input
+        .as_mut()
+        .unwrap()
+        .write_all("close-secondary\n".repeat(4096).as_bytes())
+        .await
+        .unwrap();
+    let mut ack = false;
+    loop {
+        let r = app.next().await;
+        if r["type"] == "secondary-closed" {
+            assert!(!ack, "only one acknowledgement");
+            ack = true;
+        }
+        if ack {
+            assert_ne!(r["type"], "secondary-snapshot");
+            assert_ne!(r["type"], "secondary-live");
+        }
+        if r["type"] == "snapshot" && r["ids"] == json!([ID]) {
+            break;
+        }
+    }
+    assert!(ack);
+    timeout(Duration::from_secs(2), closed_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    for r in app.finish(true).await {
+        assert_ne!(r["type"], "secondary-closed");
+        assert_ne!(r["operation"], "secondary-live");
+        assert_ne!(r["type"], "secondary-snapshot");
+        assert_ne!(r["type"], "secondary-live");
+    }
+    task.await.unwrap();
+    other_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn reconnect_replays_selector_ties_and_rejects_retired_operation() {
+    let (author, rows) = signed_notes(4);
+    let expected_rows = rows.clone();
+    let (listener, url) = listener().await;
+    let task = tokio::spawn(async move {
+        let mut original = Value::Null;
+        let mut retired = Value::Null;
+        for generation in 0..2 {
+            let (stream, _) = timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let r: Value = serde_json::from_str(&text).unwrap();
+                if r[0] != "REQ" {
+                    continue;
+                }
+                if r[2]["kinds"] == json!([0]) {
+                    assert_eq!(generation, 0, "profile must not retry");
+                    ws.send(Message::Text(json!(["EOSE", r[1]]).to_string().into()))
+                        .await
+                        .unwrap();
+                    continue;
+                }
+                if generation == 0 {
+                    original = r[2].clone();
+                    retired = r[1].clone();
+                } else {
+                    assert_eq!(r[2], original);
+                    assert_ne!(r[1], retired);
+                    ws.send(Message::Text(
+                        json!(["EVENT", retired, rows[2]]).to_string().into(),
+                    ))
+                    .await
+                    .unwrap();
+                    ws.send(Message::Text(
+                        json!(["CLOSED", retired, "blocked: stale"])
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                }
+                ws.send(Message::Text(
+                    json!(["EVENT", r[1], rows[0]]).to_string().into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(json!(["EOSE", r[1]]).to_string().into()))
+                    .await
+                    .unwrap();
+                if generation == 0 {
+                    break;
+                }
+                ws.send(Message::Text(
+                    json!(["EVENT", r[1], rows[1]]).to_string().into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(
+                    json!(["EVENT", r[1], rows[1]]).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            }
+        }
+        assert!(
+            timeout(Duration::from_millis(200), listener.accept())
+                .await
+                .is_err()
+        );
+    });
+    let (sibling_listener, sibling_url) = crate::listener().await;
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let mut release = Some(release);
+    let sibling_note = expected_rows[3].clone();
+    let sibling_task = tokio::spawn(async move {
+        let (stream, _) = sibling_listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        let mut live_id = Value::Null;
+        let mut requests = 0;
+        while requests < 2 {
+            if let Some(Ok(Message::Text(text))) = ws.next().await {
+                let r: Value = serde_json::from_str(&text).unwrap();
+                if r[0] != "REQ" {
+                    continue;
+                }
+                requests += 1;
+                if r[2]["kinds"] == json!([1]) {
+                    live_id = r[1].clone();
+                }
+                ws.send(Message::Text(json!(["EOSE", r[1]]).to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        }
+        wait.await.unwrap();
+        ws.send(Message::Text(
+            json!(["EVENT", live_id, sibling_note]).to_string().into(),
+        ))
+        .await
+        .unwrap();
+        while let Some(Ok(_)) = ws.next().await {}
+        assert!(
+            timeout(Duration::from_millis(200), sibling_listener.accept())
+                .await
+                .is_err()
+        );
+    });
+    let cache = Cache::new("");
+    let mut input = args(&cache, &[url, sibling_url], 1000);
+    input[3] = author;
+    input.extend(["--reconnect-attempts".into(), "1".into()]);
+    let mut app = App::start(&input);
+    let mut expected: Vec<_> = [0, 1, 3]
+        .into_iter()
+        .map(|i| expected_rows[i]["id"].clone())
+        .collect();
+    expected.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    let mut retried = false;
+    loop {
+        let r = app.next().await;
+        if r["type"] == "live-retry" {
+            retried = true;
+            release.take().unwrap().send(()).unwrap();
+            assert_eq!(r["attempt"], 1);
+            assert_eq!(r["coverage"], "unresolved");
+        }
+        if r["type"] == "snapshot" && r["ids"] == json!(expected) {
+            break;
+        }
+    }
+    assert!(retried);
+    for r in app.finish(true).await {
+        if r["type"] == "snapshot" {
+            assert_eq!(r["ids"], json!(expected));
+        }
+    }
+    task.await.unwrap();
+    sibling_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn retries_lifetime_cap_closed_default_and_stop_in_backoff() {
+    for mode in [
+        "cap",
+        "closed",
+        "unprefixed",
+        "policy",
+        "default",
+        "stop",
+        "eof",
+    ] {
+        let (listener, url) = listener().await;
+        let connections = if mode == "cap" { 3 } else { 1 };
+        let task = tokio::spawn(async move {
+            for _ in 0..connections {
+                let (stream, _) = timeout(Duration::from_secs(2), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut ws = accept_async(stream).await.unwrap();
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let r: Value = serde_json::from_str(&text).unwrap();
+                    if r[0] != "REQ" {
+                        continue;
+                    }
+                    ws.send(Message::Text(json!(["EOSE", r[1]]).to_string().into()))
+                        .await
+                        .unwrap();
+                    if r[2]["kinds"] == json!([1]) {
+                        if mode == "closed" || mode == "unprefixed" {
+                            let reason = if mode == "closed" {
+                                "blocked: local policy"
+                            } else {
+                                "finished"
+                            };
+                            ws.send(Message::Text(
+                                json!(["CLOSED", r[1], reason]).to_string().into(),
+                            ))
+                            .await
+                            .unwrap();
+                            while let Some(Ok(message)) = ws.next().await {
+                                if let Message::Text(text) = message {
+                                    let next: Value = serde_json::from_str(&text).unwrap();
+                                    assert!(
+                                        !(next[0] == "CLOSE" && next[1] == r[1]),
+                                        "terminal CLOSED needs no redundant CLOSE"
+                                    );
+                                }
+                            }
+                        } else if mode == "policy" {
+                            ws.send(Message::Close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                                code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
+                                reason: "local policy".into(),
+                            }))).await.unwrap();
+                        }
+                        break;
+                    }
+                }
+            }
+            assert!(
+                timeout(Duration::from_millis(500), listener.accept())
+                    .await
+                    .is_err(),
+                "unexpected reconnect: {mode}"
+            );
+        });
+        let cache = Cache::new("");
+        let mut input = args(&cache, &[url], 1000);
+        if mode != "default" {
+            input.extend(["--reconnect-attempts".into(), "2".into()]);
+        }
+        let mut app = App::start(&input);
+        let mut retries = 0;
+        loop {
+            let r = app.next().await;
+            if r["type"] == "live-retry" {
+                retries += 1;
+            }
+            let done = match mode {
+                "cap" | "default" => r["type"] == "live-exhausted",
+                "closed" | "unprefixed" | "policy" => r["type"] == "live-ended",
+                _ => r["type"] == "live-retry",
+            };
+            if done {
+                break;
+            }
+        }
+        assert_eq!(
+            retries,
+            match mode {
+                "cap" => 2,
+                "stop" | "eof" => 1,
+                _ => 0,
+            }
+        );
+        app.finish(mode != "eof").await;
+        task.await.unwrap();
+    }
+}
+
+#[test]
+fn secondary_cache_rows_share_store_keep_exact_separate_views() {
+    let (secondary, rows) = signed_notes(1);
+    let cache = Cache::new(&format!("{NOTE}{}\n", rows[0]));
+    let mut input = args(&cache, &["ws://127.0.0.1:12345".into()], 100);
+    input.extend(["--secondary-author".into(), secondary.clone()]);
+    let store = load_cache(&Config::parse(input).unwrap()).unwrap();
+    assert_eq!(store.len(), 2);
+    for (author, expected) in [
+        (AUTHOR.to_owned(), json!([ID])),
+        (secondary, json!([rows[0]["id"]])),
+    ] {
+        let filter = applecider::Filter {
+            authors: Some(vec![author]),
+            kinds: Some(vec![1]),
+            limit: Some(50),
+            ..Default::default()
+        };
+        let page = store.timeline(&filter, applecider::streams::Capacity::new(50).unwrap());
+        let ids: Vec<_> = page
+            .events
+            .iter()
+            .map(|e| e.as_event().id.clone())
+            .collect();
+        assert_eq!(json!(ids), expected);
+    }
+}
+
+#[tokio::test]
+async fn close_secondary_before_admission_is_local_and_idempotent() {
+    let (secondary, _) = signed_notes(0);
+    let (listener, url) = listener().await;
+    let (ready, stop) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        let mut ready = Some(ready);
+        let mut requests = 0;
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let r: Value = serde_json::from_str(&text).unwrap();
+            if r[0] == "REQ" {
+                assert_eq!(r[2]["authors"], json!([AUTHOR]));
+                requests += 1;
+                if requests == 2 {
+                    ready.take().unwrap().send(()).unwrap();
+                }
+            }
+        }
+        assert_eq!(requests, 2);
+    });
+    let cache = Cache::new("");
+    let mut input = args(&cache, &[url], 1000);
+    input.extend(["--secondary-author".into(), secondary]);
+    let config = Config::parse(input).unwrap();
+    let store = load_cache(&config).unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tx.send(()).unwrap();
+    let mut output = Vec::new();
+    timeout(
+        Duration::from_secs(3),
+        applecider_timeline::run_with_commands(
+            config,
+            store,
+            &mut output,
+            async {
+                stop.await?;
+                Ok(())
+            },
+            rx,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let records: Vec<Value> = String::from_utf8(output)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let index = records
+        .iter()
+        .position(|r| r["type"] == "secondary-closed")
+        .unwrap();
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r["type"] == "secondary-closed")
+            .count(),
+        1
+    );
+    assert!(
+        records[index + 1..]
+            .iter()
+            .all(|r| !r["type"].as_str().unwrap().starts_with("secondary-"))
+    );
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn sender_drop_and_absent_secondary_do_not_ack_or_stop() {
+    for (configured, send) in [(true, false), (false, false), (false, true)] {
+        let (secondary, _) = signed_notes(0);
+        let (listener, url) = listener().await;
+        let (ready, stop) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let mut ready = Some(ready);
+            let expected = if configured { 3 } else { 2 };
+            let mut requests = 0;
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let r: Value = serde_json::from_str(&text).unwrap();
+                if r[0] == "REQ" {
+                    requests += 1;
+                    ws.send(Message::Text(json!(["EOSE", r[1]]).to_string().into()))
+                        .await
+                        .unwrap();
+                    if requests == expected {
+                        ready.take().unwrap().send(()).unwrap();
+                    }
+                }
+            }
+            assert_eq!(requests, expected);
+        });
+        let cache = Cache::new("");
+        let mut input = args(&cache, &[url], 1000);
+        if configured {
+            input.extend(["--secondary-author".into(), secondary]);
+        }
+        let config = Config::parse(input).unwrap();
+        let store = load_cache(&config).unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if send {
+            tx.send(()).unwrap();
+        } else {
+            drop(tx);
+        }
+        let mut output = Vec::new();
+        timeout(
+            Duration::from_secs(3),
+            applecider_timeline::run_with_commands(
+                config,
+                store,
+                &mut output,
+                async {
+                    stop.await?;
+                    Ok(())
+                },
+                rx,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let records: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|r| serde_json::from_str(r).unwrap())
+            .collect();
+        assert!(records.iter().all(|r| r["type"] != "secondary-closed"));
+        if !configured {
+            assert!(
+                records
+                    .iter()
+                    .all(|r| !r["type"].as_str().unwrap().starts_with("secondary-")
+                        && r["operation"] != "secondary-live")
+            );
+        }
+        assert_eq!(records.last().unwrap()["type"], "stopped");
+        task.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn regular_stdin_repeated_close_yields_to_stop_and_eof() {
+    for stop in [true, false] {
+        let (secondary, _) = signed_notes(0);
+        let cache = Cache::new("");
+        let commands = Cache::new(&format!(
+            "{}{}",
+            "close-secondary\n".repeat(8192),
+            if stop { "stop\n" } else { "" }
+        ));
+        let (_listener, url) = listener().await;
+        let mut input = args(&cache, &[url], 1000);
+        input.extend(["--secondary-author".into(), secondary]);
+        let output = timeout(
+            Duration::from_secs(3),
+            Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+                .args(input)
+                .stdin(std::fs::File::open(&commands.0).unwrap())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let records: Vec<Value> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|r| serde_json::from_str(r).unwrap())
+            .collect();
+        assert!(records.iter().all(|r| r["type"] != "secondary-closed"));
+        assert_eq!(records.last().unwrap()["type"], "stopped");
+    }
+}
+
+#[tokio::test]
+async fn cli_repeated_close_without_secondary_keeps_primary_silent_of_secondary() {
+    let cache = Cache::new("");
+    let (listener, url) = listener().await;
+    let task = tokio::spawn(relay(listener, "eose", true));
+    let mut app = App::start(&args(&cache, &[url], 1000));
+    let mut records = vec![app.next().await];
+    app.input
+        .as_mut()
+        .unwrap()
+        .write_all("close-secondary\n".repeat(4096).as_bytes())
+        .await
+        .unwrap();
+    loop {
+        let r = app.next().await;
+        let visible = r["type"] == "snapshot" && r["ids"] == json!([ID]);
+        records.push(r);
+        if visible {
+            break;
+        }
+    }
+    records.extend(app.finish(true).await);
+    assert!(
+        records
+            .iter()
+            .all(|r| !r["type"].as_str().unwrap().starts_with("secondary-")
+                && r["operation"] != "secondary-live")
+    );
+    task.await.unwrap();
 }

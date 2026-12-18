@@ -1,0 +1,683 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "applecider-timeline JSONL record",
+  "oneOf": [
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "phase",
+        "ids"
+      ],
+      "properties": {
+        "type": {
+          "const": "snapshot"
+        },
+        "phase": {
+          "enum": [
+            "cache",
+            "live"
+          ]
+        },
+        "ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/id"
+          },
+          "uniqueItems": true,
+          "maxItems": 50
+        },
+        "revision": {
+          "$ref": "#/$defs/count"
+        }
+      },
+      "additionalProperties": true
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "phase",
+        "ids"
+      ],
+      "properties": {
+        "type": {
+          "const": "secondary-snapshot"
+        },
+        "phase": {
+          "enum": [
+            "cache",
+            "live"
+          ]
+        },
+        "ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/id"
+          },
+          "uniqueItems": true,
+          "maxItems": 50
+        },
+        "revision": {
+          "$ref": "#/$defs/count"
+        }
+      },
+      "additionalProperties": true
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "relay",
+        "end",
+        "accepted",
+        "dropped"
+      ],
+      "properties": {
+        "type": {
+          "const": "live"
+        },
+        "relay": {
+          "type": "string"
+        },
+        "end": {
+          "enum": [
+            "pending",
+            "eose",
+            "closed",
+            "timeout",
+            "failed",
+            "interrupted"
+          ]
+        },
+        "detail": {
+          "type": "string"
+        },
+        "accepted": {
+          "$ref": "#/$defs/count"
+        },
+        "dropped": {
+          "$ref": "#/$defs/count"
+        },
+        "invalid": {
+          "$ref": "#/$defs/count"
+        },
+        "unmatched": {
+          "$ref": "#/$defs/count"
+        },
+        "future_dated": {
+          "$ref": "#/$defs/count"
+        },
+        "undecodable": {
+          "$ref": "#/$defs/count"
+        }
+      },
+      "additionalProperties": true
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "relay",
+        "end",
+        "accepted",
+        "dropped"
+      ],
+      "properties": {
+        "type": {
+          "const": "secondary-live"
+        },
+        "relay": {
+          "type": "string"
+        },
+        "end": {
+          "enum": [
+            "pending",
+            "eose",
+            "closed",
+            "timeout",
+            "failed",
+            "interrupted"
+          ]
+        },
+        "detail": {
+          "type": "string"
+        },
+        "accepted": {
+          "$ref": "#/$defs/count"
+        },
+        "dropped": {
+          "$ref": "#/$defs/count"
+        },
+        "invalid": {
+          "$ref": "#/$defs/count"
+        },
+        "unmatched": {
+          "$ref": "#/$defs/count"
+        },
+        "future_dated": {
+          "$ref": "#/$defs/count"
+        },
+        "undecodable": {
+          "$ref": "#/$defs/count"
+        }
+      },
+      "additionalProperties": true
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "relay",
+        "end",
+        "accepted",
+        "dropped"
+      ],
+      "properties": {
+        "type": {
+          "const": "profile"
+        },
+        "relay": {
+          "type": "string"
+        },
+        "end": {
+          "enum": [
+            "pending",
+            "eose",
+            "closed",
+            "timeout",
+            "failed",
+            "interrupted"
+          ]
+        },
+        "detail": {
+          "type": "string"
+        },
+        "accepted": {
+          "$ref": "#/$defs/count"
+        },
+        "dropped": {
+          "$ref": "#/$defs/count"
+        },
+        "invalid": {
+          "$ref": "#/$defs/count"
+        },
+        "unmatched": {
+          "$ref": "#/$defs/count"
+        },
+        "future_dated": {
+          "$ref": "#/$defs/count"
+        },
+        "undecodable": {
+          "$ref": "#/$defs/count"
+        }
+      },
+      "additionalProperties": true
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "relay"
+      ],
+      "properties": {
+        "type": {
+          "const": "live-ended"
+        },
+        "relay": {
+          "type": "string"
+        },
+        "detail": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "relay"
+      ],
+      "properties": {
+        "type": {
+          "const": "secondary-live-ended"
+        },
+        "relay": {
+          "type": "string"
+        },
+        "detail": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "operation",
+        "relay",
+        "detail"
+      ],
+      "properties": {
+        "type": {
+          "const": "error"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "relay": {
+          "type": "string"
+        },
+        "detail": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "detail"
+      ],
+      "properties": {
+        "type": {
+          "const": "secondary-error"
+        },
+        "detail": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "scope",
+        "local_cancelled"
+      ],
+      "properties": {
+        "type": {
+          "const": "secondary-closed"
+        },
+        "scope": {
+          "const": "secondary"
+        },
+        "local_cancelled": {
+          "const": true
+        }
+      },
+      "additionalProperties": true
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "relay",
+        "scope",
+        "coverage"
+      ],
+      "properties": {
+        "type": {
+          "const": "live-interrupted"
+        },
+        "relay": {
+          "type": "string"
+        },
+        "scope": {
+          "const": "primary-live"
+        },
+        "coverage": {
+          "const": "unresolved"
+        }
+      },
+      "additionalProperties": true
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "relay",
+        "scope",
+        "coverage",
+        "limit",
+        "attempt",
+        "backoff_ms",
+        "filter"
+      ],
+      "properties": {
+        "type": {
+          "const": "live-retry"
+        },
+        "relay": {
+          "type": "string"
+        },
+        "scope": {
+          "const": "primary-live"
+        },
+        "coverage": {
+          "const": "unresolved"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3
+        },
+        "backoff_ms": {
+          "enum": [
+            100,
+            200,
+            400
+          ]
+        },
+        "filter": {
+          "type": "object",
+          "required": [
+            "authors",
+            "kinds",
+            "limit"
+          ],
+          "properties": {
+            "authors": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 1,
+              "items": {
+                "$ref": "#/$defs/id"
+              }
+            },
+            "kinds": {
+              "const": [
+                1
+              ]
+            },
+            "limit": {
+              "const": 50
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": true
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "relay",
+        "scope",
+        "coverage",
+        "limit",
+        "attempts"
+      ],
+      "properties": {
+        "type": {
+          "const": "live-exhausted"
+        },
+        "relay": {
+          "type": "string"
+        },
+        "scope": {
+          "const": "primary-live"
+        },
+        "coverage": {
+          "const": "unresolved"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3
+        },
+        "attempts": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3
+        }
+      },
+      "additionalProperties": true
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "source",
+        "relay",
+        "request",
+        "requested"
+      ],
+      "properties": {
+        "type": {
+          "const": "history-request"
+        },
+        "source": {
+          "enum": [
+            "primary",
+            "repair"
+          ]
+        },
+        "relay": {
+          "type": "string"
+        },
+        "request": {
+          "$ref": "#/$defs/count"
+        },
+        "requested": {
+          "$ref": "#/$defs/filter"
+        }
+      },
+      "additionalProperties": true
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "source",
+        "relay",
+        "request",
+        "requested",
+        "pending",
+        "progress",
+        "end"
+      ],
+      "properties": {
+        "type": {
+          "const": "history-page"
+        },
+        "source": {
+          "enum": [
+            "primary",
+            "repair"
+          ]
+        },
+        "relay": {
+          "type": "string"
+        },
+        "request": {
+          "$ref": "#/$defs/count"
+        },
+        "requested": {
+          "$ref": "#/$defs/filter"
+        },
+        "pending": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "progress": {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "enum": [
+                "overlap",
+                "gap",
+                "empty",
+                "interrupted"
+              ]
+            },
+            "second": {
+              "$ref": "#/$defs/count"
+            }
+          }
+        },
+        "counters_known": {
+          "type": "boolean"
+        },
+        "accepted": {
+          "$ref": "#/$defs/count"
+        },
+        "dropped": {
+          "$ref": "#/$defs/count"
+        },
+        "invalid": {
+          "$ref": "#/$defs/count"
+        },
+        "unmatched": {
+          "$ref": "#/$defs/count"
+        },
+        "future_dated": {
+          "$ref": "#/$defs/count"
+        },
+        "undecodable": {
+          "$ref": "#/$defs/count"
+        }
+      },
+      "additionalProperties": true
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "work"
+      ],
+      "properties": {
+        "type": {
+          "const": "history-gap"
+        },
+        "work": {
+          "type": "object",
+          "required": [
+            "second",
+            "primary_relay",
+            "repair_relay",
+            "resolved",
+            "pending",
+            "status"
+          ],
+          "properties": {
+            "second": {
+              "$ref": "#/$defs/count"
+            },
+            "primary_relay": {
+              "type": "string"
+            },
+            "repair_relay": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "resolved": {
+              "const": false
+            },
+            "pending": {
+              "$ref": "#/$defs/filter"
+            },
+            "status": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "end",
+        "requests",
+        "request_budget",
+        "counters",
+        "counters_complete",
+        "primary_pending",
+        "unresolved_repairs",
+        "complete"
+      ],
+      "properties": {
+        "type": {
+          "const": "history-end"
+        },
+        "end": {
+          "enum": [
+            "traversal-ended",
+            "budget",
+            "deadline",
+            "interrupted"
+          ]
+        },
+        "requests": {
+          "$ref": "#/$defs/count"
+        },
+        "request_budget": {
+          "$ref": "#/$defs/count"
+        },
+        "counters": {
+          "type": "object"
+        },
+        "counters_complete": {
+          "type": "boolean"
+        },
+        "primary_pending": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "unresolved_repairs": {
+          "type": "array"
+        },
+        "complete": {
+          "const": false
+        }
+      },
+      "additionalProperties": true
+    },
+    {
+      "type": "object",
+      "required": [
+        "type"
+      ],
+      "properties": {
+        "type": {
+          "const": "stopped"
+        }
+      },
+      "additionalProperties": true
+    }
+  ],
+  "$defs": {
+    "id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "filter": {
+      "type": "object"
+    }
+  }
+}
