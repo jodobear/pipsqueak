@@ -1043,3 +1043,147 @@ async fn secondary_close_keeps_primary_socket_and_rejects_stale_replies() {
     other_task.await.unwrap();
 }
 
+#[tokio::test]
+async fn reconnect_replays_selector_ties_and_rejects_retired_operation() {
+    let (author, rows) = signed_notes(4);
+    let expected_rows = rows.clone();
+    let (listener, url) = listener().await;
+    let task = tokio::spawn(async move {
+        let mut original = Value::Null;
+        let mut retired = Value::Null;
+        for generation in 0..2 {
+            let (stream, _) = timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let r: Value = serde_json::from_str(&text).unwrap();
+                if r[0] != "REQ" {
+                    continue;
+                }
+                if r[2]["kinds"] == json!([0]) {
+                    assert_eq!(generation, 0, "profile must not retry");
+                    ws.send(Message::Text(json!(["EOSE", r[1]]).to_string().into()))
+                        .await
+                        .unwrap();
+                    continue;
+                }
+                if generation == 0 {
+                    original = r[2].clone();
+                    retired = r[1].clone();
+                } else {
+                    assert_eq!(r[2], original);
+                    assert_ne!(r[1], retired);
+                    ws.send(Message::Text(
+                        json!(["EVENT", retired, rows[2]]).to_string().into(),
+                    ))
+                    .await
+                    .unwrap();
+                    ws.send(Message::Text(
+                        json!(["CLOSED", retired, "blocked: stale"])
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                }
+                ws.send(Message::Text(
+                    json!(["EVENT", r[1], rows[0]]).to_string().into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(json!(["EOSE", r[1]]).to_string().into()))
+                    .await
+                    .unwrap();
+                if generation == 0 {
+                    break;
+                }
+                ws.send(Message::Text(
+                    json!(["EVENT", r[1], rows[1]]).to_string().into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(
+                    json!(["EVENT", r[1], rows[1]]).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            }
+        }
+        assert!(
+            timeout(Duration::from_millis(200), listener.accept())
+                .await
+                .is_err()
+        );
+    });
+    let (sibling_listener, sibling_url) = crate::listener().await;
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let mut release = Some(release);
+    let sibling_note = expected_rows[3].clone();
+    let sibling_task = tokio::spawn(async move {
+        let (stream, _) = sibling_listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        let mut live_id = Value::Null;
+        let mut requests = 0;
+        while requests < 2 {
+            if let Some(Ok(Message::Text(text))) = ws.next().await {
+                let r: Value = serde_json::from_str(&text).unwrap();
+                if r[0] != "REQ" {
+                    continue;
+                }
+                requests += 1;
+                if r[2]["kinds"] == json!([1]) {
+                    live_id = r[1].clone();
+                }
+                ws.send(Message::Text(json!(["EOSE", r[1]]).to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        }
+        wait.await.unwrap();
+        ws.send(Message::Text(
+            json!(["EVENT", live_id, sibling_note]).to_string().into(),
+        ))
+        .await
+        .unwrap();
+        while let Some(Ok(_)) = ws.next().await {}
+        assert!(
+            timeout(Duration::from_millis(200), sibling_listener.accept())
+                .await
+                .is_err()
+        );
+    });
+    let cache = Cache::new("");
+    let mut input = args(&cache, &[url, sibling_url], 1000);
+    input[3] = author;
+    input.extend(["--reconnect-attempts".into(), "1".into()]);
+    let mut app = App::start(&input);
+    let mut expected: Vec<_> = [0, 1, 3]
+        .into_iter()
+        .map(|i| expected_rows[i]["id"].clone())
+        .collect();
+    expected.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    let mut retried = false;
+    loop {
+        let r = app.next().await;
+        if r["type"] == "live-retry" {
+            retried = true;
+            release.take().unwrap().send(()).unwrap();
+            assert_eq!(r["attempt"], 1);
+            assert_eq!(r["coverage"], "unresolved");
+        }
+        if r["type"] == "snapshot" && r["ids"] == json!(expected) {
+            break;
+        }
+    }
+    assert!(retried);
+    for r in app.finish(true).await {
+        if r["type"] == "snapshot" {
+            assert_eq!(r["ids"], json!(expected));
+        }
+    }
+    task.await.unwrap();
+    sibling_task.await.unwrap();
+}
+
