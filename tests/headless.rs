@@ -321,7 +321,7 @@ async fn profile_end_reasons_remain_distinct() {
         let (listener, url) = listener().await;
         let task = tokio::spawn(relay(listener, mode, false));
         let cache = Cache::new("");
-        let mut app = App::start(&args(&cache, &[url], 75));
+        let mut app = App::start(&args(&cache, &[url], 300));
         app.next().await;
         loop {
             let r = app.next().await;
@@ -370,3 +370,92 @@ async fn redirects_are_not_followed() {
             .is_err()
     );
 }
+
+fn signed_notes(count: usize) -> (String, Vec<Value>) {
+    use nostr::prelude::*;
+    let keys = Keys::generate();
+    let rows = (0..count)
+        .map(|i| {
+            serde_json::to_value(
+                EventBuilder::new(Kind::TextNote, format!("test {i}"))
+                    .custom_created_at(Timestamp::from_secs(100))
+                    .finalize(&keys)
+                    .unwrap(),
+            )
+            .unwrap()
+        })
+        .collect();
+    (keys.public_key().to_hex(), rows)
+}
+
+#[tokio::test]
+async fn cache_ties_over_fifty_deduplicate_boundary() {
+    let (author, mut rows) = signed_notes(65);
+    rows.sort_by_key(|r| r["id"].as_str().unwrap().to_owned());
+    let body: String = rows
+        .iter()
+        .rev()
+        .chain([&rows[49], &rows[50]])
+        .map(|r| format!("{r}\n"))
+        .collect();
+    let cache = Cache::new(&body);
+    let (listener, url) = listener().await;
+    let mut input = args(&cache, &[url], 100);
+    input[3] = author;
+    let mut app = App::start(&input);
+    let expected: Vec<_> = rows.iter().take(50).map(|r| r["id"].clone()).collect();
+    assert_eq!(app.next().await["ids"], json!(expected));
+    let _ = listener.accept().await.unwrap();
+    app.finish(false).await;
+}
+
+#[tokio::test]
+async fn malformed_and_new_note_after_live_eose() {
+    let (author, rows) = signed_notes(1);
+    let expected = rows[0]["id"].clone();
+    let (listener, url) = listener().await;
+    let task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let r: Value = serde_json::from_str(&text).unwrap();
+            if r[0] != "REQ" {
+                continue;
+            }
+            ws.send(Message::Text(json!(["EOSE", r[1]]).to_string().into()))
+                .await
+                .unwrap();
+            if r[2]["kinds"] == json!([1]) {
+                ws.send(Message::Text(
+                    json!(["EVENT", r[1], {"bad":true}]).to_string().into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(
+                    json!(["EVENT", r[1], rows[0]]).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            }
+        }
+    });
+    let cache = Cache::new("");
+    let mut input = args(&cache, &[url], 1000);
+    input[3] = author;
+    let mut app = App::start(&input);
+    let (mut visible, mut counted) = (false, false);
+    while !visible || !counted {
+        let r = app.next().await;
+        if r["type"] == "snapshot" && r["phase"] == "live" {
+            assert_eq!(r["ids"], json!([expected]));
+            visible = true;
+        }
+        if r["type"] == "live" && r["accepted"] == 1 {
+            assert_eq!(r["undecodable"], 1);
+            counted = true;
+        }
+    }
+    app.finish(true).await;
+    task.await.unwrap();
+}
+

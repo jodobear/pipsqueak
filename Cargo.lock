@@ -36,6 +36,7 @@ version = "0.1.0"
 dependencies = [
  "applecider",
  "futures",
+ "nostr",
  "rustix",
  "serde_json",
  "tokio",
