@@ -1,0 +1,92 @@
+{
+  "sourceHashes": {
+    "e-sdk-pairs-512/parent-o5sQy0/before.log": "7dd236665f6e2ef5e6ab7d9f1df60a63adadaeebdb2f44816799d0983312e02d",
+    "e-sdk-pairs-512/parent-o5sQy0/after.log": "aace9d055731471cd9399aed3f67579c35c31676885a505ca1c92a2ca0319c98",
+    "e-sdk-pairs-512/parent-o5sQy0/time.log": "736306f90f14dfd2981d6fead31b62afc831051d1c30fb2068d7d450bb48a023",
+    "author-global-host-PjK6e1/before.log": "264880028fb5578346acf956a1e47aa24f1241a99f1cc144df7134a83228e465",
+    "author-global-host-PjK6e1/after.log": "e4d2bdbaebccef0eb39e9e289ffc7a58c7f2cba835829c305d77dd4e1bcdec7f",
+    "author-global-host-PjK6e1/time.log": "862738837fb60af9077d3e87336fcb3cd00f0c612ed90116e6616c5581a85fad",
+    "author-global-host-PjK6e1/start.log": "67a2bc861ee90b1817c71a0c9558616f9cd2400941426409f118ee81cb3eb262",
+    "author-global-host-PjK6e1/end.log": "53894ee6500fc87e247637fbe76f60addcaf5d9320b1fdf956f02c3c8ead4fc8"
+  },
+  "sdk": {
+    "ioPressureAvg10Percent": {
+      "before": {
+        "some": 94.67,
+        "full": 91.43
+      },
+      "after": {
+        "some": 91.0,
+        "full": 88.0
+      }
+    },
+    "thermalThrottleCounts": {
+      "cpu0": {
+        "core": [
+          70133,
+          70264
+        ],
+        "package": [
+          230214,
+          231078
+        ]
+      },
+      "cpu2": {
+        "core": [
+          140475,
+          141208
+        ],
+        "package": [
+          235152,
+          236016
+        ]
+      },
+      "cpu6": {
+        "core": [
+          1870,
+          1870
+        ],
+        "package": [
+          212054,
+          212916
+        ]
+      }
+    },
+    "wholeCampaignTime": {
+      "userSeconds": 41.11,
+      "systemSeconds": 3.68,
+      "wallSeconds": 270.06,
+      "maxRSSKiB": 225472
+    }
+  },
+  "rustRead": {
+    "cpu5ThrottleCounts": {
+      "core": [
+        1868,
+        1868
+      ],
+      "package": [
+        194715,
+        194783
+      ]
+    },
+    "preflightCPU5AverageIOWaitPercent": 43.88,
+    "wholeRunnerTime": {
+      "userSeconds": 32.1,
+      "systemSeconds": 0.32,
+      "wallSeconds": 32.48,
+      "maxRSSKiB": 169172
+    },
+    "timedCPU5ThrottleCounts": {
+      "core": [
+        1868,
+        1868
+      ],
+      "package": [
+        194745,
+        194783
+      ]
+    }
+  },
+  "scope": "Before/after host snapshots and whole-runner resource summaries. Not per-pair measurements or read-timer memory. Timed-interval start/end counters separate from before/after. No causal attribution."
+}
