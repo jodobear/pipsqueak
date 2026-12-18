@@ -22,6 +22,8 @@ use std::{
 use url::{Host, Url};
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+mod history;
+
 const MAX_RELAYS: usize = 8;
 const MAX_CACHE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 256 * 1024;
@@ -33,6 +35,7 @@ pub struct Config {
     author: String,
     relays: Vec<String>,
     timeout: Duration,
+    history: Option<history::Options>,
 }
 
 impl Config {
@@ -40,6 +43,7 @@ impl Config {
         let mut args = args.into_iter();
         let (mut cache, mut author, mut timeout) = (None, None, None);
         let mut relays = Vec::new();
+        let mut history_options = std::collections::BTreeMap::new();
         let mut seen = HashSet::new();
         while let Some(flag) = args.next() {
             let value = args
@@ -65,6 +69,16 @@ impl Config {
                         return Err("at most 8 relays allowed".into());
                     }
                 }
+                "--history-since"
+                | "--history-until"
+                | "--history-page-size"
+                | "--history-requests"
+                | "--history-deadline-ms"
+                | "--repair-relay" => {
+                    if history_options.insert(flag.clone(), value).is_some() {
+                        return Err(format!("repeated option: {flag}").into());
+                    }
+                }
                 _ => return Err(format!("unknown or repeated option: {flag}").into()),
             }
         }
@@ -79,7 +93,9 @@ impl Config {
         if relays.is_empty() {
             return Err("at least one --relay required".into());
         }
+        let history = history::Options::parse(history_options, &relays)?;
         Ok(Self {
+            history,
             cache: cache.ok_or("--cache required")?,
             author,
             relays,
@@ -200,7 +216,7 @@ fn report<E: std::fmt::Debug>(
             ..
         }))) => "timeout",
         Some(FetchEnd::Failed(_)) => "failed",
-        None if kind == "profile" => "interrupted",
+        None if kind == "profile" || kind == "history-page" => "interrupted",
         None => "pending",
     };
     json!({"type":kind,"relay":relay,"end":end,"accepted":r.accepted,
@@ -248,7 +264,7 @@ pub async fn run(
         .iter()
         .map(|url| pool.relay(url))
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let (client, owner) = WebSocketClient::open(store, Capacity::new(MAX_RELAYS * 2)?, now);
+    let (client, owner) = WebSocketClient::open(store, Capacity::new(MAX_RELAYS * 2 + 1)?, now);
     let owner = tokio::spawn(owner);
     let network = tokio::spawn(network);
     let mut snapshots = client.observe(filter.clone(), size);
@@ -262,11 +278,34 @@ pub async fn run(
         let profile = config.filter(0, 1);
         profiles.push(async move { (url, client.refresh(relay, profile, config.timeout).await) });
     }
+    let (history_tx, mut history_rx) = tokio::sync::mpsc::channel(1);
+    let (history_start_tx, history_start_rx) = tokio::sync::oneshot::channel();
+    let mut history_start_tx = Some(history_start_tx);
+    let history_client = client.clone();
+    let history_relays = relays.clone();
+    let history_filter = config.filter(1, 50);
+    let history_urls = config.relays.clone();
+    let history_timeout = config.timeout;
+    let history_task = tokio::spawn(async move {
+        if let Some(options) = config.history {
+            history::run(
+                history_client,
+                history_relays,
+                history_urls,
+                history_filter,
+                options,
+                history_timeout,
+                (history_tx, history_start_rx),
+            )
+            .await;
+        }
+    });
     let mut live = FuturesUnordered::new();
     tokio::pin!(stop);
     let outcome: Result<()> = async {
         loop {
             tokio::select! {
+                Some(record) = history_rx.recv() => { emit(out, record)?; }
                 result = &mut stop => { result?; break; }
                 Some((url, result)) = follows.next(), if !follows.is_empty() => {
                     match result {
@@ -275,6 +314,10 @@ pub async fn run(
                             live.push(watch_live(url, lease));
                         }
                         Err(e) => emit(out, json!({"type":"error","operation":"follow","relay":url,"detail":e.to_string()}))?,
+                    }
+                    // Live admission finishes before history starts. No remote EOSE needed.
+                    if follows.is_empty() && let Some(start) = history_start_tx.take() {
+                        let _ = start.send(());
                     }
                 }
                 Some((url, result)) = profiles.next(), if !profiles.is_empty() => {
@@ -303,10 +346,21 @@ pub async fn run(
     // Signal both owners even when output or observation fails. Refresh futures stay
     // polled through SDK shutdown so partial counts can be reported accurately.
     drop(follows);
+    drop(history_start_tx);
     drop(live);
     drop(snapshots);
     client.shutdown();
     let stopped = owner.await;
+    // Drain bounded history output after SDK shutdown settles admitted pages.
+    let mut history_cleanup = Ok(());
+    while let Some(record) = history_rx.recv().await {
+        if outcome.is_ok()
+            && let Err(e) = emit(out, record)
+        {
+            history_cleanup = Err(e);
+        }
+    }
+    let history_stopped = history_task.await;
     let mut cleanup: Result<()> = Ok(());
     while let Some((url, result)) = profiles.next().await {
         if outcome.is_ok() {
@@ -330,6 +384,8 @@ pub async fn run(
     pool.shutdown();
     let drained = network.await;
     outcome?;
+    history_stopped?;
+    history_cleanup?;
     stopped?;
     drained??;
     cleanup?;

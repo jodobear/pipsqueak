@@ -321,7 +321,7 @@ async fn profile_end_reasons_remain_distinct() {
         let (listener, url) = listener().await;
         let task = tokio::spawn(relay(listener, mode, false));
         let cache = Cache::new("");
-        let mut app = App::start(&args(&cache, &[url], 75));
+        let mut app = App::start(&args(&cache, &[url], 300));
         app.next().await;
         loop {
             let r = app.next().await;
@@ -369,4 +369,549 @@ async fn redirects_are_not_followed() {
             .await
             .is_err()
     );
+}
+
+fn signed_notes(count: usize) -> (String, Vec<Value>) {
+    use nostr::prelude::*;
+    let keys = Keys::generate();
+    let rows = (0..count)
+        .map(|i| {
+            serde_json::to_value(
+                EventBuilder::new(Kind::TextNote, format!("test {i}"))
+                    .custom_created_at(Timestamp::from_secs(100))
+                    .finalize(&keys)
+                    .unwrap(),
+            )
+            .unwrap()
+        })
+        .collect();
+    (keys.public_key().to_hex(), rows)
+}
+
+#[tokio::test]
+async fn cache_ties_over_fifty_deduplicate_boundary() {
+    let (author, mut rows) = signed_notes(65);
+    rows.sort_by_key(|r| r["id"].as_str().unwrap().to_owned());
+    let body: String = rows
+        .iter()
+        .rev()
+        .chain([&rows[49], &rows[50]])
+        .map(|r| format!("{r}\n"))
+        .collect();
+    let cache = Cache::new(&body);
+    let (listener, url) = listener().await;
+    let mut input = args(&cache, &[url], 100);
+    input[3] = author;
+    let mut app = App::start(&input);
+    let expected: Vec<_> = rows.iter().take(50).map(|r| r["id"].clone()).collect();
+    assert_eq!(app.next().await["ids"], json!(expected));
+    let _ = listener.accept().await.unwrap();
+    app.finish(false).await;
+}
+
+#[tokio::test]
+async fn malformed_and_new_note_after_live_eose() {
+    let (author, rows) = signed_notes(1);
+    let expected = rows[0]["id"].clone();
+    let (listener, url) = listener().await;
+    let task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let r: Value = serde_json::from_str(&text).unwrap();
+            if r[0] != "REQ" {
+                continue;
+            }
+            ws.send(Message::Text(json!(["EOSE", r[1]]).to_string().into()))
+                .await
+                .unwrap();
+            if r[2]["kinds"] == json!([1]) {
+                ws.send(Message::Text(
+                    json!(["EVENT", r[1], {"bad":true}]).to_string().into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(
+                    json!(["EVENT", r[1], rows[0]]).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            }
+        }
+    });
+    let cache = Cache::new("");
+    let mut input = args(&cache, &[url], 1000);
+    input[3] = author;
+    let mut app = App::start(&input);
+    let (mut visible, mut counted) = (false, false);
+    while !visible || !counted {
+        let r = app.next().await;
+        if r["type"] == "snapshot" && r["phase"] == "live" {
+            assert_eq!(r["ids"], json!([expected]));
+            visible = true;
+        }
+        if r["type"] == "live" && r["accepted"] == 1 {
+            assert_eq!(r["undecodable"], 1);
+            counted = true;
+        }
+    }
+    app.finish(true).await;
+    task.await.unwrap();
+}
+
+fn history_args(
+    cache: &Cache,
+    urls: &[String],
+    author: &str,
+    budget: usize,
+    deadline: u64,
+) -> Vec<String> {
+    let mut input = args(cache, urls, 500);
+    input[3] = author.into();
+    for (flag, value) in [
+        ("--history-since", "99".into()),
+        ("--history-until", "101".into()),
+        ("--history-page-size", "4".into()),
+        ("--history-requests", budget.to_string()),
+        ("--history-deadline-ms", deadline.to_string()),
+    ] {
+        input.extend([flag.into(), value]);
+    }
+    input
+}
+
+// Records every wire filter and checks that SDK retires every subscription.
+async fn history_relay(
+    listener: TcpListener,
+    rows: Vec<Value>,
+    caps: Vec<usize>,
+    stall: bool,
+    malformed: bool,
+    live_note: bool,
+) -> Vec<Value> {
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut ws = accept_async(stream).await.unwrap();
+    let mut active = std::collections::HashSet::new();
+    let mut requests = Vec::new();
+    let mut pages = 0;
+    while let Some(message) = ws.next().await {
+        let Ok(Message::Text(text)) = message else {
+            break;
+        };
+        let r: Value = serde_json::from_str(&text).unwrap();
+        let id = r[1].as_str().unwrap().to_owned();
+        if r[0] == "CLOSE" {
+            assert!(active.remove(&id));
+            continue;
+        }
+        if r[0] != "REQ" {
+            continue;
+        }
+        assert!(active.insert(id));
+        assert_eq!(r[2]["authors"], json!([rows[0]["pubkey"]]));
+        requests.push(r[2].clone());
+        let history = r[2]["since"].is_number();
+        if history {
+            assert_eq!(r[2]["kinds"], json!([1]));
+            assert_eq!(r[2]["limit"], 4);
+            let since = r[2]["since"].as_u64().unwrap();
+            let until = r[2]["until"].as_u64().unwrap();
+            assert!(since >= 99 && until <= 101 && since <= until);
+            for row in rows
+                .iter()
+                .filter(|row| {
+                    let t = row["created_at"].as_u64().unwrap();
+                    t >= since && t <= until
+                })
+                .take(caps[pages.min(caps.len() - 1)])
+            {
+                ws.send(Message::Text(
+                    json!(["EVENT", r[1], row]).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            }
+            pages += 1;
+            if malformed {
+                ws.send(Message::Text(
+                    json!(["EVENT", r[1], {"bad":true}]).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            }
+            if stall {
+                continue;
+            }
+        }
+        ws.send(Message::Text(json!(["EOSE", r[1]]).to_string().into()))
+            .await
+            .unwrap();
+        if !history && live_note && r[2]["kinds"] == json!([1]) {
+            ws.send(Message::Text(
+                json!(["EVENT", r[1], rows.last().unwrap()])
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        }
+    }
+    // Closing the connection retires every remaining remote subscription.
+    // Awaiting this task after stopped also proves no connection stays open.
+    requests
+}
+
+#[tokio::test]
+async fn history_caps_ties_and_explicit_second_source_repair() {
+    for authorized in [false, true] {
+        let (author, mut rows) = signed_notes(3);
+        rows.sort_by_key(|r| r["id"].as_str().unwrap().to_owned());
+        let expected: Vec<_> = rows.iter().map(|r| r["id"].clone()).collect();
+        let (primary, url) = listener().await;
+        let (secondary, second) = listener().await;
+        let p = tokio::spawn(history_relay(
+            primary,
+            rows.clone(),
+            vec![1, 2, 2],
+            false,
+            false,
+            false,
+        ));
+        let s = tokio::spawn(history_relay(secondary, rows, vec![4], false, false, false));
+        let cache = Cache::new("");
+        let mut input = history_args(&cache, &[url.clone(), second.clone()], &author, 8, 2000);
+        if authorized {
+            input.extend(["--repair-relay".into(), second.clone()]);
+        }
+        let mut app = App::start(&input);
+        let mut records = Vec::new();
+        loop {
+            let r = app.next().await;
+            let end = r["type"] == "history-end";
+            records.push(r);
+            if end {
+                break;
+            }
+        }
+        // Observation and page reports use independent channels. Flush live rows before stop.
+        let n = if authorized { 3 } else { 2 };
+        while !records
+            .iter()
+            .any(|r| r["type"] == "snapshot" && r["ids"].as_array().unwrap().len() == n)
+        {
+            records.push(app.next().await);
+        }
+        let final_snapshot = records
+            .iter()
+            .rev()
+            .find(|r| r["type"] == "snapshot")
+            .unwrap();
+        assert_eq!(final_snapshot["ids"], json!(&expected[..n]));
+        let end = records.iter().find(|r| r["type"] == "history-end").unwrap();
+        assert_eq!(end["complete"], false);
+        assert_eq!(end["primary_pending"], Value::Null);
+        assert_eq!(end["unresolved_repairs"][0]["second"], 100);
+        assert_eq!(end["unresolved_repairs"][0]["resolved"], false);
+        assert!(
+            records
+                .iter()
+                .any(|r| r["type"] == "history-page" && r["progress"]["kind"] == "gap")
+        );
+        if authorized {
+            for record in &records {
+                eprintln!("{record}");
+            }
+        }
+        app.finish(true).await;
+        let primary = p.await.unwrap();
+        let secondary = s.await.unwrap();
+        let primary: Vec<_> = primary.iter().filter(|f| f["since"].is_number()).collect();
+        assert_eq!(primary.len(), 3);
+        assert_eq!(primary[0]["until"], 101);
+        assert_eq!(primary[1]["until"], 100);
+        assert_eq!(primary[2]["until"], 99);
+        let repairs: Vec<_> = secondary
+            .iter()
+            .filter(|f| f["since"].is_number())
+            .collect();
+        assert_eq!(repairs.len(), usize::from(authorized));
+        if authorized {
+            assert_eq!(repairs[0]["since"], 100);
+            assert_eq!(repairs[0]["until"], 100);
+        }
+    }
+}
+
+#[tokio::test]
+async fn history_budget_timeout_malformed_and_stop_preserve_pending() {
+    for mode in ["budget", "timeout", "deadline", "malformed", "stop", "eof"] {
+        let (author, rows) = signed_notes(2);
+        let (listener, url) = listener().await;
+        let stall = matches!(mode, "timeout" | "deadline" | "stop" | "eof");
+        let task = tokio::spawn(history_relay(
+            listener,
+            rows,
+            vec![1],
+            stall,
+            mode == "malformed",
+            true,
+        ));
+        let cache = Cache::new("");
+        let input = history_args(
+            &cache,
+            &[url],
+            &author,
+            if mode == "budget" { 1 } else { 8 },
+            if mode == "deadline" { 100 } else { 2000 },
+        );
+        let mut app = App::start(&input);
+        let mut records = Vec::new();
+        if mode == "stop" || mode == "eof" {
+            // Two IDs prove both live and stalled history committed to the shared store.
+            while !records
+                .iter()
+                .any(|r: &Value| r["type"] == "snapshot" && r["ids"].as_array().unwrap().len() == 2)
+            {
+                records.push(app.next().await);
+            }
+            records.extend(app.finish(mode == "stop").await);
+        } else {
+            loop {
+                let r = app.next().await;
+                let end = r["type"] == "history-end";
+                records.push(r);
+                if end {
+                    break;
+                }
+            }
+            records.extend(app.finish(true).await);
+        }
+        assert!(
+            records
+                .iter()
+                .any(|r| r["type"] == "profile" && r["end"] == "eose"),
+            "{mode}"
+        );
+        assert!(
+            records
+                .iter()
+                .any(|r| r["type"] == "snapshot" && r["phase"] == "live"),
+            "{mode}"
+        );
+        let end = records.iter().find(|r| r["type"] == "history-end").unwrap();
+        assert!(end["primary_pending"].is_object(), "{mode}: {end}");
+        assert_eq!(end["requests"], 1, "{mode}");
+        let page = records
+            .iter()
+            .find(|r| r["type"] == "history-page")
+            .unwrap();
+        if mode == "budget" {
+            assert_eq!(end["end"], "budget");
+            assert_eq!(end["primary_pending"]["until"], 100);
+        } else {
+            assert_eq!(page["progress"]["kind"], "interrupted", "{mode}: {page}");
+            assert_eq!(end["primary_pending"]["until"], 101);
+            if mode != "deadline" {
+                assert_eq!(page["accepted"], 1);
+            } else {
+                assert_eq!(end["end"], "deadline");
+                assert_eq!(end["counters_complete"], false);
+                assert_eq!(page["counters_known"], false);
+            }
+        }
+        if mode == "malformed" {
+            assert_eq!(page["undecodable"], 1);
+        }
+        if mode == "timeout" {
+            assert_eq!(page["end"], "timeout");
+        }
+        let requests = task.await.unwrap();
+        assert_eq!(
+            requests.iter().filter(|r| r["since"].is_number()).count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn history_cli_rejects_partial_scope_and_unauthorized_repair() {
+    let cache = Cache::new("");
+    let urls = ["ws://127.0.0.1:1".into(), "ws://127.0.0.1:2".into()];
+    let base = history_args(&cache, &urls, AUTHOR, 4, 1000);
+    assert!(Config::parse(base.clone()).is_ok());
+    for i in (base.len() - 10..base.len()).step_by(2) {
+        let mut input = base.clone();
+        input.drain(i..i + 2);
+        assert!(Config::parse(input).is_err());
+    }
+    for repair in [
+        "ws://127.0.0.1:1/",
+        "ws://127.0.0.1:3",
+        "wss://relay.example",
+    ] {
+        let mut input = base.clone();
+        input.extend(["--repair-relay".into(), repair.into()]);
+        assert!(Config::parse(input).is_err());
+    }
+    for (flag, bad) in [
+        ("--history-since", "102"),
+        ("--history-page-size", "0"),
+        ("--history-page-size", "1001"),
+        ("--history-requests", "0"),
+        ("--history-requests", "1001"),
+        ("--history-deadline-ms", "0"),
+        ("--history-deadline-ms", "3600001"),
+    ] {
+        let mut input = base.clone();
+        let i = input.iter().position(|s| s == flag).unwrap();
+        input[i + 1] = bad.into();
+        assert!(Config::parse(input).is_err());
+    }
+    let mut input = base;
+    input.extend(["--history-since".into(), "99".into()]);
+    assert!(Config::parse(input).is_err());
+}
+
+#[tokio::test]
+async fn history_store_refusal_keeps_bounds_and_reports_drop() {
+    use applecider::{
+        event::{Event, VerifiedEvent},
+        store::EventStore,
+        streams::Capacity,
+    };
+    use nostr::prelude::*;
+    let keys = Keys::generate();
+    let profile: Event = serde_json::from_value(
+        serde_json::to_value(
+            EventBuilder::new(Kind::Metadata, "{}")
+                .custom_created_at(Timestamp::from_secs(100))
+                .finalize(&keys)
+                .unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut store = EventStore::new().with_event_capacity(Capacity::new(1).unwrap());
+    store.insert(VerifiedEvent::try_from(profile).unwrap(), None, 100);
+    let _protected = store.watch_profile(&keys.public_key().to_hex()).unwrap();
+    let (author, notes) = signed_notes(1);
+    let (listener, url) = listener().await;
+    let (done, stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        let mut history_id = Value::Null;
+        let mut done = Some(done);
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let r: Value = serde_json::from_str(&text).unwrap();
+            if r[0] == "CLOSE"
+                && r[1] == history_id
+                && let Some(done) = done.take()
+            {
+                let _ = done.send(());
+            }
+            if r[0] != "REQ" {
+                continue;
+            }
+            if r[2]["since"].is_number() {
+                history_id = r[1].clone();
+                ws.send(Message::Text(
+                    json!(["EVENT", r[1], notes[0]]).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            }
+            ws.send(Message::Text(json!(["EOSE", r[1]]).to_string().into()))
+                .await
+                .unwrap();
+        }
+    });
+    let cache = Cache::new("");
+    let config = Config::parse(history_args(&cache, &[url], &author, 4, 1000)).unwrap();
+    let mut output = Vec::new();
+    applecider_timeline::run(config, store, &mut output, async {
+        timeout(Duration::from_secs(2), stopped).await??;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    task.await.unwrap();
+    let records: Vec<Value> = String::from_utf8(output)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let page = records
+        .iter()
+        .find(|r| r["type"] == "history-page")
+        .unwrap();
+    assert_eq!(page["dropped"], 1);
+    assert_eq!(page["accepted"], 0);
+    assert_eq!(page["progress"]["kind"], "interrupted");
+    assert_eq!(page["requested"], page["pending"]);
+    assert!(
+        !records
+            .iter()
+            .any(|r| r["type"] == "snapshot" && r["ids"] != json!([]))
+    );
+}
+
+#[tokio::test]
+async fn repair_budget_and_timeout_leave_primary_and_second_unresolved() {
+    for budget in [2, 8] {
+        let (author, rows) = signed_notes(3);
+        let (primary, url) = listener().await;
+        let (secondary, second) = listener().await;
+        let p = tokio::spawn(history_relay(
+            primary,
+            rows.clone(),
+            vec![1],
+            false,
+            false,
+            false,
+        ));
+        let s = tokio::spawn(history_relay(secondary, rows, vec![4], true, false, false));
+        let cache = Cache::new("");
+        let mut input = history_args(&cache, &[url, second.clone()], &author, budget, 2000);
+        input.extend(["--repair-relay".into(), second]);
+        let mut app = App::start(&input);
+        let mut records = Vec::new();
+        loop {
+            let r = app.next().await;
+            let end = r["type"] == "history-end";
+            records.push(r);
+            if end {
+                break;
+            }
+        }
+        let end = records.last().unwrap();
+        assert_eq!(end["primary_pending"]["since"], 99);
+        assert_eq!(end["primary_pending"]["until"], 99);
+        assert_eq!(end["unresolved_repairs"][0]["pending"]["since"], 100);
+        assert_eq!(end["unresolved_repairs"][0]["pending"]["until"], 100);
+        assert_eq!(end["unresolved_repairs"][0]["resolved"], false);
+        assert!(records.iter().any(|r| r["type"] == "history-gap"));
+        if budget == 2 {
+            assert_eq!(end["end"], "budget");
+            assert_eq!(end["requests"], 2);
+        } else {
+            assert_eq!(end["end"], "interrupted");
+            assert_eq!(end["requests"], 3);
+            let repair = records
+                .iter()
+                .find(|r| r["type"] == "history-page" && r["source"] == "repair")
+                .unwrap();
+            assert_eq!(repair["end"], "timeout");
+            assert_eq!(repair["accepted"], 3);
+            assert_eq!(repair["progress"]["kind"], "interrupted");
+        }
+        app.finish(true).await;
+        let primary = p.await.unwrap();
+        assert_eq!(primary.iter().filter(|r| r["since"].is_number()).count(), 2);
+        let secondary = s.await.unwrap();
+        assert_eq!(
+            secondary.iter().filter(|r| r["since"].is_number()).count(),
+            usize::from(budget != 2)
+        );
+    }
 }
