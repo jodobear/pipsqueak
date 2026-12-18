@@ -1,6 +1,6 @@
 # applecider-timeline
 
-Headless Rust client, E1 + E2a. Linux native CLI; Ghostty TUI deferred.
+Headless Rust client, E1 + E2a + E2b. Linux native CLI; Ghostty TUI deferred.
 SDK owns verification, storage, sorting, relay pool. Exact SDK rev pinned in
 Cargo.toml; Cargo.lock committed. No SDK internals used.
 
@@ -20,7 +20,8 @@ cargo run --locked -- \
 ```
 
 Explicit ws:// loopback IPs only: IPv4 127.0.0.0/8 or IPv6 ::1.
-No DNS names, credentials, fragments, redirects, implicit relays, retries.
+No DNS names, credentials, fragments, redirects or implicit relays.
+Retries disabled by default. [Secondary view, reconnect and JSONL schema](docs/resilience.md).
 Repeat --relay for up to eight distinct endpoints. Timeout 1..=3600000 ms.
 Author must be exact lowercase 64-character hex. Duplicate options rejected,
 except --relay. Canonically duplicate relays rejected.
@@ -97,7 +98,7 @@ Additional flushed JSONL records:
 |---|---|
 | history-request | Attempt number, source primary/repair, relay, exact requested SDK filter. Attempt record does not prove wire delivery or admission. |
 | history-page | Same identity and requested bounds, SDK counters/end, progress kind overlap/gap/empty/interrupted, optional second, exact pending filter. |
-| history-gap | Primary gap second, authorized repair relay or null, exact repair filter, resolved false. |
+| history-gap | Nested `work`: primary gap second, authorized repair relay or null, exact `pending` repair filter, resolved false. |
 | history-end | End traversal-ended/budget/deadline/interrupted, total requests/request_budget, aggregate counters, counters_complete, primary_pending, unresolved_repairs, complete false. |
 
 SDK page reports preserve invalid/unmatched/future-dated/undecodable/dropped
@@ -121,7 +122,8 @@ Output requires draining stdout; blocked output can delay stop.
 
 Reusable entry points: Config::parse, load_cache, run. Runtime accepts injected
 stop future + writer. Next slice can attach TUI input/rendering here. Profile
-reports expose refresh outcome; profile rendering remains deferred. No reconnect policy, secondary views, persistence updates, perf claims.
+reports expose refresh outcome; profile rendering remains deferred. Optional secondary view and bounded primary-live reconnect documented in
+[resilience contract](docs/resilience.md). No persistence updates or perf claims.
 
 ## Checks
 
