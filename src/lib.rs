@@ -1,0 +1,349 @@
+//! Headless feed runtime. The SDK owns verification, ordering, and network reads.
+use applecider::{
+    Filter,
+    client::{FetchEnd, RelayFetch},
+    event::{Event, VerifiedEvent},
+    relay::{PooledRelayError, RelayOperationError, WebSocketPool, WebSocketRelayFactory},
+    sdk::WebSocketClient,
+    store::{EventStore, Timeline},
+    streams::Capacity,
+};
+use futures::{StreamExt, stream::FuturesUnordered};
+use serde_json::{Value, json};
+use std::{
+    collections::HashSet,
+    error::Error,
+    fs::File,
+    io::{BufRead, BufReader, Write},
+    net::IpAddr,
+    path::PathBuf,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use url::{Host, Url};
+
+pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+const MAX_RELAYS: usize = 8;
+const MAX_CACHE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_LINE_BYTES: usize = 256 * 1024;
+const STORE_EVENTS: usize = 65_536;
+
+#[derive(Debug)]
+pub struct Config {
+    cache: PathBuf,
+    author: String,
+    relays: Vec<String>,
+    timeout: Duration,
+}
+
+impl Config {
+    pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self> {
+        let mut args = args.into_iter();
+        let (mut cache, mut author, mut timeout) = (None, None, None);
+        let mut relays = Vec::new();
+        let mut seen = HashSet::new();
+        while let Some(flag) = args.next() {
+            let value = args
+                .next()
+                .ok_or_else(|| format!("missing value for {flag}"))?;
+            match flag.as_str() {
+                "--cache" if cache.is_none() => cache = Some(PathBuf::from(value)),
+                "--author" if author.is_none() => author = Some(value),
+                "--timeout-ms" if timeout.is_none() => {
+                    let ms: u64 = value.parse()?;
+                    if !(1..=3_600_000).contains(&ms) {
+                        return Err("timeout must be 1..=3600000 milliseconds".into());
+                    }
+                    timeout = Some(Duration::from_millis(ms));
+                }
+                "--relay" => {
+                    let relay = validate_relay(&value)?;
+                    if !seen.insert(relay.clone()) {
+                        return Err("duplicate relay".into());
+                    }
+                    relays.push(value);
+                    if relays.len() > MAX_RELAYS {
+                        return Err("at most 8 relays allowed".into());
+                    }
+                }
+                _ => return Err(format!("unknown or repeated option: {flag}").into()),
+            }
+        }
+        let author: String = author.ok_or("--author required")?;
+        if author.len() != 64
+            || !author
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err("author must be 64 lowercase hex characters".into());
+        }
+        if relays.is_empty() {
+            return Err("at least one --relay required".into());
+        }
+        Ok(Self {
+            cache: cache.ok_or("--cache required")?,
+            author,
+            relays,
+            timeout: timeout.ok_or("--timeout-ms required")?,
+        })
+    }
+
+    fn filter(&self, kind: u64, limit: usize) -> Filter {
+        Filter {
+            authors: Some(vec![self.author.clone()]),
+            kinds: Some(vec![kind]),
+            limit: Some(limit),
+            ..Default::default()
+        }
+    }
+}
+
+fn validate_relay(input: &str) -> Result<String> {
+    let url = Url::parse(input)?;
+    // Inspect the raw authority too: URL parsers normalize legacy IPv4 forms.
+    let authority = input
+        .strip_prefix("ws://")
+        .ok_or("relay must use ws://")?
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    let raw_host = if authority.starts_with('[') {
+        authority
+            .split_once(']')
+            .map(|(h, _)| &h[1..])
+            .ok_or("invalid IPv6")?
+    } else {
+        authority.split(':').next().unwrap_or_default()
+    };
+    let ip: IpAddr = raw_host
+        .parse()
+        .map_err(|_| "relay requires explicit loopback IP")?;
+    if url.scheme() != "ws"
+        || !ip.is_loopback()
+        || !matches!(url.host(), Some(Host::Ipv4(_)) | Some(Host::Ipv6(_)))
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("relay requires ws:// loopback IP, no credentials or fragment".into());
+    }
+    Ok(url.to_string())
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Validate every cache row before starting either driver. Import through SDK verification.
+pub fn load_cache(config: &Config) -> Result<EventStore> {
+    let file = File::open(&config.cache)?;
+    if file.metadata()?.len() > MAX_CACHE_BYTES {
+        return Err("cache exceeds 16 MiB".into());
+    }
+    let mut reader = BufReader::new(file);
+    let mut store = EventStore::new().with_event_capacity(Capacity::new(STORE_EVENTS)?);
+    let mut row = Vec::new();
+    let mut total = 0_u64;
+    let mut number = 0;
+    loop {
+        row.clear();
+        let n = std::io::Read::take(&mut reader, (MAX_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut row)?;
+        if n == 0 {
+            break;
+        }
+        number += 1;
+        total += n as u64;
+        if n > MAX_LINE_BYTES || total > MAX_CACHE_BYTES {
+            return Err(format!("cache line {number}: size limit exceeded").into());
+        }
+        let event: Event =
+            serde_json::from_slice(&row).map_err(|e| format!("cache line {number}: {e}"))?;
+        if event.kind != 1 {
+            return Err(format!("cache line {number}: expected kind 1").into());
+        }
+        let event = VerifiedEvent::try_from(event)
+            .map_err(|e| format!("cache line {number}: verification failed: {e}"))?;
+        // Verify all rows, even outside the selected author. Retain selected rows only.
+        if event.as_event().pubkey == config.author {
+            store.insert(event, None, now());
+        }
+    }
+    Ok(store)
+}
+
+fn emit(out: &mut impl Write, value: Value) -> Result<()> {
+    serde_json::to_writer(&mut *out, &value)?;
+    out.write_all(b"\n")?;
+    out.flush()?;
+    Ok(())
+}
+
+fn ids(page: &Timeline) -> Vec<String> {
+    page.events
+        .iter()
+        .map(|e| e.as_event().id.clone())
+        .collect()
+}
+
+fn report<E: std::fmt::Debug>(
+    kind: &str,
+    relay: &str,
+    r: &RelayFetch<PooledRelayError<RelayOperationError<E>>>,
+) -> Value {
+    let end = match &r.end {
+        Some(FetchEnd::Eose) => "eose",
+        Some(FetchEnd::Closed { .. }) => "closed",
+        Some(FetchEnd::Failed(PooledRelayError::Relay(RelayOperationError::Timeout {
+            ..
+        }))) => "timeout",
+        Some(FetchEnd::Failed(_)) => "failed",
+        None if kind == "profile" => "interrupted",
+        None => "pending",
+    };
+    json!({"type":kind,"relay":relay,"end":end,"accepted":r.accepted,
+        "dropped":r.dropped,"invalid":r.invalid,"unmatched":r.unmatched,
+        "future_dated":r.future_dated,"undecodable":r.undecodable,
+        "detail":format!("{:?}",r.end)})
+}
+
+fn emit_report<E: std::fmt::Debug>(
+    out: &mut impl Write,
+    kind: &str,
+    relay: &str,
+    r: &RelayFetch<PooledRelayError<RelayOperationError<E>>>,
+) -> Result<()> {
+    let record = report(kind, relay, r);
+    emit(out, record.clone())?;
+    if matches!(r.end, Some(FetchEnd::Closed { .. } | FetchEnd::Failed(_))) {
+        emit(
+            out,
+            json!({"type":"error","operation":kind,"relay":relay,
+            "end":record["end"],"detail":record["detail"]}),
+        )?;
+    }
+    Ok(())
+}
+
+/// Drive a selected feed until the supplied stop future resolves.
+/// Output writes are flushed; callers should provide a promptly draining writer.
+pub async fn run(
+    config: Config,
+    store: EventStore,
+    out: &mut impl Write,
+    stop: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    let size = Capacity::new(50)?;
+    let filter = config.filter(1, 50);
+    let mut last_ids = ids(&store.timeline(&filter, size));
+    emit(
+        out,
+        json!({"type":"snapshot","phase":"cache","ids":last_ids}),
+    )?;
+    let (pool, network) = WebSocketPool::new(WebSocketRelayFactory, Default::default())?;
+    let relays = config
+        .relays
+        .iter()
+        .map(|url| pool.relay(url))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let (client, owner) = WebSocketClient::open(store, Capacity::new(MAX_RELAYS * 2)?, now);
+    let owner = tokio::spawn(owner);
+    let network = tokio::spawn(network);
+    let mut snapshots = client.observe(filter.clone(), size);
+    let mut follows = FuturesUnordered::new();
+    let mut profiles = FuturesUnordered::new();
+    for (relay, url) in relays.iter().zip(&config.relays) {
+        let follow_client = client.clone();
+        let filter = filter.clone();
+        follows.push(async move { (url, follow_client.follow(relay, filter).await) });
+        let client = client.clone();
+        let profile = config.filter(0, 1);
+        profiles.push(async move { (url, client.refresh(relay, profile, config.timeout).await) });
+    }
+    let mut live = FuturesUnordered::new();
+    tokio::pin!(stop);
+    let outcome: Result<()> = async {
+        loop {
+            tokio::select! {
+                result = &mut stop => { result?; break; }
+                Some((url, result)) = follows.next(), if !follows.is_empty() => {
+                    match result {
+                        Ok(lease) => {
+                            emit_report(out, "live", url, &lease.report())?;
+                            live.push(watch_live(url, lease));
+                        }
+                        Err(e) => emit(out, json!({"type":"error","operation":"follow","relay":url,"detail":e.to_string()}))?,
+                    }
+                }
+                Some((url, result)) = profiles.next(), if !profiles.is_empty() => {
+                    match result {
+                        Ok(r) => emit_report(out, "profile", url, &r)?,
+                        Err(e) => emit(out, json!({"type":"profile","relay":url,"end":"failed","accepted":0,"dropped":0,"detail":e.to_string()}))?,
+                    }
+                }
+                Some((url, lease, changed)) = live.next(), if !live.is_empty() => {
+                    emit_report(out, "live", url, &lease.report())?;
+                    if changed.is_ok() { live.push(watch_live(url, lease)); }
+                    else { emit(out, json!({"type":"live-ended","relay":url,"detail":"report stream ended"}))?; }
+                }
+                page = snapshots.next() => {
+                    let page = page.ok_or("SDK observation ended unexpectedly")??;
+                    let current = ids(&page);
+                    if current != last_ids {
+                        emit(out, json!({"type":"snapshot","phase":"live","ids":current,"revision":page.revision}))?;
+                        last_ids = current;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }.await;
+    // Signal both owners even when output or observation fails. Refresh futures stay
+    // polled through SDK shutdown so partial counts can be reported accurately.
+    drop(follows);
+    drop(live);
+    drop(snapshots);
+    client.shutdown();
+    let stopped = owner.await;
+    let mut cleanup: Result<()> = Ok(());
+    while let Some((url, result)) = profiles.next().await {
+        if outcome.is_ok() {
+            match result {
+                Ok(r) => {
+                    if let Err(e) = emit_report(out, "profile", url, &r) {
+                        cleanup = Err(e);
+                    }
+                }
+                Err(e) => {
+                    if let Err(e) = emit(
+                        out,
+                        json!({"type":"profile","relay":url,"end":"interrupted","accepted":0,"dropped":0,"detail":e.to_string()}),
+                    ) {
+                        cleanup = Err(e);
+                    }
+                }
+            }
+        }
+    }
+    pool.shutdown();
+    let drained = network.await;
+    outcome?;
+    stopped?;
+    drained??;
+    cleanup?;
+    emit(out, json!({"type":"stopped"}))
+}
+
+async fn watch_live<E: Clone>(
+    url: &str,
+    mut lease: applecider::sdk::Live<E>,
+) -> (
+    &str,
+    applecider::sdk::Live<E>,
+    std::result::Result<(), applecider::sdk::ReadError>,
+) {
+    let changed = lease.changed().await;
+    (url, lease, changed)
+}

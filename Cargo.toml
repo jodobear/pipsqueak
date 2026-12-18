@@ -1,0 +1,16 @@
+[package]
+name = "applecider-timeline"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[dependencies]
+applecider = { git = "https://github.com/jodobear/rustic-applesauce", rev = "abca682bb9deedab0e4b907c29dbcd75ecc7df1c" }
+futures = "0.3"
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "io-util"] }
+url = "2"
+rustix = { version = "1", features = ["fs"] }
+
+[dev-dependencies]
+tokio-tungstenite = "0.30"
