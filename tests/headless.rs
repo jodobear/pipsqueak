@@ -915,3 +915,131 @@ async fn repair_budget_and_timeout_leave_primary_and_second_unresolved() {
         );
     }
 }
+
+#[test]
+fn resilience_options_validate_before_network() {
+    let cache = Cache::new("");
+    let base = args(&cache, &["ws://127.0.0.1:12345".into()], 100);
+    let (secondary, _) = signed_notes(0);
+    for extra in [
+        vec!["--reconnect-attempts", "0"],
+        vec!["--reconnect-attempts", "3"],
+        vec!["--secondary-author", &secondary],
+    ] {
+        let mut input = base.clone();
+        input.extend(extra.into_iter().map(str::to_owned));
+        assert!(Config::parse(input).is_ok());
+    }
+    for extra in [
+        vec!["--reconnect-attempts", "4"],
+        vec!["--reconnect-attempts", "-1"],
+        vec!["--secondary-author", AUTHOR],
+        vec!["--secondary-author", "bad"],
+        vec!["--reconnect-attempts", "1", "--reconnect-attempts", "2"],
+    ] {
+        let mut input = base.clone();
+        input.extend(extra.into_iter().map(str::to_owned));
+        assert!(Config::parse(input).is_err());
+    }
+}
+
+#[tokio::test]
+async fn secondary_close_keeps_primary_socket_and_rejects_stale_replies() {
+    let (secondary, notes) = signed_notes(2);
+    let (listener, url) = listener().await;
+    let secondary_filter = secondary.clone();
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        let (mut primary, mut other) = (Value::Null, Value::Null);
+        let mut closed_tx = Some(closed_tx);
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let r: Value = serde_json::from_str(&text).unwrap();
+            if r[0] == "REQ" {
+                if r[2]["authors"] == json!([secondary_filter]) {
+                    assert_eq!(
+                        r[2],
+                        json!({"authors":[secondary_filter],"kinds":[1],"limit":50})
+                    );
+                    other = r[1].clone();
+                    ws.send(Message::Text(
+                        json!(["EVENT", other, notes[0]]).to_string().into(),
+                    ))
+                    .await
+                    .unwrap();
+                } else if r[2]["kinds"] == json!([1]) {
+                    primary = r[1].clone();
+                }
+                ws.send(Message::Text(json!(["EOSE", r[1]]).to_string().into()))
+                    .await
+                    .unwrap();
+            } else if r[0] == "CLOSE" && r[1] == other {
+                assert!(!primary.is_null());
+                ws.send(Message::Text(
+                    json!(["EVENT", other, notes[1]]).to_string().into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(
+                    json!(["CLOSED", other, "blocked: stale"])
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let event: Value = serde_json::from_str(NOTE).unwrap();
+                ws.send(Message::Text(
+                    json!(["EVENT", primary, event]).to_string().into(),
+                ))
+                .await
+                .unwrap();
+                closed_tx.take().unwrap().send(()).unwrap();
+            }
+        }
+    });
+    let (other_listener, other_url) = crate::listener().await;
+    let other_task = tokio::spawn(async move { relay(other_listener, "eose", false).await });
+    let cache = Cache::new("");
+    let mut input = args(&cache, &[url, other_url], 1000);
+    input.extend(["--secondary-author".into(), secondary]);
+    let mut app = App::start(&input);
+    loop {
+        let r = app.next().await;
+        if r["type"] == "secondary-snapshot" && r["ids"].as_array().unwrap().len() == 1 {
+            break;
+        }
+    }
+    app.input
+        .as_mut()
+        .unwrap()
+        .write_all(b"close-secondary\nclose-secondary\n")
+        .await
+        .unwrap();
+    let mut ack = false;
+    loop {
+        let r = app.next().await;
+        if r["type"] == "secondary-closed" {
+            ack = true;
+        }
+        if ack {
+            assert_ne!(r["type"], "secondary-snapshot");
+            assert_ne!(r["type"], "secondary-live");
+        }
+        if r["type"] == "snapshot" && r["ids"] == json!([ID]) {
+            break;
+        }
+    }
+    assert!(ack);
+    timeout(Duration::from_secs(2), closed_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    for r in app.finish(true).await {
+        assert_ne!(r["type"], "secondary-snapshot");
+        assert_ne!(r["type"], "secondary-live");
+    }
+    task.await.unwrap();
+    other_task.await.unwrap();
+}
+
