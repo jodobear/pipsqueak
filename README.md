@@ -40,7 +40,7 @@ Stdout: flushed JSONL. First record always cache snapshot, before networking:
 
 Changed feed IDs produce `snapshot` records with phase `live`. One selected
 author, kind 1, newest 50 retained events; SDK orders descending timestamp,
-ascending ID for ties. IDs unique. Cache events from other authors verified,
+ascending ID for ties. IDs unique. Without secondary view, cache events from other authors verified,
 then excluded. No cache rewriting.
 
 Each relay starts live kind-1 follow + finite kind-0 profile refresh concurrently.
