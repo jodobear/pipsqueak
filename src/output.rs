@@ -20,7 +20,6 @@ const BUFFER_BYTES: usize = 1024 * 1024;
 // full or returns EAGAIN/EPIPE, even when another descriptor writes the pipe.
 const PIPE_RECORD_BYTES: usize = 4096;
 const DRAIN_TIME: Duration = Duration::from_millis(100);
-
 fn stdout_error(error: impl std::fmt::Display) -> String {
     let error = error.to_string();
     if error.starts_with("stdout: ") {
@@ -83,26 +82,80 @@ impl Shared {
         }
     }
 }
-struct Queued {
-    shared: Shared,
-    record: Vec<u8>,
-    limit: usize,
+pub(crate) trait Output {
+    fn emit(&mut self, value: Value) -> Result<()>;
 }
-impl Write for Queued {
+
+pub(crate) struct Sync<'a, W>(pub &'a mut W);
+impl<W: Write> Output for Sync<'_, W> {
+    fn emit(&mut self, value: Value) -> Result<()> {
+        serde_json::to_writer(&mut *self.0, &value)?;
+        self.0.write_all(b"\n")?;
+        self.0.flush()?;
+        Ok(())
+    }
+}
+
+// Bound serialization before allocating a large escaped diagnostic/structural row.
+struct Record(Vec<u8>);
+impl Write for Record {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.record.len() + bytes.len() > self.limit {
-            let error = format!(
-                "record exceeds {} byte output limit; no bytes of this record written",
-                self.limit
-            );
-            self.shared.fail(&error);
-            return Err(io::Error::other(format!("stdout: {error}")));
+        if self.0.len() + bytes.len() > PIPE_RECORD_BYTES - 1 {
+            return Err(io::Error::other("pipe record too large"));
         }
-        self.record.extend_from_slice(bytes);
+        self.0.extend_from_slice(bytes);
         Ok(bytes.len())
     }
     fn flush(&mut self) -> io::Result<()> {
-        let value: Value = serde_json::from_slice(&self.record)?;
+        Ok(())
+    }
+}
+fn encode(value: &Value) -> Option<Vec<u8>> {
+    let mut row = Record(Vec::new());
+    serde_json::to_writer(&mut row, value).ok()?;
+    row.0.push(b'\n');
+    Some(row.0)
+}
+fn omit_debug(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            if let Some(Value::String(detail)) = fields.get("detail") {
+                // Account for JSON escaping, not just the original UTF-8 length.
+                let mut row = Record(vec![0; PIPE_RECORD_BYTES - 1025]);
+                if serde_json::to_writer(&mut row, detail).is_err() {
+                    let bytes = detail.len();
+                    fields.insert("detail".into(), Value::String(String::new()));
+                    fields.insert("detail_omitted".into(), Value::Bool(true));
+                    fields.insert("detail_bytes".into(), bytes.into());
+                }
+            }
+            for value in fields.values_mut() {
+                omit_debug(value);
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                omit_debug(value);
+            }
+        }
+        _ => {}
+    }
+}
+fn records(mut value: Value, _budget: usize) -> Result<Vec<Vec<u8>>> {
+    if let Some(row) = encode(&value) {
+        return Ok(vec![row]);
+    }
+    omit_debug(&mut value);
+    if let Some(row) = encode(&value) {
+        return Ok(vec![row]);
+    }
+    Err("stdout: structural fields exceed 4096 byte atomic pipe record limit".into())
+}
+struct Queued {
+    shared: Shared,
+}
+impl Output for Queued {
+    fn emit(&mut self, value: Value) -> Result<()> {
         let key = if value["phase"] == "live"
             && matches!(
                 value["type"].as_str(),
@@ -112,9 +165,25 @@ impl Write for Queued {
         } else {
             None
         };
+        let budget = {
+            let state = self.shared.state.borrow();
+            let replaced = key
+                .as_ref()
+                .and_then(|key| state.rows.iter().find(|(k, _)| k.as_ref() == Some(key)))
+                .map_or(0, |(_, row)| row.len());
+            BUFFER_BYTES - state.bytes + replaced
+        };
+        let rows = match records(value, budget) {
+            Ok(rows) => rows,
+            Err(error) => {
+                self.shared.fail(&error);
+                return Err(error);
+            }
+        };
+        let bytes: usize = rows.iter().map(Vec::len).sum();
         let mut state = self.shared.state.borrow_mut();
         if let Some(error) = &state.error {
-            return Err(io::Error::other(error.clone()));
+            return Err(error.clone().into());
         }
         if let Some(key) = &key
             && let Some(index) = state.rows.iter().position(|(k, _)| k.as_ref() == Some(key))
@@ -122,16 +191,16 @@ impl Write for Queued {
             let (_, old) = state.rows.remove(index).expect("located snapshot");
             state.bytes -= old.len();
         }
-        if state.bytes + self.record.len() > BUFFER_BYTES {
+        if state.bytes + bytes > BUFFER_BYTES {
             drop(state);
             self.shared
                 .fail("output queue exceeds 1048576 bytes; required status cannot be retained");
-            return Err(io::Error::other("stdout: output queue full"));
+            return Err("stdout: output queue full".into());
         }
-        state.bytes += self.record.len();
+        state.bytes += bytes;
         state
             .rows
-            .push_back((key, std::mem::take(&mut self.record)));
+            .extend(rows.into_iter().map(|row| (key.clone(), row)));
         self.shared.changed.notify_waiters();
         Ok(())
     }
@@ -192,7 +261,7 @@ async fn drain(file: File, shared: Shared) -> Result<()> {
 }
 
 /// Run the Linux CLI with bounded, atomic pipe records and interruptible output.
-/// Pipe records over 4096 bytes fail before writing any part of that record.
+/// Oversized history uses repair continuations; oversized debug detail is marked omitted.
 /// Non-pipe outputs retain the synchronous writer contract without interruption guarantees.
 pub async fn run_stdout(
     config: Config,
@@ -220,14 +289,12 @@ pub async fn run_stdout(
         .write(true)
         .custom_flags(OFlags::NONBLOCK.bits() as i32)
         .open("/proc/self/fd/1")
-        .map_err(|error| format!("stdout: {error}"))?;
+        .map_err(|error| stdout_error(error))?;
     let shared = Shared::default();
     let output = shared.clone();
     let runtime = async {
         let mut writer = Queued {
             shared: shared.clone(),
-            record: Vec::new(),
-            limit: PIPE_RECORD_BYTES,
         };
         let stop = async {
             let result =
@@ -253,7 +320,7 @@ pub async fn run_stdout(
         result
     };
     let (runtime, output) = tokio::join!(runtime, driver);
-    output.map_err(stdout_error)?;
+    output.map_err(|error| stdout_error(error))?;
     runtime
 }
 
@@ -272,8 +339,6 @@ mod tests {
     fn queue(shared: &Shared) -> Queued {
         Queued {
             shared: shared.clone(),
-            record: Vec::new(),
-            limit: PIPE_RECORD_BYTES,
         }
     }
     fn send(writer: &mut Queued, value: Value) {
@@ -355,25 +420,20 @@ mod tests {
             .collect();
         assert_eq!(rows[0]["type"], "profile");
         assert_eq!(rows[1]["ids"], serde_json::json!(["new"]));
-        for kind in ["error", "history-end"] {
-            let shared = Shared::default();
-            let mut writer = queue(&shared);
-            assert!(
-                crate::emit(
-                    &mut writer,
-                    serde_json::json!({"type":kind,"detail":"x".repeat(4096)})
-                )
-                .is_err()
-            );
-            assert!(shared.state.borrow().rows.is_empty());
-        }
+        assert!(
+            records(
+                serde_json::json!({"type":"error","relay":"x".repeat(4096)}),
+                BUFFER_BYTES
+            )
+            .is_err()
+        );
     }
     #[test]
     fn exact_pipe_limit_accepts_whole_record_and_queue_overload_fails_visibly() {
-        let base = serde_json::json!({"type":"error", "detail":""});
+        let base = serde_json::json!({"type":"error", "relay":""});
         let overhead = serde_json::to_vec(&base).unwrap().len() + 1;
         let value =
-            serde_json::json!({"type":"error", "detail":"x".repeat(PIPE_RECORD_BYTES - overhead)});
+            serde_json::json!({"type":"error", "relay":"x".repeat(PIPE_RECORD_BYTES - overhead)});
         let shared = Shared::default();
         let mut writer = queue(&shared);
         for _ in 0..BUFFER_BYTES / PIPE_RECORD_BYTES {

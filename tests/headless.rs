@@ -1649,7 +1649,10 @@ async fn blocked_stdout_stop_and_eof_retire_active_socket_before_drain() {
             .read_to_string(&mut stderr)
             .await
             .unwrap();
-        assert_eq!(stderr, "applecider-timeline: stdout: shutdown drain timed out after 100 ms; required output incomplete\n");
+        assert_eq!(
+            stderr,
+            "applecider-timeline: stdout: shutdown drain timed out after 100 ms; required output incomplete\n"
+        );
         timeout(Duration::from_secs(1), async {
             while let Some(message) = ws.next().await {
                 if message.is_err() || matches!(message, Ok(Message::Close(_))) {
@@ -1704,62 +1707,64 @@ async fn cli_broken_stdout_reports_failure_without_network_contact() {
 }
 
 #[tokio::test]
-async fn cli_oversized_status_fails_with_complete_jsonl_prefix() {
-    let cache = Cache::new("");
-    let (listener, url) = listener().await;
-    let task = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let mut ws = accept_async(stream).await.unwrap();
-        while let Some(Ok(Message::Text(text))) = ws.next().await {
-            let request: Value = serde_json::from_str(&text).unwrap();
-            if request[0] == "REQ" && request[2]["kinds"] == json!([1]) {
-                ws.send(Message::Text(
-                    json!([
-                        "CLOSED",
-                        request[1],
-                        "blocked: ".to_owned() + &"x".repeat(8192)
-                    ])
-                    .to_string()
-                    .into(),
-                ))
-                .await
-                .unwrap();
+async fn cli_oversized_status_keeps_healthy_sibling_and_stops() {
+    for detail in ["x".repeat(8192), "\\\"\n\u{0001}".repeat(3000)] {
+        let cache = Cache::new("");
+        let (listener, url) = listener().await;
+        let task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let request: Value = serde_json::from_str(&text).unwrap();
+                if request[0] == "REQ" && request[2]["kinds"] == json!([1]) {
+                    ws.send(Message::Text(
+                        json!(["CLOSED", request[1], "blocked: ".to_owned() + &detail])
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                }
             }
+        });
+        let (healthy, healthy_url) = crate::listener().await;
+        let sibling = tokio::spawn(relay(healthy, "eose", true));
+        let mut app = App::start(&args(&cache, &[url.clone(), healthy_url.clone()], 30000));
+        let (mut omitted, mut visible, mut error_seen) = (false, false, false);
+        while !omitted || !visible || !error_seen {
+            let record = app.next().await;
+            if record["relay"] == url && record["detail_omitted"] == true {
+                assert_eq!(record["detail"], "");
+                assert!(record["detail_bytes"].as_u64().unwrap() >= 8192);
+                if record["type"] == "live" {
+                    assert_eq!(record["end"], "closed");
+                    assert_eq!(record["accepted"], 0);
+                    omitted = true;
+                }
+                error_seen |= record["type"] == "error";
+            }
+            visible |= record["type"] == "snapshot" && record["ids"] == json!([ID]);
         }
-    });
-    let mut app = App::start(&args(&cache, &[url], 30000));
-    assert_eq!(app.next().await["phase"], "cache");
-    assert!(
-        !timeout(Duration::from_secs(1), app.child.wait())
+        assert!(app.child.try_wait().unwrap().is_none());
+        app.finish(true).await;
+        let mut stderr = String::new();
+        app.child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .await
+            .unwrap();
+        assert!(stderr.is_empty(), "{stderr}");
+        timeout(Duration::from_secs(1), task)
             .await
             .unwrap()
+            .unwrap();
+        timeout(Duration::from_secs(1), sibling)
+            .await
             .unwrap()
-            .success()
-    );
-    let mut stderr = String::new();
-    app.child
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut stderr)
-        .await
-        .unwrap();
-    assert!(
-        stderr.contains("stdout:") && stderr.contains("4096"),
-        "{stderr}"
-    );
-    let mut tail = String::new();
-    app.output.read_to_string(&mut tail).await.unwrap();
-    for row in tail.lines() {
-        assert_ne!(
-            serde_json::from_str::<Value>(row).unwrap()["type"],
-            "stopped"
-        );
+            .unwrap();
     }
-    timeout(Duration::from_secs(1), task)
-        .await
-        .unwrap()
-        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

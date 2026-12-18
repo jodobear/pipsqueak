@@ -220,11 +220,8 @@ pub fn load_cache(config: &Config) -> Result<EventStore> {
     Ok(store)
 }
 
-fn emit(out: &mut impl Write, value: Value) -> Result<()> {
-    serde_json::to_writer(&mut *out, &value)?;
-    out.write_all(b"\n")?;
-    out.flush()?;
-    Ok(())
+fn emit(out: &mut impl output::Output, value: Value) -> Result<()> {
+    out.emit(value)
 }
 
 fn ids(page: &Timeline) -> Vec<String> {
@@ -256,7 +253,7 @@ fn report<E: std::fmt::Debug>(
 }
 
 fn emit_report<E: std::fmt::Debug>(
-    out: &mut impl Write,
+    out: &mut impl output::Output,
     kind: &str,
     relay: &str,
     r: &RelayFetch<PooledRelayError<RelayOperationError<E>>>,
@@ -295,13 +292,21 @@ pub async fn run_with_commands(
     stop: impl Future<Output = Result<()>>,
     close_secondary: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<()> {
-    run_inner(config, store, out, stop, close_secondary, async { Ok(()) }).await
+    run_inner(
+        config,
+        store,
+        &mut output::Sync(out),
+        stop,
+        close_secondary,
+        async { Ok(()) },
+    )
+    .await
 }
 
 async fn run_inner(
     config: Config,
     store: EventStore,
-    out: &mut impl Write,
+    out: &mut impl output::Output,
     stop: impl Future<Output = Result<()>>,
     mut close_secondary: tokio::sync::oneshot::Receiver<()>,
     cache_ready: impl Future<Output = Result<()>>,
