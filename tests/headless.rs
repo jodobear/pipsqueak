@@ -678,9 +678,17 @@ async fn history_budget_timeout_malformed_and_stop_preserve_pending() {
         } else {
             loop {
                 let r = app.next().await;
-                let end = r["type"] == "history-end";
                 records.push(r);
-                if end {
+                // History reports and observations use independent channels. Wait
+                // for each positive control before asking runtime to stop.
+                let ended = records.iter().any(|r| r["type"] == "history-end");
+                let observed = records
+                    .iter()
+                    .any(|r| r["type"] == "snapshot" && r["phase"] == "live");
+                let profile = records
+                    .iter()
+                    .any(|r| r["type"] == "profile" && r["end"] == "eose");
+                if ended && observed && profile {
                     break;
                 }
             }
