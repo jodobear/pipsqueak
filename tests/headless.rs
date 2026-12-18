@@ -1555,3 +1555,409 @@ async fn cli_repeated_close_without_secondary_keeps_primary_silent_of_secondary(
     );
     task.await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocked_stdout_stop_and_eof_retire_active_socket_before_drain() {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    use std::io::{BufRead, Read, Write};
+    for stop in [true, false] {
+        let cache = Cache::new("");
+        let (listener, url) = listener().await;
+        let (read, write) = std::io::pipe().unwrap();
+        let mut filler = write.try_clone().unwrap();
+        if !stop {
+            let flags = fcntl_getfl(&filler).unwrap();
+            fcntl_setfl(&filler, flags | OFlags::NONBLOCK).unwrap();
+        }
+        let inherited = fcntl_getfl(&filler).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+            .args(args(&cache, &[url], 30000))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(write))
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut read = std::io::BufReader::new(read);
+        let mut cache_row = String::new();
+        read.read_line(&mut cache_row).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&cache_row).unwrap()["phase"],
+            "cache"
+        );
+        let (stream, _) = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        let mut requests = Vec::new();
+        while requests.len() < 2 {
+            let message = timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let Message::Text(text) = message {
+                let request: Value = serde_json::from_str(&text).unwrap();
+                if request[0] == "REQ" {
+                    requests.push(request);
+                }
+            }
+        }
+        fcntl_setfl(&filler, inherited | OFlags::NONBLOCK).unwrap();
+        let padding = format!("{}{{}}\n", " ".repeat(4093));
+        loop {
+            match filler.write(padding.as_bytes()) {
+                Ok(n) => assert_eq!(n, 4096),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                other => panic!("fill {other:?}"),
+            }
+        }
+        fcntl_setfl(&filler, inherited).unwrap();
+        // Finite refresh completes behind a full stdout pipe. Keep live active.
+        for request in &requests {
+            ws.send(Message::Text(
+                json!(["EOSE", request[1]]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let start = tokio::time::Instant::now();
+        if stop {
+            input.write_all(b"stop\n").await.unwrap();
+        } else {
+            drop(input);
+        }
+        let status = timeout(Duration::from_millis(1000), child.wait())
+            .await
+            .expect("must exit BEFORE stdout rescue drain")
+            .unwrap();
+        assert!(!status.success());
+        assert!(start.elapsed() < Duration::from_millis(1000));
+        assert_eq!(
+            fcntl_getfl(&filler).unwrap(),
+            inherited,
+            "stdout flags shared with parent must stay unchanged"
+        );
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .await
+            .unwrap();
+        assert!(
+            stderr.contains("stdout:") && stderr.contains("deadline"),
+            "{stderr}"
+        );
+        timeout(Duration::from_secs(1), async {
+            while let Some(message) = ws.next().await {
+                if message.is_err() || matches!(message, Ok(Message::Close(_))) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("socket retired before drain");
+        drop(filler);
+        let mut tail = String::new();
+        read.read_to_string(&mut tail).unwrap();
+        for row in tail.lines() {
+            let value: Value = serde_json::from_str(row).expect("no partial JSONL record");
+            assert_ne!(value["type"], "stopped");
+        }
+    }
+}
+
+#[tokio::test]
+async fn cli_broken_stdout_reports_failure_without_network_contact() {
+    let cache = Cache::new("");
+    let (listener, url) = listener().await;
+    let (read, write) = std::io::pipe().unwrap();
+    drop(read);
+    let output = timeout(
+        Duration::from_secs(1),
+        Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+            .args(args(&cache, &[url], 30000))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(write))
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+            .wait_with_output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("stdout:")
+    );
+    assert!(
+        timeout(Duration::from_millis(30), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn cli_oversized_status_fails_with_complete_jsonl_prefix() {
+    let cache = Cache::new("");
+    let (listener, url) = listener().await;
+    let task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let request: Value = serde_json::from_str(&text).unwrap();
+            if request[0] == "REQ" && request[2]["kinds"] == json!([1]) {
+                ws.send(Message::Text(
+                    json!([
+                        "CLOSED",
+                        request[1],
+                        "blocked: ".to_owned() + &"x".repeat(8192)
+                    ])
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            }
+        }
+    });
+    let mut app = App::start(&args(&cache, &[url], 30000));
+    assert_eq!(app.next().await["phase"], "cache");
+    assert!(
+        !timeout(Duration::from_secs(1), app.child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    let mut stderr = String::new();
+    app.child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .await
+        .unwrap();
+    assert!(
+        stderr.contains("stdout:") && stderr.contains("4096"),
+        "{stderr}"
+    );
+    let mut tail = String::new();
+    app.output.read_to_string(&mut tail).await.unwrap();
+    for row in tail.lines() {
+        assert_ne!(
+            serde_json::from_str::<Value>(row).unwrap()["type"],
+            "stopped"
+        );
+    }
+    timeout(Duration::from_secs(1), task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pipe_pressure_recovers_exact_latest_fifty_for_both_views() {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    use std::io::{Read, Write};
+    async fn row(reader: &mut std::io::PipeReader, pending: &mut Vec<u8>) -> Value {
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(end) = pending.iter().position(|b| *b == b'\n') {
+                    let bytes: Vec<_> = pending.drain(..=end).collect();
+                    return serde_json::from_slice(&bytes).expect("whole JSONL record");
+                }
+                let mut bytes = [0; 4096];
+                match reader.read(&mut bytes) {
+                    Ok(0) => panic!("unexpected EOF"),
+                    Ok(n) => pending.extend_from_slice(&bytes[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        tokio::time::sleep(Duration::from_millis(1)).await
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+    let (primary, primary_rows) = signed_notes(120);
+    let (secondary, secondary_rows) = signed_notes(120);
+    let mut expected = Vec::new();
+    for rows in [&primary_rows, &secondary_rows] {
+        let mut ids: Vec<_> = rows
+            .iter()
+            .map(|r| r["id"].as_str().unwrap().to_owned())
+            .collect();
+        ids.sort();
+        ids.truncate(50);
+        expected.push(json!(ids));
+    }
+    let cache = Cache::new("");
+    let (listener, url) = listener().await;
+    let mut input = args(&cache, &[url], 30000);
+    input[3] = primary;
+    input.extend(["--secondary-author".into(), secondary.clone()]);
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let mut filler = writer.try_clone().unwrap();
+    let flags = fcntl_getfl(&reader).unwrap();
+    fcntl_setfl(&reader, flags | OFlags::NONBLOCK).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+        .args(input)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(writer))
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut pending = Vec::new();
+    assert_eq!(row(&mut reader, &mut pending).await["phase"], "cache");
+    assert_eq!(row(&mut reader, &mut pending).await["phase"], "cache");
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut ws = accept_async(stream).await.unwrap();
+    let flags = fcntl_getfl(&filler).unwrap();
+    fcntl_setfl(&filler, flags | OFlags::NONBLOCK).unwrap();
+    let padding = format!("{}{{}}\n", " ".repeat(4093));
+    loop {
+        match filler.write(padding.as_bytes()) {
+            Ok(n) => assert_eq!(n, 4096),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            other => panic!("{other:?}"),
+        }
+    }
+    let mut requests = 0;
+    while requests < 3 {
+        let message = timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Message::Text(text) = message else {
+            continue;
+        };
+        let request: Value = serde_json::from_str(&text).unwrap();
+        if request[0] != "REQ" {
+            continue;
+        }
+        requests += 1;
+        if request[2]["kinds"] == json!([1]) {
+            let rows = if request[2]["authors"] == json!([secondary]) {
+                &secondary_rows
+            } else {
+                &primary_rows
+            };
+            for note in rows {
+                ws.send(Message::Text(
+                    json!(["EVENT", request[1], note]).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            }
+        }
+        ws.send(Message::Text(
+            json!(["EOSE", request[1]]).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(child.try_wait().unwrap().is_none());
+    drop(filler);
+    let mut seen = [false; 2];
+    while !seen.iter().all(|s| *s) {
+        let record = row(&mut reader, &mut pending).await;
+        for (i, kind) in ["snapshot", "secondary-snapshot"].iter().enumerate() {
+            if record["type"] == *kind && record["ids"] == expected[i] {
+                seen[i] = true;
+            }
+        }
+    }
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"stop\n")
+        .await
+        .unwrap();
+    loop {
+        if row(&mut reader, &mut pending).await["type"] == "stopped" {
+            break;
+        }
+    }
+    assert!(
+        timeout(Duration::from_secs(1), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    assert!(pending.is_empty());
+    timeout(Duration::from_secs(1), async {
+        while let Some(message) = ws.next().await {
+            if message.is_err() || matches!(message, Ok(Message::Close(_))) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn regular_stdout_preserves_shared_offset_and_append_flags() {
+    use std::io::{Read, Seek, Write};
+    for append in [false, true] {
+        let cache = Cache::new("");
+        let output_file = Cache::new("{}\n");
+        let (listener, url) = listener().await;
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .append(append)
+            .open(&output_file.0)
+            .unwrap();
+        file.seek(std::io::SeekFrom::End(0)).unwrap();
+        let before = rustix::fs::fcntl_getfl(&file).unwrap();
+        let stop = Cache::new("stop\n");
+        let output = Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+            .args(args(&cache, &[url], 30000))
+            .stdin(Stdio::from(std::fs::File::open(&stop.0).unwrap()))
+            .stdout(Stdio::from(file.try_clone().unwrap()))
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+            .wait_with_output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert_eq!(rustix::fs::fcntl_getfl(&file).unwrap(), before);
+        let end = file.stream_position().unwrap();
+        assert_eq!(
+            end,
+            file.metadata().unwrap().len(),
+            "child advances inherited shared file offset"
+        );
+        file.write_all(b"{}\n").unwrap();
+        file.rewind().unwrap();
+        let mut body = String::new();
+        file.read_to_string(&mut body).unwrap();
+        let rows: Vec<Value> = body
+            .lines()
+            .map(|row| serde_json::from_str(row).unwrap())
+            .collect();
+        assert_eq!(rows.first().unwrap(), &json!({}));
+        assert_eq!(rows[rows.len() - 2]["type"], "stopped");
+        assert_eq!(rows.last().unwrap(), &json!({}));
+        drop(listener);
+    }
+}
