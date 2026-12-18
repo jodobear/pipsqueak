@@ -1021,14 +1021,16 @@ async fn secondary_close_keeps_primary_socket_and_rejects_stale_replies() {
     let (other_listener, other_url) = crate::listener().await;
     let other_task = tokio::spawn(async move { relay(other_listener, "eose", false).await });
     let cache = Cache::new("");
+    let primary_url = url.clone();
     let mut input = args(&cache, &[url, other_url], 1000);
     input.extend(["--secondary-author".into(), secondary]);
     let mut app = App::start(&input);
-    loop {
+    let (mut secondary_visible, mut primary_eose) = (false, false);
+    while !secondary_visible || !primary_eose {
         let r = app.next().await;
-        if r["type"] == "secondary-snapshot" && r["ids"].as_array().unwrap().len() == 1 {
-            break;
-        }
+        secondary_visible |=
+            r["type"] == "secondary-snapshot" && r["ids"].as_array().unwrap().len() == 1;
+        primary_eose |= r["type"] == "live" && r["relay"] == primary_url && r["end"] == "eose";
     }
     app.input
         .as_mut()
