@@ -11,6 +11,10 @@ Separate Rust-only warm-read pilot found partial-page global/author ratios
 3.77x..4.10x because global scan stopped early. One pressured host limits both
 comparisons. Neither establishes language speed or saturation throughput.
 
+Separate [8,192 and 65,536 SDK release comparisons](scale-timeline-evidence.md)
+include guarded prefill and prospective runtime binding. Their samples and review
+status remain separate from this conditional 512 analysis and Rust-only pilot.
+
 ## SDK workload and measurement
 
 Rust SDK pin is `abca682bb9deedab0e4b907c29dbcd75ecc7df1c`. TS applesauce pin
