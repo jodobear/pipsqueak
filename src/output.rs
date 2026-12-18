@@ -21,6 +21,15 @@ const BUFFER_BYTES: usize = 1024 * 1024;
 const PIPE_RECORD_BYTES: usize = 4096;
 const DRAIN_TIME: Duration = Duration::from_millis(100);
 
+fn stdout_error(error: impl std::fmt::Display) -> String {
+    let error = error.to_string();
+    if error.starts_with("stdout: ") {
+        error
+    } else {
+        format!("stdout: {error}")
+    }
+}
+
 #[derive(Default)]
 struct State {
     rows: VecDeque<(Option<String>, Vec<u8>)>,
@@ -39,7 +48,7 @@ impl Shared {
         self.state
             .borrow_mut()
             .error
-            .get_or_insert_with(|| format!("stdout: {error}"));
+            .get_or_insert_with(|| stdout_error(error));
         self.changed.notify_waiters();
     }
     fn stopping(&self) {
@@ -176,7 +185,7 @@ async fn drain(file: File, shared: Shared) -> Result<()> {
             result = attempt => result?,
             _ = shared.changed.notified(), if !empty => {},
             _ = async { if let Some(deadline) = deadline.filter(|_| !empty) { tokio::time::sleep_until(deadline).await } else { std::future::pending().await } } => {
-                return Err("stdout: shutdown drain deadline exceeded; required output incomplete".into());
+                return Err("stdout: shutdown drain timed out after 100 ms; required output incomplete".into());
             }
         }
     }
@@ -244,7 +253,7 @@ pub async fn run_stdout(
         result
     };
     let (runtime, output) = tokio::join!(runtime, driver);
-    output.map_err(|error| format!("stdout: {error}"))?;
+    output.map_err(stdout_error)?;
     runtime
 }
 
@@ -297,7 +306,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("stdout: shutdown drain deadline")
+                .contains("stdout: shutdown drain timed out after 100 ms;")
         );
         assert!(start.elapsed() < Duration::from_millis(1000));
     }

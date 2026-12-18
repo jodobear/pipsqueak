@@ -1649,10 +1649,7 @@ async fn blocked_stdout_stop_and_eof_retire_active_socket_before_drain() {
             .read_to_string(&mut stderr)
             .await
             .unwrap();
-        assert!(
-            stderr.contains("stdout:") && stderr.contains("deadline"),
-            "{stderr}"
-        );
+        assert_eq!(stderr, "applecider-timeline: stdout: shutdown drain timed out after 100 ms; required output incomplete\n");
         timeout(Duration::from_secs(1), async {
             while let Some(message) = ws.next().await {
                 if message.is_err() || matches!(message, Ok(Message::Close(_))) {
