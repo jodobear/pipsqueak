@@ -740,6 +740,7 @@ async fn history_budget_timeout_malformed_and_stop_preserve_pending() {
             }
         }
         if matches!(mode, "malformed" | "malformed-final") {
+            assert_eq!(end["end"], "interrupted", "{mode}: {end}");
             assert_eq!(page["undecodable"], 1);
         }
         if mode == "timeout" {
