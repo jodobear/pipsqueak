@@ -23,6 +23,8 @@ use url::{Host, Url};
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 mod history;
+type Socket = applecider::relay::Nip01Codec<applecider::transport::ManagedSocket>;
+type Live = applecider::sdk::Live<applecider::client::FetchError<Socket>>;
 
 const MAX_RELAYS: usize = 8;
 const MAX_CACHE_BYTES: u64 = 16 * 1024 * 1024;
@@ -36,12 +38,15 @@ pub struct Config {
     relays: Vec<String>,
     timeout: Duration,
     history: Option<history::Options>,
+    secondary: Option<String>,
+    reconnect_attempts: usize,
 }
 
 impl Config {
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self> {
         let mut args = args.into_iter();
         let (mut cache, mut author, mut timeout) = (None, None, None);
+        let (mut secondary, mut reconnect_attempts) = (None, None);
         let mut relays = Vec::new();
         let mut history_options = std::collections::BTreeMap::new();
         let mut seen = HashSet::new();
@@ -58,6 +63,14 @@ impl Config {
                         return Err("timeout must be 1..=3600000 milliseconds".into());
                     }
                     timeout = Some(Duration::from_millis(ms));
+                }
+                "--secondary-author" if secondary.is_none() => secondary = Some(value),
+                "--reconnect-attempts" if reconnect_attempts.is_none() => {
+                    let n: usize = value.parse()?;
+                    if n > 3 {
+                        return Err("reconnect attempts must be 0..=3".into());
+                    }
+                    reconnect_attempts = Some(n);
                 }
                 "--relay" => {
                     let relay = validate_relay(&value)?;
@@ -83,18 +96,20 @@ impl Config {
             }
         }
         let author: String = author.ok_or("--author required")?;
-        if author.len() != 64
-            || !author
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return Err("author must be 64 lowercase hex characters".into());
+        validate_author(&author)?;
+        if let Some(other) = &secondary {
+            validate_author(other)?;
+            if other == &author {
+                return Err("secondary author must differ from primary".into());
+            }
         }
         if relays.is_empty() {
             return Err("at least one --relay required".into());
         }
         let history = history::Options::parse(history_options, &relays)?;
         Ok(Self {
+            secondary,
+            reconnect_attempts: reconnect_attempts.unwrap_or(0),
             history,
             cache: cache.ok_or("--cache required")?,
             author,
@@ -111,6 +126,17 @@ impl Config {
             ..Default::default()
         }
     }
+}
+
+fn validate_author(author: &str) -> Result<()> {
+    if author.len() != 64
+        || !author
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("author must be 64 lowercase hex characters".into());
+    }
+    Ok(())
 }
 
 fn validate_relay(input: &str) -> Result<String> {
@@ -183,7 +209,9 @@ pub fn load_cache(config: &Config) -> Result<EventStore> {
         let event = VerifiedEvent::try_from(event)
             .map_err(|e| format!("cache line {number}: verification failed: {e}"))?;
         // Verify all rows, even outside the selected author. Retain selected rows only.
-        if event.as_event().pubkey == config.author {
+        if event.as_event().pubkey == config.author
+            || config.secondary.as_ref() == Some(&event.as_event().pubkey)
+        {
             store.insert(event, None, now());
         }
     }
@@ -251,6 +279,18 @@ pub async fn run(
     out: &mut impl Write,
     stop: impl Future<Output = Result<()>>,
 ) -> Result<()> {
+    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    run_with_commands(config, store, out, stop, rx).await
+}
+
+/// Run with close-secondary notifications. Dropping this channel does not stop the client.
+pub async fn run_with_commands(
+    config: Config,
+    store: EventStore,
+    out: &mut impl Write,
+    stop: impl Future<Output = Result<()>>,
+    mut close_secondary: tokio::sync::mpsc::UnboundedReceiver<()>,
+) -> Result<()> {
     let size = Capacity::new(50)?;
     let filter = config.filter(1, 50);
     let mut last_ids = ids(&store.timeline(&filter, size));
@@ -258,22 +298,43 @@ pub async fn run(
         out,
         json!({"type":"snapshot","phase":"cache","ids":last_ids}),
     )?;
+    let secondary_filter = config.secondary.as_ref().map(|author| Filter {
+        authors: Some(vec![author.clone()]),
+        kinds: Some(vec![1]),
+        limit: Some(50),
+        ..Default::default()
+    });
+    let mut secondary_ids = secondary_filter
+        .as_ref()
+        .map(|f| ids(&store.timeline(f, size)))
+        .unwrap_or_default();
+    if secondary_filter.is_some() {
+        emit(
+            out,
+            json!({"type":"secondary-snapshot","phase":"cache","ids":secondary_ids}),
+        )?;
+    }
     let (pool, network) = WebSocketPool::new(WebSocketRelayFactory, Default::default())?;
     let relays = config
         .relays
         .iter()
         .map(|url| pool.relay(url))
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let (client, owner) = WebSocketClient::open(store, Capacity::new(MAX_RELAYS * 2 + 1)?, now);
+    let (client, owner) = WebSocketClient::open(store, Capacity::new(MAX_RELAYS * 2 + 2)?, now);
     let owner = tokio::spawn(owner);
     let network = tokio::spawn(network);
     let mut snapshots = client.observe(filter.clone(), size);
+    let mut secondary_snapshots = secondary_filter.clone().map(|f| client.observe(f, size));
+    let mut secondary_admission = secondary_filter.map(|f| Box::pin(client.follow(&relays[0], f)));
+    let mut secondary_live: Option<Live> = None;
+    let mut secondary_closed = false;
+    let mut retries = std::collections::HashMap::<&str, usize>::new();
     let mut follows = FuturesUnordered::new();
     let mut profiles = FuturesUnordered::new();
     for (relay, url) in relays.iter().zip(&config.relays) {
         let follow_client = client.clone();
         let filter = filter.clone();
-        follows.push(async move { (url, follow_client.follow(relay, filter).await) });
+        follows.push(admit(url, follow_client, relay, filter, Duration::ZERO));
         let client = client.clone();
         let profile = config.filter(0, 1);
         profiles.push(async move { (url, client.refresh(relay, profile, config.timeout).await) });
@@ -305,8 +366,43 @@ pub async fn run(
     let outcome: Result<()> = async {
         loop {
             tokio::select! {
-                Some(record) = history_rx.recv() => { emit(out, record)?; }
+                biased;
                 result = &mut stop => { result?; break; }
+                Some(()) = close_secondary.recv() => {
+                    if !secondary_closed {
+                        secondary_admission.take();
+                        secondary_live.take();
+                        secondary_snapshots.take();
+                        secondary_closed = true;
+                        emit(out, json!({"type":"secondary-closed","scope":"secondary","local_cancelled":true}))?;
+                    }
+                }
+                result = async { secondary_admission.as_mut().unwrap().await }, if secondary_admission.is_some() => {
+                    secondary_admission.take();
+                    match result {
+                        Ok(lease) => {
+                            emit_report(out, "secondary-live", &config.relays[0], &lease.report())?;
+                            secondary_live = Some(lease);
+                        }
+                        Err(e) => emit(out, json!({"type":"secondary-error","detail":e.to_string()}))?,
+                    }
+                }
+                changed = async { secondary_live.as_mut().unwrap().changed().await }, if secondary_live.is_some() => {
+                    emit_report(out, "secondary-live", &config.relays[0], &secondary_live.as_ref().unwrap().report())?;
+                    if changed.is_err() {
+                        secondary_live.take();
+                        emit(out, json!({"type":"secondary-live-ended","relay":config.relays[0]}))?;
+                    }
+                }
+                page = async { secondary_snapshots.as_mut().unwrap().next().await }, if secondary_snapshots.is_some() => {
+                    let page = page.ok_or("secondary observation ended unexpectedly")??;
+                    let current = ids(&page);
+                    if current != secondary_ids {
+                        emit(out, json!({"type":"secondary-snapshot","phase":"live","ids":current,"revision":page.revision}))?;
+                        secondary_ids = current;
+                    }
+                }
+                Some(record) = history_rx.recv() => { emit(out, record)?; }
                 Some((url, result)) = follows.next(), if !follows.is_empty() => {
                     match result {
                         Ok(lease) => {
@@ -329,7 +425,24 @@ pub async fn run(
                 Some((url, lease, changed)) = live.next(), if !live.is_empty() => {
                     emit_report(out, "live", url, &lease.report())?;
                     if changed.is_ok() { live.push(watch_live(url, lease)); }
-                    else { emit(out, json!({"type":"live-ended","relay":url,"detail":"report stream ended"}))?; }
+                    else {
+                        let interrupted = transport_interruption(&lease.report());
+                        drop(lease);
+                        emit(out, json!({"type":"live-ended","relay":url,"detail":"report stream ended"}))?;
+                        if interrupted {
+                            let used = retries.entry(url).or_default();
+                            emit(out, json!({"type":"live-interrupted","relay":url,"scope":"primary-live","coverage":"unresolved"}))?;
+                            if *used < config.reconnect_attempts {
+                                *used += 1;
+                                let delay = Duration::from_millis(100 * (1 << (*used - 1)));
+                                emit(out, json!({"type":"live-retry","relay":url,"scope":"primary-live","attempt":*used,"limit":config.reconnect_attempts,"backoff_ms":delay.as_millis(),"filter":filter,"coverage":"unresolved"}))?;
+                                let index = config.relays.iter().position(|r| r == url).expect("configured source");
+                                follows.push(admit(url, client.clone(), &relays[index], filter.clone(), delay));
+                            } else {
+                                emit(out, json!({"type":"live-exhausted","relay":url,"scope":"primary-live","attempts":*used,"limit":config.reconnect_attempts,"coverage":"unresolved"}))?;
+                            }
+                        }
+                    }
                 }
                 page = snapshots.next() => {
                     let page = page.ok_or("SDK observation ended unexpectedly")??;
@@ -345,6 +458,9 @@ pub async fn run(
     }.await;
     // Signal both owners even when output or observation fails. Refresh futures stay
     // polled through SDK shutdown so partial counts can be reported accurately.
+    drop(secondary_admission);
+    drop(secondary_live);
+    drop(secondary_snapshots);
     drop(follows);
     drop(history_start_tx);
     drop(live);
@@ -402,4 +518,41 @@ async fn watch_live<E: Clone>(
 ) {
     let changed = lease.changed().await;
     (url, lease, changed)
+}
+
+fn transport_interruption(r: &RelayFetch<applecider::client::FetchError<Socket>>) -> bool {
+    use applecider::transport::{ConnectionError, ConnectionEvent, ManagedSocketEvent};
+    let Some(FetchEnd::Failed(PooledRelayError::Relay(RelayOperationError::Transport(
+        ManagedSocketEvent::Connection(ConnectionEvent::Disconnected { cause, .. }),
+    )))) = &r.end
+    else {
+        return false;
+    };
+    match cause.as_ref() {
+        ConnectionError::Read(_)
+        | ConnectionError::Write(_)
+        | ConnectionError::RemoteClosed(_)
+        | ConnectionError::ConnectTimeout => true,
+        ConnectionError::RemoteClose { code, .. } => {
+            matches!(code, 1000 | 1001 | 1006 | 1011 | 1012 | 1013)
+        }
+        // Handshake rejection can be policy. Never infer retryability from diagnostic text.
+        _ => false,
+    }
+}
+
+async fn admit<'a>(
+    url: &'a str,
+    client: WebSocketClient,
+    relay: &'a applecider::relay::PooledRelay<Socket>,
+    filter: Filter,
+    delay: Duration,
+) -> (
+    &'a str,
+    std::result::Result<Live, applecider::sdk::ReadError>,
+) {
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
+    (url, client.follow(relay, filter).await)
 }
