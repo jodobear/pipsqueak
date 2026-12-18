@@ -148,6 +148,8 @@ CLI validation and connection retirement.
 
 Fixture: published [NIP-13 mined note](https://github.com/nostr-protocol/nips/blob/master/13.md#example-mined-note).
 
+See [development and SDK replay](AGENTS.md#sdk-replay).
+
 ## Measurement evidence
 
 [Conditional 512-event SDK comparison and Rust-only warm-read pilot](docs/live-timeline-evidence.md).
