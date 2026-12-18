@@ -121,12 +121,19 @@ def render(groups):
     blue, orange = '#0072B2', '#D55E00'
     for n in [8192, 65536]:
         rows = [g for g in groups if g['N'] == n]
-        fig, (ratio, absolute) = plt.subplots(2, 1, figsize=(9, 8), dpi=200)
+        fig = plt.figure(figsize=(9, 8), dpi=200)
+        grid = fig.add_gridspec(2, 2, width_ratios=[5, 1], wspace=.14)
+        ratio = fig.add_subplot(grid[0, 0])
+        medians = fig.add_subplot(grid[0, 1], sharey=ratio)
+        absolute = fig.add_subplot(grid[1, :])
+        medians.set_axis_off()
+        medians.text(1, 1.04, 'Median', transform=medians.transAxes, ha='right', fontsize=12)
         labels = [g['view'].title() + ' / ' + ('JS' if g['partner'] == 'js' else 'full-WASM') for g in rows]
         for idx, g in enumerate(rows):
             mid, lo, hi = spread(g['ratios'])
             ratio.errorbar(mid, idx, xerr=[[mid-lo], [hi-mid]], fmt='o', color=blue, capsize=5, lw=2)
-            ratio.text(78, idx, f'{mid:.2f}x', va='center', ha='right', fontsize=12)
+            medians.text(1, idx, f'{mid:.2f}x', transform=medians.get_yaxis_transform(),
+                         va='center', ha='right', fontsize=12)
             for rt, off, color, marker in [('rust', -.15, blue, 'o'), ('ts', .15, orange, 's')]:
                 mid, lo, hi = spread([p[rt]['p95Ms'] for p in g['pairs']])
                 absolute.errorbar(mid, idx+off, xerr=[[mid-lo], [hi-mid]], fmt=marker,
@@ -141,7 +148,7 @@ def render(groups):
         hits=sum(v >= 100 for g in rows for v in g['ratios'])
         fig.suptitle(f'{n:,}-event SDK adapters', x=.06, ha='left', fontsize=19, weight='bold', y=.98)
         fig.text(.06,.927,f'Median and observed range of 3 pairs/group. {hits}/12 reach 100x p95.', fontsize=12)
-        fig.text(.06,.025,'Native output and batching included. One throttled host.\nStrict parent audit passed. '+('Independent 8,192 raw review confirmed.' if n==8192 else '65,536 independent review pending.'),fontsize=10)
+        fig.text(.06,.025,'Paced foreground with native output and batching. One throttled host.\nEligible foreground IDs per run: 383 dense / 48 sparse.',fontsize=10)
         fig.subplots_adjust(left=.28,right=.97,top=.865,bottom=.13,hspace=.45)
         fig.savefig(HERE/f'p95-{n}.png',dpi=200);plt.close(fig)
 

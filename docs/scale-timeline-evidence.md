@@ -5,10 +5,10 @@ Zero pairs reached 100x for external p95 or paced rate at either size. Median
 TS/Rust p95 ratios span 22.78x..40.68x at 8,192 and 21.85x..49.66x at 65,536.
 Native output and batching costs remain included. One throttled host limits inference.
 
-Both 32-process releases passed strict parent audit. Audited rows and summaries
-match campaign originals byte-for-byte. Independent 8,192 raw review confirmed
-results. Independent 65,536 review remains pending. This report verifies extracted
-arithmetic and source anchors, without claiming another raw-ledger audit or signoff.
+Both 32-process releases passed strict audit. Audited rows and summaries match
+campaign originals byte-for-byte. Independent raw reviews confirmed both sizes.
+This report reproduces extracted arithmetic and source anchors, rather than
+repeating those raw-ledger audits.
 
 These releases are separate from [conditional 512-event results and Rust-only warm
 reads](live-timeline-evidence.md). Scale runs add prefill, prospective runtime
@@ -18,7 +18,8 @@ binding, priority and activation changes. No pooling across those scopes.
 
 Each chart shows paired TS/Rust p95 median with observed min/max over three pairs
 per group, then absolute per-runtime p95 median and observed range in milliseconds.
-Dashed line marks 100x target. Axes start at zero. Whiskers are observed variation,
+Right-hand column lists median ratios separately from plotted values. Dashed
+line marks 100x target. Axes start at zero. Whiskers are observed variation,
 not confidence intervals. Absolute medians do not determine median paired ratios.
 
 ![8,192-event SDK comparison. All paired p95 ranges remain below 100x. Rust medians are below 1 ms and TS medians range from 17 to 30 ms.](scale-timeline-evidence/p95-8192.png)
@@ -27,11 +28,10 @@ Figure 1. 8,192-event external p95 ratios and absolute times. All 12 pairs miss
 100x. Dense full-WASM includes Rust p95 of 2.508 ms, giving a 6.745x pair despite
 28.367x group median. No removal of that eligible result.
 
-![65,536-event SDK comparison. All paired p95 ranges remain below 100x. Rust medians are below 1 ms and TS medians range from 18 to 28 ms. Independent review pending.](scale-timeline-evidence/p95-65536.png)
+![65,536-event SDK comparison. All paired p95 ranges remain below 100x. Rust medians are below 1 ms and TS medians range from 18 to 28 ms.](scale-timeline-evidence/p95-65536.png)
 
 Figure 2. 65,536-event external p95 ratios and absolute times. All 12 pairs miss
 100x. Sparse full-WASM includes Rust p95 of 1.536 ms, giving an 11.820x pair.
-Strict parent audit passed, with independent review pending.
 
 | Retained N | View / TS verifier | Paired p95 TS/Rust median [min, max] | Absolute p95 median ms, Rust / TS | Paced Rust/TS median |
 |---:|---|---:|---:|---:|
@@ -52,8 +52,8 @@ Latencies preserve audited values and eligible-ID order, with identities omitted
 Extraction checked each latency against first observation minus first send and
 matched every paired ratio and absolute summary against anchored audited reports.
 
-External latency uses first parent stdout observation minus first controller
-foreground send. Nearest-rank p95 uses all 383 dense or 48 sparse eligible IDs,
+For each eligible ID, external latency is first stdout observation minus first
+foreground send, both on controller clock. Nearest-rank p95 uses all 383 dense or 48 sparse eligible IDs,
 rank 364 or 46. Missing eligible IDs censor p95 rather than permitting an
 observed-only percentile. Pair ratio is TS p95 / Rust p95. A 100x hit requires
 ratio >=100. Each size has 12 misses, zero hits and zero excluded pairs.
@@ -108,7 +108,7 @@ not test overflow or eviction. No transient capacity guarantee claimed.
 Both accepted-prefill barriers and EOSE precede profile activation. Foreground
 origin follows R1 profile result by 50 ms. Silent R2 profile timeout overlaps
 foreground. All 24 foreground bursts use fixed cutoffs, with final burst of 15
-notes after 23 bursts of 16. Each live ID has R1/R1/R2 deliveries. Parent audit
+notes after 23 bursts of 16. Each live ID has R1/R1/R2 deliveries. Raw audit
 checks exact signed retained rows, source sets and ordered cutoff projections.
 Accepted final counters are 16,126/8,063 at 8,192 and 130,814/65,407 at 65,536.
 
@@ -122,9 +122,9 @@ Controller used CPU6 with unchanged inherited nice0. Clients used CPUs0/2 and
 nice19. Recorded topology has three distinct physical cores. Launch sidecars bind
 priority and affinity to raw process PID, without continuously monitoring priority.
 Prospective absolute Node 26.15.0 binding and actual executable hashes passed
-strict parent audit, without 512 post hoc identity correction. Runtime/bundle
+strict audit, without 512 post hoc identity correction. Runtime/bundle
 hashes and source anchors appear in [provenance](scale-timeline-evidence/provenance.json).
-No source or input drift accepted by parent audits. This slice checks small anchored
+No source or input drift accepted by raw audits. This slice checks small anchored
 reports and samples without rehashing multi-gigabyte event ledgers.
 
 No release run has omitted or late eligible IDs, cutoff misses or burst crossings.
@@ -138,9 +138,10 @@ is startup-through-schedule readiness, not isolated prefill duration. Across all
 
 Same Intel Core i7-1355U Linux host used powersave governor and performance energy
 preference. Endpoint frequencies do not establish frequency throughout campaign.
-Host logs contain high pressure in unlabeled third pressure block. Its some avg10
-is 89.97% before and 88.83% after at 8,192, then 94.96%/81.40% at 65,536.
-Labels do not support attributing this block to a specific resource.
+At 8,192, host logs leave pressure blocks unlabeled. Third block has some avg10
+89.97% before and 88.83% after, without evidence for resource attribution.
+At 65,536, logs explicitly label CPU, memory and IO pressure. IO some avg10 is
+94.96% before and 81.40% after. IO full avg10 is 90.43%/77.89%.
 
 | Retained N | Core throttle deltas CPU0 / CPU2 / CPU6 | Package counter deltas CPU0 / CPU2 / CPU6 |
 |---:|---:|---:|
@@ -151,7 +152,8 @@ Package counters observe same package and must not be summed. Before/after
 snapshots establish counter changes, without attributing measured latency to
 throttling, priority or another process. Host was not established quiet. No claim
 that controller priority change caused improvement. Provenance retains raw counter
-endpoints and unlabeled pressure samples beside source hashes.
+endpoints and pressure samples beside source hashes. Only 8,192 samples remain
+unlabeled. At 65,536, provenance preserves explicit resource labels from logs.
 
 Separate six-run correctness trials per size passed raw integrity. At 8,192,
 four of six trials were timing-ineligible with 12 total missed cutoffs. At 65,536,

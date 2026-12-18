@@ -26,7 +26,8 @@
     "e-sdk-scale-pairs/parent-65536/raw.sha256": "24789ef52006e76ef8437813bb71dc05b3a4e30bdb5b40e5ec2b47357c3825a6",
     "e-sdk-scale-controller-v2/matrix-65536-audit.json": "161ce23c0179bd87a54383a099095515f8273f48a3ad5d9f57041e03ba7f8735",
     "e-sdk-scale-pairs/policy.json": "95a26eb6293c9a81fe9a923700a502ee228956c0204c00e4f39ba772ba658b17",
-    "e-8192-review-fdc93f3/REVIEW.md": "715fe2989195ceb5d0d4aa8fea8f454448c01212298353c36430d100886add0e"
+    "e-8192-review-fdc93f3/REVIEW.md": "715fe2989195ceb5d0d4aa8fea8f454448c01212298353c36430d100886add0e",
+    "e-65536-review-4288d25/REVIEW.md": "2018d913da6d490b0ea55537792b1bafd41d60ac5bf300f7ce14e44bea04d2fe"
   },
   "runtimeSHA256": {
     "node": "8d6c23efd53826dd23137d83c44b504c0909357067947bfc3245513ad42027c6",
@@ -104,14 +105,21 @@
           "cpu6_core": 1913,
           "cpu6_package": 263587
         },
-        "unlabeledPressureBlocks": [
-          ["some", "0.00 avg60=0.03 avg300=0.12 total=52494072481"],
-          ["full", "0.00 avg60=0.00 avg300=0.00 total=0"],
-          ["some", "0.00 avg60=0.00 avg300=0.00 total=1979934475"],
-          ["full", "0.00 avg60=0.00 avg300=0.00 total=1617215218"],
-          ["some", "94.96 avg60=94.02 avg300=89.42 total=1648729741763"],
-          ["full", "90.43 avg60=89.15 avg300=82.64 total=1374520643108"]
-        ]
+        "pressureByResource": {
+          "cpu": [
+            ["some", "0.00 avg60=0.03 avg300=0.12 total=52494072481"],
+            ["full", "0.00 avg60=0.00 avg300=0.00 total=0"]
+          ],
+          "memory": [
+            ["some", "0.00 avg60=0.00 avg300=0.00 total=1979934475"],
+            ["full", "0.00 avg60=0.00 avg300=0.00 total=1617215218"]
+          ],
+          "io": [
+            ["some", "94.96 avg60=94.02 avg300=89.42 total=1648729741763"],
+            ["full", "90.43 avg60=89.15 avg300=82.64 total=1374520643108"]
+          ]
+        },
+        "pressureLabels": ["/proc/pressure/cpu", "/proc/pressure/memory", "/proc/pressure/io"]
       },
       {
         "thermalCounts": {
@@ -122,14 +130,21 @@
           "cpu6_core": 1916,
           "cpu6_package": 353672
         },
-        "unlabeledPressureBlocks": [
-          ["some", "0.07 avg60=0.09 avg300=0.02 total=52507793222"],
-          ["full", "0.00 avg60=0.00 avg300=0.00 total=0"],
-          ["some", "0.00 avg60=0.00 avg300=0.00 total=1980637325"],
-          ["full", "0.00 avg60=0.00 avg300=0.00 total=1617886240"],
-          ["some", "81.40 avg60=81.00 avg300=82.01 total=1651353839301"],
-          ["full", "77.89 avg60=74.47 avg300=74.98 total=1376857081453"]
-        ]
+        "pressureByResource": {
+          "cpu": [
+            ["some", "0.07 avg60=0.09 avg300=0.02 total=52507793222"],
+            ["full", "0.00 avg60=0.00 avg300=0.00 total=0"]
+          ],
+          "memory": [
+            ["some", "0.00 avg60=0.00 avg300=0.00 total=1980637325"],
+            ["full", "0.00 avg60=0.00 avg300=0.00 total=1617886240"]
+          ],
+          "io": [
+            ["some", "81.40 avg60=81.00 avg300=82.01 total=1651353839301"],
+            ["full", "77.89 avg60=74.47 avg300=74.98 total=1376857081453"]
+          ]
+        },
+        "pressureLabels": ["/proc/pressure/cpu", "/proc/pressure/memory", "/proc/pressure/io"]
       }
     ]
   },
@@ -234,5 +249,9 @@
         "exclusions": []
       }
     ]
+  },
+  "independentReviews": {
+    "8192": "confirmed",
+    "65536": "confirmed"
   }
 }
