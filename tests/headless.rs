@@ -1187,3 +1187,202 @@ async fn reconnect_replays_selector_ties_and_rejects_retired_operation() {
     sibling_task.await.unwrap();
 }
 
+#[tokio::test]
+async fn retries_lifetime_cap_closed_default_and_stop_in_backoff() {
+    for mode in [
+        "cap",
+        "closed",
+        "unprefixed",
+        "policy",
+        "default",
+        "stop",
+        "eof",
+    ] {
+        let (listener, url) = listener().await;
+        let connections = if mode == "cap" { 3 } else { 1 };
+        let task = tokio::spawn(async move {
+            for _ in 0..connections {
+                let (stream, _) = timeout(Duration::from_secs(2), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut ws = accept_async(stream).await.unwrap();
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let r: Value = serde_json::from_str(&text).unwrap();
+                    if r[0] != "REQ" {
+                        continue;
+                    }
+                    ws.send(Message::Text(json!(["EOSE", r[1]]).to_string().into()))
+                        .await
+                        .unwrap();
+                    if r[2]["kinds"] == json!([1]) {
+                        if mode == "closed" || mode == "unprefixed" {
+                            let reason = if mode == "closed" {
+                                "blocked: local policy"
+                            } else {
+                                "finished"
+                            };
+                            ws.send(Message::Text(
+                                json!(["CLOSED", r[1], reason]).to_string().into(),
+                            ))
+                            .await
+                            .unwrap();
+                            while let Some(Ok(message)) = ws.next().await {
+                                if let Message::Text(text) = message {
+                                    let next: Value = serde_json::from_str(&text).unwrap();
+                                    assert!(
+                                        !(next[0] == "CLOSE" && next[1] == r[1]),
+                                        "terminal CLOSED needs no redundant CLOSE"
+                                    );
+                                }
+                            }
+                        } else if mode == "policy" {
+                            ws.send(Message::Close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                                code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
+                                reason: "local policy".into(),
+                            }))).await.unwrap();
+                        }
+                        break;
+                    }
+                }
+            }
+            assert!(
+                timeout(Duration::from_millis(500), listener.accept())
+                    .await
+                    .is_err(),
+                "unexpected reconnect: {mode}"
+            );
+        });
+        let cache = Cache::new("");
+        let mut input = args(&cache, &[url], 1000);
+        if mode != "default" {
+            input.extend(["--reconnect-attempts".into(), "2".into()]);
+        }
+        let mut app = App::start(&input);
+        let mut retries = 0;
+        loop {
+            let r = app.next().await;
+            if r["type"] == "live-retry" {
+                retries += 1;
+            }
+            let done = match mode {
+                "cap" | "default" => r["type"] == "live-exhausted",
+                "closed" | "unprefixed" | "policy" => r["type"] == "live-ended",
+                _ => r["type"] == "live-retry",
+            };
+            if done {
+                break;
+            }
+        }
+        assert_eq!(
+            retries,
+            match mode {
+                "cap" => 2,
+                "stop" | "eof" => 1,
+                _ => 0,
+            }
+        );
+        app.finish(mode != "eof").await;
+        task.await.unwrap();
+    }
+}
+
+#[test]
+fn secondary_cache_rows_share_store_keep_exact_separate_views() {
+    let (secondary, rows) = signed_notes(1);
+    let cache = Cache::new(&format!("{NOTE}{}\n", rows[0]));
+    let mut input = args(&cache, &["ws://127.0.0.1:12345".into()], 100);
+    input.extend(["--secondary-author".into(), secondary.clone()]);
+    let store = load_cache(&Config::parse(input).unwrap()).unwrap();
+    assert_eq!(store.len(), 2);
+    for (author, expected) in [
+        (AUTHOR.to_owned(), json!([ID])),
+        (secondary, json!([rows[0]["id"]])),
+    ] {
+        let filter = applecider::Filter {
+            authors: Some(vec![author]),
+            kinds: Some(vec![1]),
+            limit: Some(50),
+            ..Default::default()
+        };
+        let page = store.timeline(&filter, applecider::streams::Capacity::new(50).unwrap());
+        let ids: Vec<_> = page
+            .events
+            .iter()
+            .map(|e| e.as_event().id.clone())
+            .collect();
+        assert_eq!(json!(ids), expected);
+    }
+}
+
+#[tokio::test]
+async fn close_secondary_before_admission_is_local_and_idempotent() {
+    let (secondary, _) = signed_notes(0);
+    let (listener, url) = listener().await;
+    let (ready, stop) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        let mut ready = Some(ready);
+        let mut requests = 0;
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let r: Value = serde_json::from_str(&text).unwrap();
+            if r[0] == "REQ" {
+                assert_eq!(r[2]["authors"], json!([AUTHOR]));
+                requests += 1;
+                if requests == 2 {
+                    ready.take().unwrap().send(()).unwrap();
+                }
+            }
+        }
+        assert_eq!(requests, 2);
+    });
+    let cache = Cache::new("");
+    let mut input = args(&cache, &[url], 1000);
+    input.extend(["--secondary-author".into(), secondary]);
+    let config = Config::parse(input).unwrap();
+    let store = load_cache(&config).unwrap();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tx.send(()).unwrap();
+    tx.send(()).unwrap();
+    drop(tx);
+    let mut output = Vec::new();
+    timeout(
+        Duration::from_secs(3),
+        applecider_timeline::run_with_commands(
+            config,
+            store,
+            &mut output,
+            async {
+                stop.await?;
+                Ok(())
+            },
+            rx,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let records: Vec<Value> = String::from_utf8(output)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let index = records
+        .iter()
+        .position(|r| r["type"] == "secondary-closed")
+        .unwrap();
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r["type"] == "secondary-closed")
+            .count(),
+        1
+    );
+    assert!(
+        records[index + 1..]
+            .iter()
+            .all(|r| !r["type"].as_str().unwrap().starts_with("secondary-"))
+    );
+    task.await.unwrap();
+}
