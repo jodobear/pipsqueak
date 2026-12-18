@@ -44,7 +44,7 @@ def validate(data, provenance):
         require(r['eligible'] == eligible, 'wrong eligible denominator')
         for key in ['late', 'neverVisible']:
             require(type(r[key]) is int and r[key] >= 0, 'invalid visibility count')
-        require(r['late'] + r['neverVisible'] <= eligible, 'visibility categories overlap or exceed denominator')
+        require(r['late'] + r['neverVisible'] <= eligible, 'combined late+omitted count exceeds eligible denominator')
         require(len(r['offerSlipMs']) == 24, 'missing offer slips')
         slip = max(finite(x) for x in r['offerSlipMs'])
         expected = {'slow reader, no timing comparison', 'cutoff miss', 'omitted/censored/late eligible IDs'}
@@ -78,7 +78,8 @@ def validate(data, provenance):
         if rust:
             p = r['post_final_admission_measurement']
             require(p['available'] is True and p['foreground_statistics_available'] is True, 'foreground stats unavailable')
-            require(stats['queue_wait_lower']['p95_ns'] <= stats['queue_wait_upper']['p95_ns'], 'queue bounds reversed')
+            require(all(stats['queue_wait_lower'][key] <= stats['queue_wait_upper'][key]
+                        for key in ['min_ns', 'p95_ns', 'max_ns']), 'queue bounds reversed')
         else:
             require(r['post_final_admission_measurement'] is None and stats['batch_schedule_to_fire']['samples'] == 24,
                     'TS timer cannot become Rust queue statistic')

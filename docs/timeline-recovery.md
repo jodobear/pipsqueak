@@ -23,8 +23,8 @@ R1/R1/R2 duplicates. Final retained N includes profile, with newest 50 displayed
 
 Figure 1. Orange counts eligible IDs first seen more than 200 ms after first send.
 Purple counts eligible IDs never seen in any captured snapshot. Categories are
-disjoint, with no invented latency for omissions. Stored totals include all N
-signed events, not just selected or visible IDs. Counts are single cases, without
+disjoint according to raw-ID audits, with no invented latency for omissions.
+Stored totals include all N signed events, not just selected or visible IDs. Counts are single cases, without
 confidence intervals or relative-speed claims.
 
 | Retained N | Case | Late, then visible | Never visible | Sampled pipe_write | Max offer slip ms |
@@ -160,11 +160,14 @@ or approving broader input parity. Historical pilot review found broader parity
 failures and weaker reusable gating, so cached-page evidence remains narrow.
 
 Offline checker requires exact cases/sizes, integrity/pause evidence, exit 0,
-disjoint visibility categories, retained totals, original schedule exclusions,
-actual crypto counts and queue-scope availability. It computes cache summary and
-renders figure from same data. Deterministic tests preserve positives and reject
-missing/repeated/wrong-size cases, nonzero exit, lost pause/exclusion, count overflow,
-missing hash path, unavailable queue scope and invalid cache sample. Run from repo:
+retained totals, original schedule exclusions, actual crypto counts and queue-scope
+availability. Count-only checks require combined late+omitted <= eligible. They
+cannot establish disjointness, which raw-ID audits verified separately. Queue
+summaries require lower <= upper for minima, p95 and maxima. Checker computes
+cache summary and renders figure from same data. Deterministic tests preserve
+positives and reject missing/repeated/wrong-size cases, nonzero exit, lost pause/exclusion, count overflow,
+missing hash path, unavailable queue scope, inverted queue bounds and invalid
+cache sample. Equal queue bounds remain valid controls. Run from repo:
 
 ```sh
 export TMPDIR="$HOME/.cache/tmp" TMP="$HOME/.cache/tmp" TEMP="$HOME/.cache/tmp"

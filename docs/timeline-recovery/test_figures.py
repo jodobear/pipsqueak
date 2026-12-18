@@ -61,6 +61,23 @@ class RecoveryEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'unavailable'):
             self.check()
 
+    def test_inverted_queue_bounds(self):
+        for key in ['min_ns', 'p95_ns', 'max_ns']:
+            with self.subTest(key=key):
+                data = copy.deepcopy(self.data)
+                stats = data['diagnostics'][0]['foreground']
+                stats['queue_wait_lower'][key] = stats['queue_wait_upper'][key] + 1
+                with self.assertRaisesRegex(ValueError, 'queue bounds reversed'):
+                    figures.validate(data, self.provenance)
+
+    def test_equal_queue_bounds(self):
+        for key in ['min_ns', 'p95_ns', 'max_ns']:
+            with self.subTest(key=key):
+                data = copy.deepcopy(self.data)
+                stats = data['diagnostics'][0]['foreground']
+                stats['queue_wait_lower'][key] = stats['queue_wait_upper'][key]
+                self.assertIs(figures.validate(data, self.provenance), data)
+
     def test_bad_cache_sample(self):
         self.data['cachedPage'][0]['cacheFirstMs'] = float('nan')
         with self.assertRaisesRegex(ValueError, 'number'):
