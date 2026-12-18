@@ -377,81 +377,87 @@ pub async fn run_with_commands(
                         emit(out, json!({"type":"secondary-closed","scope":"secondary","local_cancelled":true}))?;
                     }
                 }
-                result = async { secondary_admission.as_mut().unwrap().await }, if secondary_admission.is_some() => {
-                    secondary_admission.take();
-                    match result {
-                        Ok(lease) => {
-                            emit_report(out, "secondary-live", &config.relays[0], &lease.report())?;
-                            secondary_live = Some(lease);
+                result = async {
+                    // Cancellation has priority; data sources retain fair polling.
+                    tokio::select! {
+                        result = async { secondary_admission.as_mut().unwrap().await }, if secondary_admission.is_some() => {
+                            secondary_admission.take();
+                            match result {
+                                Ok(lease) => {
+                                    emit_report(out, "secondary-live", &config.relays[0], &lease.report())?;
+                                    secondary_live = Some(lease);
+                                }
+                                Err(e) => emit(out, json!({"type":"secondary-error","detail":e.to_string()}))?,
+                            }
                         }
-                        Err(e) => emit(out, json!({"type":"secondary-error","detail":e.to_string()}))?,
-                    }
-                }
-                changed = async { secondary_live.as_mut().unwrap().changed().await }, if secondary_live.is_some() => {
-                    emit_report(out, "secondary-live", &config.relays[0], &secondary_live.as_ref().unwrap().report())?;
-                    if changed.is_err() {
-                        secondary_live.take();
-                        emit(out, json!({"type":"secondary-live-ended","relay":config.relays[0]}))?;
-                    }
-                }
-                page = async { secondary_snapshots.as_mut().unwrap().next().await }, if secondary_snapshots.is_some() => {
-                    let page = page.ok_or("secondary observation ended unexpectedly")??;
-                    let current = ids(&page);
-                    if current != secondary_ids {
-                        emit(out, json!({"type":"secondary-snapshot","phase":"live","ids":current,"revision":page.revision}))?;
-                        secondary_ids = current;
-                    }
-                }
-                Some(record) = history_rx.recv() => { emit(out, record)?; }
-                Some((url, result)) = follows.next(), if !follows.is_empty() => {
-                    match result {
-                        Ok(lease) => {
+                        changed = async { secondary_live.as_mut().unwrap().changed().await }, if secondary_live.is_some() => {
+                            emit_report(out, "secondary-live", &config.relays[0], &secondary_live.as_ref().unwrap().report())?;
+                            if changed.is_err() {
+                                secondary_live.take();
+                                emit(out, json!({"type":"secondary-live-ended","relay":config.relays[0]}))?;
+                            }
+                        }
+                        page = async { secondary_snapshots.as_mut().unwrap().next().await }, if secondary_snapshots.is_some() => {
+                            let page = page.ok_or("secondary observation ended unexpectedly")??;
+                            let current = ids(&page);
+                            if current != secondary_ids {
+                                emit(out, json!({"type":"secondary-snapshot","phase":"live","ids":current,"revision":page.revision}))?;
+                                secondary_ids = current;
+                            }
+                        }
+                        Some(record) = history_rx.recv() => { emit(out, record)?; }
+                        Some((url, result)) = follows.next(), if !follows.is_empty() => {
+                            match result {
+                                Ok(lease) => {
+                                    emit_report(out, "live", url, &lease.report())?;
+                                    live.push(watch_live(url, lease));
+                                }
+                                Err(e) => emit(out, json!({"type":"error","operation":"follow","relay":url,"detail":e.to_string()}))?,
+                            }
+                            // Live admission finishes before history starts. No remote EOSE needed.
+                            if follows.is_empty() && let Some(start) = history_start_tx.take() {
+                                let _ = start.send(());
+                            }
+                        }
+                        Some((url, result)) = profiles.next(), if !profiles.is_empty() => {
+                            match result {
+                                Ok(r) => emit_report(out, "profile", url, &r)?,
+                                Err(e) => emit(out, json!({"type":"profile","relay":url,"end":"failed","accepted":0,"dropped":0,"detail":e.to_string()}))?,
+                            }
+                        }
+                        Some((url, lease, changed)) = live.next(), if !live.is_empty() => {
                             emit_report(out, "live", url, &lease.report())?;
-                            live.push(watch_live(url, lease));
+                            if changed.is_ok() { live.push(watch_live(url, lease)); }
+                            else {
+                                let interrupted = transport_interruption(&lease.report());
+                                drop(lease);
+                                emit(out, json!({"type":"live-ended","relay":url,"detail":"report stream ended"}))?;
+                                if interrupted {
+                                    let used = retries.entry(url).or_default();
+                                    emit(out, json!({"type":"live-interrupted","relay":url,"scope":"primary-live","coverage":"unresolved"}))?;
+                                    if *used < config.reconnect_attempts {
+                                        *used += 1;
+                                        let delay = Duration::from_millis(100 * (1 << (*used - 1)));
+                                        emit(out, json!({"type":"live-retry","relay":url,"scope":"primary-live","attempt":*used,"limit":config.reconnect_attempts,"backoff_ms":delay.as_millis(),"filter":filter,"coverage":"unresolved"}))?;
+                                        let index = config.relays.iter().position(|r| r == url).expect("configured source");
+                                        follows.push(admit(url, client.clone(), &relays[index], filter.clone(), delay));
+                                    } else {
+                                        emit(out, json!({"type":"live-exhausted","relay":url,"scope":"primary-live","attempts":*used,"limit":config.reconnect_attempts,"coverage":"unresolved"}))?;
+                                    }
+                                }
+                            }
                         }
-                        Err(e) => emit(out, json!({"type":"error","operation":"follow","relay":url,"detail":e.to_string()}))?,
-                    }
-                    // Live admission finishes before history starts. No remote EOSE needed.
-                    if follows.is_empty() && let Some(start) = history_start_tx.take() {
-                        let _ = start.send(());
-                    }
-                }
-                Some((url, result)) = profiles.next(), if !profiles.is_empty() => {
-                    match result {
-                        Ok(r) => emit_report(out, "profile", url, &r)?,
-                        Err(e) => emit(out, json!({"type":"profile","relay":url,"end":"failed","accepted":0,"dropped":0,"detail":e.to_string()}))?,
-                    }
-                }
-                Some((url, lease, changed)) = live.next(), if !live.is_empty() => {
-                    emit_report(out, "live", url, &lease.report())?;
-                    if changed.is_ok() { live.push(watch_live(url, lease)); }
-                    else {
-                        let interrupted = transport_interruption(&lease.report());
-                        drop(lease);
-                        emit(out, json!({"type":"live-ended","relay":url,"detail":"report stream ended"}))?;
-                        if interrupted {
-                            let used = retries.entry(url).or_default();
-                            emit(out, json!({"type":"live-interrupted","relay":url,"scope":"primary-live","coverage":"unresolved"}))?;
-                            if *used < config.reconnect_attempts {
-                                *used += 1;
-                                let delay = Duration::from_millis(100 * (1 << (*used - 1)));
-                                emit(out, json!({"type":"live-retry","relay":url,"scope":"primary-live","attempt":*used,"limit":config.reconnect_attempts,"backoff_ms":delay.as_millis(),"filter":filter,"coverage":"unresolved"}))?;
-                                let index = config.relays.iter().position(|r| r == url).expect("configured source");
-                                follows.push(admit(url, client.clone(), &relays[index], filter.clone(), delay));
-                            } else {
-                                emit(out, json!({"type":"live-exhausted","relay":url,"scope":"primary-live","attempts":*used,"limit":config.reconnect_attempts,"coverage":"unresolved"}))?;
+                        page = snapshots.next() => {
+                            let page = page.ok_or("SDK observation ended unexpectedly")??;
+                            let current = ids(&page);
+                            if current != last_ids {
+                                emit(out, json!({"type":"snapshot","phase":"live","ids":current,"revision":page.revision}))?;
+                                last_ids = current;
                             }
                         }
                     }
-                }
-                page = snapshots.next() => {
-                    let page = page.ok_or("SDK observation ended unexpectedly")??;
-                    let current = ids(&page);
-                    if current != last_ids {
-                        emit(out, json!({"type":"snapshot","phase":"live","ids":current,"revision":page.revision}))?;
-                        last_ids = current;
-                    }
-                }
+                    Ok::<(), Box<dyn Error + Send + Sync>>(())
+                } => { result?; }
             }
         }
         Ok(())
