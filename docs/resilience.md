@@ -145,13 +145,47 @@ fails. Output errors identify stdout on stderr. Successful exit still flushes
 complete JSONL records, with stopped last. Failure can leave a valid prefix and
 must not be interpreted as normal stopped. No detached blocking output worker.
 
-Each pipe record, including newline, must fit Linux PIPE_BUF of 4096 bytes.
-Oversized diagnostics or history summaries fail before writing any bytes of that
-record. No truncation, split-record protocol or invented history outcome. Prior
-records already flushed remain valid. This explicit output limit can reject a
-large history-end summary that synchronous output previously accepted. Redirect
-to a regular file or use a draining library writer when larger rows are needed.
-A full newest-50 snapshot fits the pipe limit with existing ID format.
+Each pipe record, including newline, fits Linux PIPE_BUF of 4096 bytes. Ordinary
+records retain their existing JSONL representation. Only an oversized history-end
+uses a lossless continuation group:
+
+```json
+{"type":"history-repair-part","group":1,"index":0,"work":{"second":100,"primary_relay":"ws://127.0.0.1:8080","repair_relay":null,"resolved":false,"pending":null,"status":"unauthorized"}}
+{"type":"history-end-parts","group":1,"repair_count":1,"relay":"ws://127.0.0.1:8080","end":"budget","requests":2,"request_budget":2,"counters":{},"counters_complete":true,"primary_pending":null,"complete":false}
+```
+
+Example shows shape; an actual one-repair summary normally fits one record.
+One history traversal per invocation, group always 1. Parts retain each original
+repair object exactly, in array order, including pending filters, source, status
+and outcome. Terminal retains every original final field except type and
+unresolved_repairs; adds group and exact repair_count. It never emits history-end
+with a false empty or partial array. Migrate consumers to buffer repair parts,
+require indices 0 through repair_count minus one exactly once, then reconstruct
+history-end by replacing terminal type, removing group/repair_count and assigning
+ordered work objects to unresolved_repairs. Missing terminal, missing/duplicate
+index, wrong group or count mismatch means incomplete output. stopped alone
+cannot complete a group. Old consumers must treat absent history-end as unknown.
+
+Continuation serialization shares the 1 MiB queue budget. Groups preflight before
+queue admission. A single repair object or terminal's structural fields that
+cannot fit 4096 bytes fail explicitly before any group record is queued. Other
+oversized structural records also fail without partial writes. Reduce oversized
+caller-supplied fields or use regular-file stdout / a draining library writer.
+No structured outcome, pending filter or source gets silently truncated.
+
+If a pipe record exceeds 4096 bytes, debug detail fields whose JSON string encoding
+exceeds 1024 bytes become an empty detail string, with detail_omitted true and
+detail_bytes equal to original detail string's UTF-8 byte length before JSON
+escaping. Nested detail fields follow the same rule. Structured fields stay.
+Normal-size records retain detail unchanged. Long relay CLOSED/error diagnostic
+text alone cannot stop healthy siblings. Consumers needing full diagnostic text
+can use non-pipe output; omission markers are explicit lossy debug metadata.
+A full newest-50 snapshot fits one pipe record with existing ID format.
+
+Timeout stderr is exactly stdout: shutdown drain timed out after 100 ms; required
+output incomplete, preceded by the CLI's applecider-timeline prefix. Deadline is
+measured from stop/EOF, not reset by progress or cleanup. No normal success on
+required output failure.
 
 Pipe owner reopens /proc/self/fd/1 with O_NONBLOCK. It never changes flags on
 inherited stdout's shared open file description; inherited blocking/nonblocking
