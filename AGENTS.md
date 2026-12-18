@@ -2,6 +2,8 @@
 
 Use shared [contribution, API and review rules](https://github.com/jodobear/rustic-applesauce/blob/master/CONTRIBUTING.md#review), [checks](https://github.com/jodobear/rustic-applesauce/blob/master/CONTRIBUTING.md#checks) and [incremental delivery](https://github.com/jodobear/rustic-applesauce/blob/master/docs/PRODUCT.md#incremental-delivery). Keep local caller priorities below.
 
+Apply shared [parallel-work safety](https://github.com/jodobear/rustic-applesauce/blob/master/AGENTS.md#parallel-development): one writer per checkout, separate Cargo targets, integrate only released commits, rerun affected checks after integration. Apply shared [recurring-failure prevention](https://github.com/jodobear/rustic-applesauce/blob/master/AGENTS.md#while-working): assign one prevention owner per recurring failure. These links import only these safety rules; use this repo's commands and local trust guidance.
+
 ## Executable acceptance
 
 Before features, define permanent independent [executable acceptance](https://github.com/jodobear/rustic-applesauce/blob/master/docs/TESTING.md#executable-behavior). Use local cases below. Keep unsupported behavior visible; preserve app priorities and architecture choices within observable acceptance.
