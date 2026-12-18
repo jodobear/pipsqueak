@@ -1,6 +1,6 @@
 # applecider-timeline
 
-Headless Rust client, E1 + E2a + E2b. Linux native CLI; Ghostty TUI deferred.
+Headless Rust client, E1 + E2a + E2b + E2c. Linux native CLI; Ghostty TUI deferred.
 SDK owns verification, storage, sorting, relay pool. Exact SDK rev pinned in
 Cargo.toml; Cargo.lock committed. No SDK internals used.
 
@@ -118,7 +118,9 @@ repair filter. History ends while live feed continues until stop/EOF.
 Cache bounded to 16 MiB, row to 256 KiB. One SDK store retains at most 65,536
 events; SDK evicts by insertion age. Feed shows newest 50 retained matches,
 not guaranteed complete history. Slow observation can skip intermediate revisions.
-Output requires draining stdout; blocked output can delay stop.
+Linux pipe output has bounded buffering and interruptible shutdown. See
+[output limits](docs/resilience.md#bounded-pipe-output). Non-pipe stdout and
+injected synchronous writers still require promptly draining writes.
 
 Reusable entry points: Config::parse, load_cache, run. Runtime accepts injected
 stop future + writer. Next slice can attach TUI input/rendering here. Profile

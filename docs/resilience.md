@@ -1,6 +1,6 @@
 # Secondary view and live reconnect
 
-E2b extends E1/E2a. Same cache-first output, one verified SDK store, ordered
+E2c extends E1/E2a/E2b. Same cache-first output, one verified SDK store, ordered
 newest-50 primary projection. SDK pin remains `abca682bb9deedab0e4b907c29dbcd75ecc7df1c`.
 
 ## CLI
@@ -117,10 +117,9 @@ Loopback tests exercise separate authors, shared-socket CLOSE after EOSE, stale
 EVENT/CLOSED, verified replay duplicates plus unseen tie, sibling-source progress,
 terminal CLOSED/policy close, lifetime cap, default-disabled retries, stop/EOF
 in backoff and close before admission. No real relays, production keys, TUI,
-persistence updates, blocked-stdout fix, performance or coverage claims.
+persistence updates, performance or coverage claims.
 
-Output still requires draining stdout. SDK can coalesce intermediate reports
-and snapshots. Tests inject stale operation IDs over current socket; they do not
+SDK can coalesce intermediate reports and snapshots. Tests inject stale operation IDs over current socket; they do not
 establish arbitrary OS scheduling behavior. No SDK change or workaround used.
 
 Existing library `run` remains available. `run_with_commands` accepts
@@ -129,3 +128,41 @@ Existing library `run` remains available. `run_with_commands` accepts
 retains whole-client shutdown. Dropping sender alone does not close secondary or
 stop runtime. Receiver disables polling after send or sender drop; absent view
 never polls close signal.
+
+
+## Bounded pipe output
+
+Linux CLI pipe stdout uses a nonblocking output owner. Both cache records finish
+before network setup. Pending live snapshots coalesce per view; replacement moves
+to queue end, after earlier statuses. Statuses never silently drop. Queue holds
+at most 1 MiB serialized records, plus one record under construction. Queue
+exhaustion fails with stderr and exit 1. SDK/store bounds remain unchanged.
+
+Stop/EOF cancels reads and retry timers, retires sockets, awaits SDK and pool
+owners. Output gets 100 ms after stop/EOF to drain remaining required records.
+A permanently full pipe exits nonzero without rescue drain. Broken pipe also
+fails. Output errors identify stdout on stderr. Successful exit still flushes
+complete JSONL records, with stopped last. Failure can leave a valid prefix and
+must not be interpreted as normal stopped. No detached blocking output worker.
+
+Each pipe record, including newline, must fit Linux PIPE_BUF of 4096 bytes.
+Oversized diagnostics or history summaries fail before writing any bytes of that
+record. No truncation, split-record protocol or invented history outcome. Prior
+records already flushed remain valid. This explicit output limit can reject a
+large history-end summary that synchronous output previously accepted. Redirect
+to a regular file or use a draining library writer when larger rows are needed.
+A full newest-50 snapshot fits the pipe limit with existing ID format.
+
+Pipe owner reopens /proc/self/fd/1 with O_NONBLOCK. It never changes flags on
+inherited stdout's shared open file description; inherited blocking/nonblocking
+flags remain unchanged. Other writers may interleave whole records; consumers
+must reserve stdout for this process to obtain its JSONL stream. Atomic writes
+protect this process's records, not data supplied by another writer. Linux and
+procfs required for this path. No promise for arbitrary devices, network files,
+or external writers' data.
+
+Non-pipe CLI output retains synchronous output behavior, including shared file
+offsets, append flags and terminals. Library run/run_with_commands signatures
+and draining-writer behavior remain. Arbitrary user Write implementations cannot
+be interrupted while their synchronous write/flush call blocks. New run_stdout
+entry point owns the CLI pipe path; it adds no public SDK API or SDK pin change.
