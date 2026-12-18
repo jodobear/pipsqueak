@@ -189,3 +189,6 @@ MPLCONFIGDIR="$HOME/.cache/tmp/applecider-evidence-mpl" \
 Committed extracts support arithmetic reproduction, not full campaign replication.
 Source anchors pin original audited rows, summaries, policy and host logs. Full
 signed fixtures, executables and raw ledgers remain outside this extract.
+
+[Output-pause recovery, observed verifier work and historical first cached page](timeline-recovery.md)
+use separate untimed and historical evidence, without changing these paired release results.

@@ -154,3 +154,6 @@ See [development and SDK replay](AGENTS.md#sdk-replay).
 
 [Conditional 512-event SDK comparison and Rust-only warm-read pilot](docs/live-timeline-evidence.md).
 Raw sample arithmetic, tracked charts and limits; external SDK adapters, separate from CLI behavior.
+
+[Output-pause recovery and work evidence](docs/timeline-recovery.md) covers separate
+SDK adapter diagnostics and narrow historical E1 cached-page observations.
