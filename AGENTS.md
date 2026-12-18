@@ -1,11 +1,10 @@
 # Working on applecider-timeline
 
-Follow Applecider's [incremental delivery](https://github.com/jodobear/rustic-applesauce/blob/master/docs/PRODUCT.md#incremental-delivery) and [review rules](https://github.com/jodobear/rustic-applesauce/blob/master/CONTRIBUTING.md#review). Ship one usable caller behavior per step. Name expected results and cleanup before editing. Preserve behavior during replacements. Review redesign and performance changes separately.
+Use shared [contribution, API and review rules](https://github.com/jodobear/rustic-applesauce/blob/master/CONTRIBUTING.md#review), [checks](https://github.com/jodobear/rustic-applesauce/blob/master/CONTRIBUTING.md#checks) and [incremental delivery](https://github.com/jodobear/rustic-applesauce/blob/master/docs/PRODUCT.md#incremental-delivery). Keep local caller priorities below.
 
-- Keep one writer per checkout and separate Cargo targets. Stagger heavy checks if measurements show contention. Integrate only released commits and rerun affected cases after rebasing.
-- Apply the [semantic and lifecycle checks](https://github.com/jodobear/rustic-applesauce/blob/master/docs/TESTING.md#behavior-across-implementations) to relevant changes. Record upstream omissions and intentional differences in the [shared inventory](https://github.com/jodobear/rustic-applesauce/blob/master/docs/NOSTR-FIELD-GUIDE.md#applesauce-capabilities).
-- Save deterministic regressions and passing controls. When a failure class recurs, give one owner a preventive test or check. Add a scoped rule only when automation cannot observe it.
-- Keep caller expectations independent. Show before and after evidence for removed coverage, changed snapshots, weaker assertions or benchmark baselines. Require independent review for those changes or any check exception.
+## Executable acceptance
+
+Before features, define permanent independent [executable acceptance](https://github.com/jodobear/rustic-applesauce/blob/master/docs/TESTING.md#executable-behavior). Use local cases below. Keep unsupported behavior visible; preserve app priorities and architecture choices within observable acceptance.
 
 ## Timeline review
 
