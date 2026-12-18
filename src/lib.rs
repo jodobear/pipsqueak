@@ -279,17 +279,17 @@ pub async fn run(
     out: &mut impl Write,
     stop: impl Future<Output = Result<()>>,
 ) -> Result<()> {
-    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_tx, rx) = tokio::sync::oneshot::channel();
     run_with_commands(config, store, out, stop, rx).await
 }
 
-/// Run with close-secondary notifications. Dropping this channel does not stop the client.
+/// Run with one close-secondary signal. Sender drop alone does not close or stop.
 pub async fn run_with_commands(
     config: Config,
     store: EventStore,
     out: &mut impl Write,
     stop: impl Future<Output = Result<()>>,
-    mut close_secondary: tokio::sync::mpsc::UnboundedReceiver<()>,
+    mut close_secondary: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<()> {
     let size = Capacity::new(50)?;
     let filter = config.filter(1, 50);
@@ -327,7 +327,7 @@ pub async fn run_with_commands(
     let mut secondary_snapshots = secondary_filter.clone().map(|f| client.observe(f, size));
     let mut secondary_admission = secondary_filter.map(|f| Box::pin(client.follow(&relays[0], f)));
     let mut secondary_live: Option<Live> = None;
-    let mut secondary_closed = false;
+    let mut close_pending = config.secondary.is_some();
     let mut retries = std::collections::HashMap::<&str, usize>::new();
     let mut follows = FuturesUnordered::new();
     let mut profiles = FuturesUnordered::new();
@@ -368,12 +368,12 @@ pub async fn run_with_commands(
             tokio::select! {
                 biased;
                 result = &mut stop => { result?; break; }
-                Some(()) = close_secondary.recv() => {
-                    if !secondary_closed {
+                result = &mut close_secondary, if close_pending => {
+                    close_pending = false;
+                    if result.is_ok() {
                         secondary_admission.take();
                         secondary_live.take();
                         secondary_snapshots.take();
-                        secondary_closed = true;
                         emit(out, json!({"type":"secondary-closed","scope":"secondary","local_cancelled":true}))?;
                     }
                 }

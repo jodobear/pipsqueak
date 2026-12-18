@@ -23,12 +23,13 @@ impl std::os::fd::AsRawFd for Input {
     }
 }
 
-async fn stop_input(close: tokio::sync::mpsc::UnboundedSender<()>) -> Result<()> {
+async fn stop_input(close: tokio::sync::oneshot::Sender<()>) -> Result<()> {
+    let mut close = Some(close);
     let fd: OwnedFd = rustix::io::dup(std::io::stdin())?;
     let file = File::from(fd);
     let flags = fcntl_getfl(&file)?;
     if file.metadata()?.is_file() {
-        return read_regular(file, &close);
+        return read_regular(file, &mut close);
     }
     fcntl_setfl(&file, flags | OFlags::NONBLOCK)?;
     // SAFETY: Input owns its File and never replaces or closes its descriptor.
@@ -40,7 +41,7 @@ async fn stop_input(close: tokio::sync::mpsc::UnboundedSender<()>) -> Result<()>
                 return Err(error.into());
             }
             // epoll rejects /dev/null. Its nonblocking read returns EOF directly.
-            return read_regular(&mut input.file, &close);
+            return read_regular(&mut input.file, &mut close);
         }
     };
     let mut line = Vec::new();
@@ -50,7 +51,7 @@ async fn stop_input(close: tokio::sync::mpsc::UnboundedSender<()>) -> Result<()>
         match ready.try_io(|fd| (&fd.get_ref().file).read(&mut bytes)) {
             Ok(Ok(0)) => return Ok(()),
             Ok(Ok(n)) => {
-                if consume(&mut line, &bytes[..n], &close)? {
+                if consume(&mut line, &bytes[..n], &mut close)? {
                     return Ok(());
                 }
             }
@@ -63,14 +64,16 @@ async fn stop_input(close: tokio::sync::mpsc::UnboundedSender<()>) -> Result<()>
 fn consume(
     line: &mut Vec<u8>,
     bytes: &[u8],
-    close: &tokio::sync::mpsc::UnboundedSender<()>,
+    close: &mut Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<bool> {
     for &byte in bytes {
         if byte == b'\n' {
             if line == b"stop" || line == b"stop\r" {
                 return Ok(true);
             }
-            if line == b"close-secondary" || line == b"close-secondary\r" {
+            if (line == b"close-secondary" || line == b"close-secondary\r")
+                && let Some(close) = close.take()
+            {
                 let _ = close.send(());
             }
             line.clear();
@@ -84,7 +87,10 @@ fn consume(
     Ok(false)
 }
 
-fn read_regular(mut file: impl Read, close: &tokio::sync::mpsc::UnboundedSender<()>) -> Result<()> {
+fn read_regular(
+    mut file: impl Read,
+    close: &mut Option<tokio::sync::oneshot::Sender<()>>,
+) -> Result<()> {
     let mut line = Vec::new();
     let mut bytes = [0; 256];
     loop {
@@ -100,7 +106,7 @@ async fn main() {
     let result: Result<()> = async {
         let config = Config::parse(std::env::args().skip(1))?;
         let store = load_cache(&config)?;
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = tokio::sync::oneshot::channel();
         run_with_commands(config, store, &mut std::io::stdout(), stop_input(tx), rx).await
     }
     .await;

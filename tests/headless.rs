@@ -1036,13 +1036,14 @@ async fn secondary_close_keeps_primary_socket_and_rejects_stale_replies() {
     app.input
         .as_mut()
         .unwrap()
-        .write_all(b"close-secondary\nclose-secondary\n")
+        .write_all("close-secondary\n".repeat(4096).as_bytes())
         .await
         .unwrap();
     let mut ack = false;
     loop {
         let r = app.next().await;
         if r["type"] == "secondary-closed" {
+            assert!(!ack, "only one acknowledgement");
             ack = true;
         }
         if ack {
@@ -1059,6 +1060,8 @@ async fn secondary_close_keeps_primary_socket_and_rejects_stale_replies() {
         .unwrap()
         .unwrap();
     for r in app.finish(true).await {
+        assert_ne!(r["type"], "secondary-closed");
+        assert_ne!(r["operation"], "secondary-live");
         assert_ne!(r["type"], "secondary-snapshot");
         assert_ne!(r["type"], "secondary-live");
     }
@@ -1365,10 +1368,8 @@ async fn close_secondary_before_admission_is_local_and_idempotent() {
     input.extend(["--secondary-author".into(), secondary]);
     let config = Config::parse(input).unwrap();
     let store = load_cache(&config).unwrap();
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, rx) = tokio::sync::oneshot::channel();
     tx.send(()).unwrap();
-    tx.send(()).unwrap();
-    drop(tx);
     let mut output = Vec::new();
     timeout(
         Duration::from_secs(3),
@@ -1406,6 +1407,151 @@ async fn close_secondary_before_admission_is_local_and_idempotent() {
         records[index + 1..]
             .iter()
             .all(|r| !r["type"].as_str().unwrap().starts_with("secondary-"))
+    );
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn sender_drop_and_absent_secondary_do_not_ack_or_stop() {
+    for (configured, send) in [(true, false), (false, false), (false, true)] {
+        let (secondary, _) = signed_notes(0);
+        let (listener, url) = listener().await;
+        let (ready, stop) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let mut ready = Some(ready);
+            let expected = if configured { 3 } else { 2 };
+            let mut requests = 0;
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let r: Value = serde_json::from_str(&text).unwrap();
+                if r[0] == "REQ" {
+                    requests += 1;
+                    ws.send(Message::Text(json!(["EOSE", r[1]]).to_string().into()))
+                        .await
+                        .unwrap();
+                    if requests == expected {
+                        ready.take().unwrap().send(()).unwrap();
+                    }
+                }
+            }
+            assert_eq!(requests, expected);
+        });
+        let cache = Cache::new("");
+        let mut input = args(&cache, &[url], 1000);
+        if configured {
+            input.extend(["--secondary-author".into(), secondary]);
+        }
+        let config = Config::parse(input).unwrap();
+        let store = load_cache(&config).unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if send {
+            tx.send(()).unwrap();
+        } else {
+            drop(tx);
+        }
+        let mut output = Vec::new();
+        timeout(
+            Duration::from_secs(3),
+            applecider_timeline::run_with_commands(
+                config,
+                store,
+                &mut output,
+                async {
+                    stop.await?;
+                    Ok(())
+                },
+                rx,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let records: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|r| serde_json::from_str(r).unwrap())
+            .collect();
+        assert!(records.iter().all(|r| r["type"] != "secondary-closed"));
+        if !configured {
+            assert!(
+                records
+                    .iter()
+                    .all(|r| !r["type"].as_str().unwrap().starts_with("secondary-")
+                        && r["operation"] != "secondary-live")
+            );
+        }
+        assert_eq!(records.last().unwrap()["type"], "stopped");
+        task.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn regular_stdin_repeated_close_yields_to_stop_and_eof() {
+    for stop in [true, false] {
+        let (secondary, _) = signed_notes(0);
+        let cache = Cache::new("");
+        let commands = Cache::new(&format!(
+            "{}{}",
+            "close-secondary\n".repeat(8192),
+            if stop { "stop\n" } else { "" }
+        ));
+        let (_listener, url) = listener().await;
+        let mut input = args(&cache, &[url], 1000);
+        input.extend(["--secondary-author".into(), secondary]);
+        let output = timeout(
+            Duration::from_secs(3),
+            Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+                .args(input)
+                .stdin(std::fs::File::open(&commands.0).unwrap())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let records: Vec<Value> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|r| serde_json::from_str(r).unwrap())
+            .collect();
+        assert!(records.iter().all(|r| r["type"] != "secondary-closed"));
+        assert_eq!(records.last().unwrap()["type"], "stopped");
+    }
+}
+
+#[tokio::test]
+async fn cli_repeated_close_without_secondary_keeps_primary_silent_of_secondary() {
+    let cache = Cache::new("");
+    let (listener, url) = listener().await;
+    let task = tokio::spawn(relay(listener, "eose", true));
+    let mut app = App::start(&args(&cache, &[url], 1000));
+    let mut records = vec![app.next().await];
+    app.input
+        .as_mut()
+        .unwrap()
+        .write_all("close-secondary\n".repeat(4096).as_bytes())
+        .await
+        .unwrap();
+    loop {
+        let r = app.next().await;
+        let visible = r["type"] == "snapshot" && r["ids"] == json!([ID]);
+        records.push(r);
+        if visible {
+            break;
+        }
+    }
+    records.extend(app.finish(true).await);
+    assert!(
+        records
+            .iter()
+            .all(|r| !r["type"].as_str().unwrap().starts_with("secondary-")
+                && r["operation"] != "secondary-live")
     );
     task.await.unwrap();
 }
