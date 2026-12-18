@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Replay committed app tests with one reviewed SDK commit. Never edit either checkout.
+set -euo pipefail
+if [[ $# != 2 || ! $2 =~ ^[a-f0-9]{40}$ ]]; then
+  echo "usage: dev/check-sdk SDK_CHECKOUT FULL_SDK_SHA" >&2
+  exit 2
+fi
+sdk=$(git -C "$1" rev-parse --show-toplevel)
+cd "$(dirname "$0")/.."
+[[ $(git -C "$sdk" cat-file -t "$2") == commit ]] || { echo "Expected an SDK commit" >&2; exit 2; }
+app=$(git rev-parse HEAD)
+echo "Timeline $app SDK $2"
+work=$(mktemp -d "${TMPDIR:-/tmp}/timeline-sdk.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+mkdir "$work/app" "$work/sdk"
+git archive "$app" | tar -x -C "$work/app"
+git -C "$sdk" archive "$2" | tar -x -C "$work/sdk"
+cd "$work/app"
+export CARGO_TARGET_DIR="$work/target"
+python3 - <<'PY'
+from pathlib import Path
+import re
+
+manifest = Path("Cargo.toml")
+lock = Path("Cargo.lock")
+url = "https://github.com/jodobear/rustic-applesauce"
+original = manifest.read_text()
+pattern = r'^applecider = \{ git = "' + re.escape(url) + r'", rev = "([0-9a-f]{40})" \}$'
+match = re.search(pattern, original, re.MULTILINE)
+if not match:
+    raise SystemExit("Expected a pinned Applecider dependency")
+pin = match[1]
+source = f'source = "git+{url}?rev={pin}#{pin}"\n'
+locked = lock.read_text()
+if locked.count(source) != 1:
+    raise SystemExit("Expected one matching SDK lock entry")
+manifest.write_text(original.replace(match[0], 'applecider = { path = "../sdk" }'))
+lock.write_text(locked.replace(source, ""))
+PY
+cargo metadata --locked --format-version 1 > "$work/metadata.json"
+python3 - "$work/metadata.json" <<'PY'
+import json, sys
+from pathlib import Path
+
+packages = json.loads(Path(sys.argv[1]).read_text())["packages"]
+sdk = [p["manifest_path"] for p in packages if p["name"] == "applecider"]
+if sdk != [str(Path("../sdk/Cargo.toml").resolve())]:
+    raise SystemExit(f"Unexpected SDK resolution: {sdk}")
+PY
+cargo test --locked --test headless | tee "$work/results"
+grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$work/results" ||
+  { echo "No headless tests passed" >&2; exit 1; }

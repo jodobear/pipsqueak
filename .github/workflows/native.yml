@@ -2,6 +2,12 @@ name: Native checks
 on:
   push:
   pull_request:
+  workflow_dispatch:
+    inputs:
+      sdk_sha:
+        description: Full SHA of a reviewed, trusted Applecider SDK commit
+        required: true
+        type: string
 permissions:
   contents: read
 jobs:
@@ -20,3 +26,21 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --locked
+      - name: Validate candidate revision
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          SDK_SHA: ${{ inputs.sdk_sha }}
+        run: '[[ "$SDK_SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - name: Check out reviewed SDK
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: jodobear/rustic-applesauce
+          ref: ${{ inputs.sdk_sha }}
+          path: sdk-candidate
+          persist-credentials: false
+      - name: Replay headless tests against SDK
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          SDK_SHA: ${{ inputs.sdk_sha }}
+        run: dev/check-sdk sdk-candidate "$SDK_SHA"
