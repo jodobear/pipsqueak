@@ -97,13 +97,16 @@ impl<W: Write> Output for Sync<'_, W> {
 }
 
 // Bound serialization before allocating a large escaped diagnostic/structural row.
-struct Record(Vec<u8>);
+struct Record {
+    bytes: Vec<u8>,
+    limit: usize,
+}
 impl Write for Record {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.0.len() + bytes.len() > PIPE_RECORD_BYTES - 1 {
+        if self.bytes.len() + bytes.len() > self.limit {
             return Err(io::Error::other("pipe record too large"));
         }
-        self.0.extend_from_slice(bytes);
+        self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -111,17 +114,23 @@ impl Write for Record {
     }
 }
 fn encode(value: &Value) -> Option<Vec<u8>> {
-    let mut row = Record(Vec::new());
+    let mut row = Record {
+        bytes: Vec::new(),
+        limit: PIPE_RECORD_BYTES - 1,
+    };
     serde_json::to_writer(&mut row, value).ok()?;
-    row.0.push(b'\n');
-    Some(row.0)
+    row.bytes.push(b'\n');
+    Some(row.bytes)
 }
 fn omit_debug(value: &mut Value) {
     match value {
         Value::Object(fields) => {
             if let Some(Value::String(detail)) = fields.get("detail") {
                 // Account for JSON escaping, not just the original UTF-8 length.
-                let mut row = Record(vec![0; PIPE_RECORD_BYTES - 1025]);
+                let mut row = Record {
+                    bytes: Vec::new(),
+                    limit: 1024,
+                };
                 if serde_json::to_writer(&mut row, detail).is_err() {
                     let bytes = detail.len();
                     fields.insert("detail".into(), Value::String(String::new()));
@@ -141,13 +150,49 @@ fn omit_debug(value: &mut Value) {
         _ => {}
     }
 }
-fn records(mut value: Value, _budget: usize) -> Result<Vec<Vec<u8>>> {
+fn records(mut value: Value, budget: usize) -> Result<Vec<Vec<u8>>> {
     if let Some(row) = encode(&value) {
         return Ok(vec![row]);
     }
     omit_debug(&mut value);
     if let Some(row) = encode(&value) {
         return Ok(vec![row]);
+    }
+    if value["type"] == "history-end" {
+        let repairs = value
+            .as_object_mut()
+            .unwrap()
+            .remove("unresolved_repairs")
+            .and_then(|v| {
+                if let Value::Array(values) = v {
+                    Some(values)
+                } else {
+                    None
+                }
+            })
+            .ok_or("stdout: malformed history repairs")?;
+        value["type"] = "history-end-parts".into();
+        value["group"] = 1.into();
+        value["repair_count"] = repairs.len().into();
+        let terminal =
+            encode(&value).ok_or("stdout: history terminal structural fields exceed 4096 bytes")?;
+        let mut rows = Vec::new();
+        let mut bytes = terminal.len();
+        for (index, work) in repairs.into_iter().enumerate() {
+            let part = serde_json::json!({"type":"history-repair-part","group":1,"index":index,"work":work});
+            let row = encode(&part)
+                .ok_or("stdout: single history repair structural fields exceed 4096 bytes")?;
+            bytes += row.len();
+            if bytes > budget {
+                return Err(
+                    "stdout: output queue full; required history continuation cannot be retained"
+                        .into(),
+                );
+            }
+            rows.push(row);
+        }
+        rows.push(terminal);
+        return Ok(rows);
     }
     Err("stdout: structural fields exceed 4096 byte atomic pipe record limit".into())
 }
@@ -254,7 +299,7 @@ async fn drain(file: File, shared: Shared) -> Result<()> {
             result = attempt => result?,
             _ = shared.changed.notified(), if !empty => {},
             _ = async { if let Some(deadline) = deadline.filter(|_| !empty) { tokio::time::sleep_until(deadline).await } else { std::future::pending().await } } => {
-                return Err("stdout: shutdown drain timed out after 100 ms; required output incomplete".into());
+                return Err(format!("stdout: shutdown drain timed out after {} ms; required output incomplete", DRAIN_TIME.as_millis()).into());
             }
         }
     }
@@ -271,7 +316,11 @@ pub async fn run_stdout(
 ) -> Result<()> {
     // Reopen, never dup + F_SETFL: O_NONBLOCK belongs to the open file
     // description and changing a dup would also change inherited/shared stdout.
-    let kind = rustix::fs::FileType::from_raw_mode(rustix::fs::fstat(std::io::stdout())?.st_mode);
+    let kind = rustix::fs::FileType::from_raw_mode(
+        rustix::fs::fstat(std::io::stdout())
+            .map_err(stdout_error)?
+            .st_mode,
+    );
     if !kind.is_fifo() {
         // Non-pipe writers retain the existing synchronous contract, including
         // shared offsets, append flags, terminals and /dev/null. No device
@@ -289,7 +338,7 @@ pub async fn run_stdout(
         .write(true)
         .custom_flags(OFlags::NONBLOCK.bits() as i32)
         .open("/proc/self/fd/1")
-        .map_err(|error| stdout_error(error))?;
+        .map_err(stdout_error)?;
     let shared = Shared::default();
     let output = shared.clone();
     let runtime = async {
@@ -320,7 +369,7 @@ pub async fn run_stdout(
         result
     };
     let (runtime, output) = tokio::join!(runtime, driver);
-    output.map_err(|error| stdout_error(error))?;
+    output.map_err(stdout_error)?;
     runtime
 }
 
@@ -427,6 +476,55 @@ mod tests {
             )
             .is_err()
         );
+    }
+    fn large_history() -> Value {
+        let work = serde_json::json!({"second":100,"primary_relay":"ws://127.0.0.1:12345","repair_relay":null,"resolved":false,"pending":{"authors":["a".repeat(64)],"kinds":[1],"limit":1,"since":100,"until":100},"status":"unauthorized"});
+        serde_json::json!({"type":"history-end","end":"budget","requests":32,"request_budget":32,"relay":"ws://127.0.0.1:12345","counters":{},"counters_complete":true,"primary_pending":null,"unresolved_repairs":vec![work;16],"complete":false})
+    }
+    #[tokio::test]
+    async fn continuation_pressure_leaves_incomplete_group_without_terminal_or_stopped() {
+        let (mut reader, file) = pipe();
+        let filled = fill(&file);
+        let mut slot = [0; 4096];
+        reader.read_exact(&mut slot).unwrap();
+        let shared = Shared::default();
+        let mut writer = queue(&shared);
+        send(&mut writer, large_history());
+        send(&mut writer, serde_json::json!({"type":"stopped"}));
+        drop(writer);
+        let error = drain(file, shared).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "stdout: shutdown drain timed out after 100 ms; required output incomplete"
+        );
+        let mut padding = vec![0; filled - 4096];
+        reader.read_exact(&mut padding).unwrap();
+        let mut tail = String::new();
+        reader.read_to_string(&mut tail).unwrap();
+        let rows: Vec<Value> = tail
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert!(!rows.is_empty());
+        assert!(rows.len() < 16);
+        for (index, row) in rows.iter().enumerate() {
+            assert_eq!(row["type"], "history-repair-part");
+            assert_eq!(row["index"], index);
+        }
+    }
+    #[test]
+    fn continuation_limits_single_structural_fields_before_enqueuing() {
+        let mut summary = large_history();
+        summary["unresolved_repairs"][0]["primary_relay"] = "x".repeat(4096).into();
+        let shared = Shared::default();
+        let mut writer = queue(&shared);
+        assert!(
+            crate::emit(&mut writer, summary)
+                .unwrap_err()
+                .to_string()
+                .contains("single history repair structural fields")
+        );
+        assert!(shared.state.borrow().rows.is_empty());
     }
     #[test]
     fn exact_pipe_limit_accepts_whole_record_and_queue_overload_fails_visibly() {

@@ -1963,3 +1963,160 @@ async fn regular_stdout_preserves_shared_offset_and_append_flags() {
         drop(listener);
     }
 }
+
+#[tokio::test]
+async fn history_continuation_reconstructs_synchronous_sixteen_gap_summary() {
+    use nostr::prelude::*;
+    use std::io::Write;
+    struct EndWriter {
+        bytes: Vec<u8>,
+        start: usize,
+        end: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+    impl Write for EndWriter {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.bytes.extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            let value: Value = serde_json::from_slice(&self.bytes[self.start..]).unwrap();
+            self.start = self.bytes.len();
+            if value["type"] == "history-end"
+                && let Some(end) = self.end.take()
+            {
+                let _ = end.send(());
+            }
+            Ok(())
+        }
+    }
+    for seconds in [2, 16] {
+        let keys = Keys::generate();
+        let notes: Vec<Value> = (100..100 + seconds)
+            .rev()
+            .map(|t| {
+                serde_json::to_value(
+                    EventBuilder::new(Kind::TextNote, format!("t{t}"))
+                        .custom_created_at(Timestamp::from_secs(t))
+                        .finalize(&keys)
+                        .unwrap(),
+                )
+                .unwrap()
+            })
+            .collect();
+        let (listener, url) = listener().await;
+        let relay = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = accept_async(stream).await.unwrap();
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let q: Value = serde_json::from_str(&text).unwrap();
+                    if q[0] != "REQ" {
+                        continue;
+                    }
+                    if let (Some(since), Some(until)) =
+                        (q[2]["since"].as_u64(), q[2]["until"].as_u64())
+                        && let Some(note) = notes.iter().find(|n| {
+                            let t = n["created_at"].as_u64().unwrap();
+                            t >= since && t <= until
+                        })
+                    {
+                        ws.send(Message::Text(
+                            json!(["EVENT", q[1], note]).to_string().into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    ws.send(Message::Text(json!(["EOSE", q[1]]).to_string().into()))
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        let cache = Cache::new("");
+        let mut input = args(&cache, &[url], 1000);
+        input[3] = keys.public_key().to_hex();
+        input.extend([
+            "--history-since".into(),
+            "100".into(),
+            "--history-until".into(),
+            (99 + seconds).to_string(),
+            "--history-page-size".into(),
+            "1".into(),
+            "--history-requests".into(),
+            (seconds * 2).to_string(),
+            "--history-deadline-ms".into(),
+            "5000".into(),
+        ]);
+        let config = Config::parse(input.clone()).unwrap();
+        let store = load_cache(&config).unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut control = EndWriter {
+            bytes: Vec::new(),
+            start: 0,
+            end: Some(tx),
+        };
+        timeout(
+            Duration::from_secs(6),
+            applecider_timeline::run(config, store, &mut control, async {
+                rx.await?;
+                Ok(())
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let control: Vec<Value> = String::from_utf8(control.bytes)
+            .unwrap()
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        let expected = control.iter().find(|v| v["type"] == "history-end").unwrap();
+        assert_eq!(expected["requests"], seconds * 2);
+        assert_eq!(
+            expected["unresolved_repairs"].as_array().unwrap().len(),
+            seconds as usize
+        );
+        let mut app = App::start(&input);
+        let mut records = Vec::new();
+        let mut repairs = Vec::new();
+        loop {
+            let record = app.next().await;
+            let terminal = record["type"] == "history-end" || record["type"] == "history-end-parts";
+            assert!(serde_json::to_vec(&record).unwrap().len() < 4096);
+            if record["type"] == "history-repair-part" {
+                assert_eq!(record["group"], 1);
+                assert_eq!(record["index"], repairs.len());
+                repairs.push(record["work"].clone());
+            }
+            records.push(record.clone());
+            if terminal {
+                let mut rebuilt = record;
+                if seconds == 16 {
+                    assert!(serde_json::to_vec(expected).unwrap().len() + 1 > 4096);
+                    assert_eq!(rebuilt["type"], "history-end-parts");
+                    assert_eq!(rebuilt["repair_count"], repairs.len());
+                    rebuilt.as_object_mut().unwrap().remove("repair_count");
+                    rebuilt.as_object_mut().unwrap().remove("group");
+                    rebuilt["type"] = "history-end".into();
+                    rebuilt["unresolved_repairs"] = json!(repairs);
+                } else {
+                    assert!(repairs.is_empty());
+                }
+                assert_eq!(&rebuilt, expected);
+                break;
+            }
+        }
+        records.extend(app.finish(true).await);
+        if seconds == 16 {
+            let sample = std::env::var_os("E2C_SAMPLE_PATH");
+            if let Some(path) = sample {
+                let body: String = records.iter().map(|v| format!("{v}\n")).collect();
+                std::fs::write(path, body).unwrap();
+            }
+        }
+        timeout(Duration::from_secs(1), relay)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
