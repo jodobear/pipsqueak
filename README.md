@@ -147,3 +147,8 @@ live/profile progress, stop/EOF with outstanding history, exact pending bounds,
 CLI validation and connection retirement.
 
 Fixture: published [NIP-13 mined note](https://github.com/nostr-protocol/nips/blob/master/13.md#example-mined-note).
+
+## Measurement evidence
+
+[Conditional 512-event SDK comparison and Rust-only warm-read pilot](docs/live-timeline-evidence.md).
+Raw sample arithmetic, tracked charts and limits; external SDK adapters, separate from CLI behavior.
