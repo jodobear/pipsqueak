@@ -1,4 +1,4 @@
-use applecider_timeline::{Config, Result, load_cache, run_with_commands};
+use applecider_timeline::{Config, Result, load_cache, run_stdout};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use std::{
     fs::File,
@@ -107,7 +107,7 @@ async fn main() {
         let config = Config::parse(std::env::args().skip(1))?;
         let store = load_cache(&config)?;
         let (tx, rx) = tokio::sync::oneshot::channel();
-        run_with_commands(config, store, &mut std::io::stdout(), stop_input(tx), rx).await
+        run_stdout(config, store, stop_input(tx), rx).await
     }
     .await;
     if let Err(error) = result {

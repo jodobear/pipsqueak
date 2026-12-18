@@ -1,6 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "applecider-timeline JSONL record",
+  "type": "object",
   "oneOf": [
     {
       "type": "object",
@@ -657,6 +658,130 @@
     {
       "type": "object",
       "required": [
+        "type",
+        "group",
+        "index",
+        "work"
+      ],
+      "properties": {
+        "type": {
+          "const": "history-repair-part"
+        },
+        "group": {
+          "const": 1
+        },
+        "index": {
+          "$ref": "#/$defs/count"
+        },
+        "work": {
+          "type": "object",
+          "required": [
+            "second",
+            "primary_relay",
+            "repair_relay",
+            "resolved",
+            "pending",
+            "status"
+          ],
+          "properties": {
+            "second": {
+              "$ref": "#/$defs/count"
+            },
+            "primary_relay": {
+              "type": "string"
+            },
+            "repair_relay": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "resolved": {
+              "const": false
+            },
+            "pending": {
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "status": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": true
+        }
+      },
+      "additionalProperties": true
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "end",
+        "requests",
+        "request_budget",
+        "counters",
+        "counters_complete",
+        "primary_pending",
+        "complete",
+        "group",
+        "repair_count",
+        "relay"
+      ],
+      "properties": {
+        "type": {
+          "const": "history-end-parts"
+        },
+        "end": {
+          "enum": [
+            "traversal-ended",
+            "budget",
+            "deadline",
+            "interrupted"
+          ]
+        },
+        "requests": {
+          "$ref": "#/$defs/count"
+        },
+        "request_budget": {
+          "$ref": "#/$defs/count"
+        },
+        "counters": {
+          "type": "object"
+        },
+        "counters_complete": {
+          "type": "boolean"
+        },
+        "primary_pending": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "complete": {
+          "const": false
+        },
+        "group": {
+          "const": 1
+        },
+        "repair_count": {
+          "$ref": "#/$defs/count"
+        },
+        "relay": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true,
+      "not": {
+        "required": [
+          "unresolved_repairs"
+        ]
+      }
+    },
+    {
+      "type": "object",
+      "required": [
         "type"
       ],
       "properties": {
@@ -679,5 +804,22 @@
     "filter": {
       "type": "object"
     }
+  },
+  "properties": {
+    "detail_omitted": {
+      "const": true
+    },
+    "detail_bytes": {
+      "$ref": "#/$defs/count"
+    }
+  },
+  "dependentRequired": {
+    "detail_omitted": [
+      "detail",
+      "detail_bytes"
+    ],
+    "detail_bytes": [
+      "detail_omitted"
+    ]
   }
 }
