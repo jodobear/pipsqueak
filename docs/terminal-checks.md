@@ -47,6 +47,30 @@ SDK ingestion path verifies signed cache and live events. Changed fixtures or
 expectations require independent review; preserve failing inputs and logs before
 edits.
 
+## PTY process ownership
+
+Driver API changed for downstream test authors. `Terminal` owns the child wait
+and spawned process group. Use `poll_exit()` to observe completion and
+`exit_status` for observed status. `wait_exit()` validates exit and terminal
+restoration; it leaves the leader unreaped. `child.returncode` becomes available
+after `close()`. The checker uses this non-reaping API for every exit observation.
+Linux `waitid(WNOWAIT)` keeps the leader PID reserved until group cleanup.
+
+Always use the context manager or call `close()`, including after observation or
+assertion failure. Finish helpers retain bounded waits and final PTY draining.
+Cleanup signals the owned group before reaping its leader with a two-second wait,
+then closes descriptors. Repeated close after reap never signals the old PGID.
+Partial constructor failures attempt all acquired-resource cleanup; teardown
+errors remain failures.
+
+Do not call `child.poll()`, `child.wait()` or `os.waitpid()` yourself. No other
+thread or SIGCHLD handler may reap this child. Detected external reaping fails
+with ownership loss and closes descriptors without signaling the numeric PGID.
+Remaining descendants cannot be safely reclaimed by that old identifier. Future
+thread tests must keep one wait owner; descendants must stay in the spawned
+process group. Inert controls exercise external reap, repeated/error cleanup and
+real same-group descendants, using pidfds to observe descendant death safely.
+
 ## Ghostty capture
 
 ![Cached synthetic notes in Ghostty](ghostty-cache.png)
