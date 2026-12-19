@@ -105,8 +105,17 @@ class Case:
         await self.wait(self.relay.ready, 'live/profile requests')
 
     async def finish(self, expected=0, quit_key=True):
-        if quit_key: self.tty.send(b'q')
-        await self.wait(lambda: self.tty.child.poll() is not None, 'bounded process exit')
+        if quit_key:
+            require(self.tty.child.poll() is None, 'process exited before quit')
+            self.tty.send(b'q')
+        # Completion is expected here. Live-result wait() must still reject exit.
+        deadline = time.monotonic() + 3
+        while True:
+            self.tty.pump(0)
+            require(not self.relay.errors, 'relay validation: ' + (self.relay.errors[0] if self.relay.errors else ''))
+            if self.tty.child.poll() is not None: break
+            require(time.monotonic() < deadline, 'bounded process exit: deadline')
+            await asyncio.sleep(0.005)
         while __import__('select').select([self.tty.master], [], [], 0)[0]:
             self.tty.pump(0)
             if self.tty.eof: break

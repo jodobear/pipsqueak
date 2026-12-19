@@ -418,7 +418,7 @@ class VerdictTests(unittest.TestCase):
         with self.assertRaisesRegex(Failure, 'filter fields'): relay.audit('author')
 
 
-from terminal_regressions import BodyTransferTests, CaseCleanupTests
+from terminal_regressions import BodyTransferTests, CaseCleanupTests, CompletionTests
 from terminal_late_tests import LateCallbackTests
 
 if __name__ == '__main__': unittest.main(verbosity=2)

@@ -223,3 +223,112 @@ class CaseCleanupTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(writer.closed and writer.waited)
         self.assertFalse(relay.active)
         self.assertTrue(all(task.done() for task in relay.tasks))
+
+
+class CompletionTests(unittest.IsolatedAsyncioTestCase):
+    def case(self, tail=b'final bytes', status=0, polls=(None, 0)):
+        import os
+        from types import SimpleNamespace
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+        self.addCleanup(os.close, write)
+        os.set_blocking(read, False)
+        screen = Screen()
+        values = iter(polls)
+        class Child:
+            returncode = None
+            queued = False
+            def poll(self):
+                value = next(values, status)
+                if value is not None:
+                    self.returncode = value
+                    if not self.queued:
+                        os.write(write, tail)
+                        self.queued = True
+                return value
+        class Tty:
+            master = read
+            slave = -1
+            before = ['saved attrs']
+            eof = False
+            child = Child()
+            def pump(self, _):
+                if __import__('select').select([read], [], [], 0)[0]:
+                    screen.feed(os.read(read, 65536))
+            def send(self, data): self.sent = data
+        tty = Tty(); tty.screen = screen
+        case = check.Case([], Path('/unused'), None, bundle)
+        case.tty = tty
+        case.relay = SimpleNamespace(errors=[], active=set())
+        return case
+
+    async def test_completion_between_polls_drains_final_bytes(self):
+        case = self.case()
+        with patch.object(check.termios, 'tcgetattr', return_value=case.tty.before):
+            await case.finish(quit_key=False)
+        self.assertEqual(case.tty.child.returncode, 0)
+        self.assertIn('final bytes', case.tty.screen.text())
+
+    async def test_completion_between_polls_preserves_bidi_failure(self):
+        case = self.case(tail='prefix\u202esuffix'.encode())
+        with patch.object(check.termios, 'tcgetattr', return_value=case.tty.before):
+            with self.assertRaisesRegex(Failure, 'bidi'):
+                await case.finish(quit_key=False)
+
+    async def test_live_wait_still_rejects_premature_exit(self):
+        case = self.case(polls=(0,))
+        with self.assertRaisesRegex(Failure, 'unexpected process exit'):
+            await case.wait(lambda: False, 'live note')
+
+    async def test_completion_checks_exit_status(self):
+        case = self.case(status=1, polls=(None, 1))
+        with self.assertRaisesRegex(Failure, 'unexpected exit status'):
+            await case.finish(quit_key=False)
+
+    async def test_completion_checks_termios(self):
+        case = self.case()
+        with patch.object(check.termios, 'tcgetattr', return_value=['changed attrs']):
+            with self.assertRaisesRegex(Failure, 'termios not restored'):
+                await case.finish(quit_key=False)
+
+    async def test_completion_checks_final_terminal_modes(self):
+        case = self.case(tail=b'\x1b[?25l')
+        with patch.object(check.termios, 'tcgetattr', return_value=case.tty.before):
+            with self.assertRaisesRegex(Failure, 'modes'):
+                await case.finish(quit_key=False)
+
+    async def test_completion_checks_relay_errors(self):
+        case = self.case()
+        case.relay.errors.append('scripted relay fault')
+        with self.assertRaisesRegex(Failure, 'relay validation'):
+            await case.finish(quit_key=False)
+
+    async def test_completion_deadline_kept(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        case = self.case(status=None, polls=(None,))
+        with patch.object(check, 'time', SimpleNamespace(monotonic=Mock(side_effect=[0, 4]))):
+            with self.assertRaisesRegex(Failure, 'bounded process exit: deadline'):
+                await case.finish(quit_key=False)
+
+    async def test_completion_checks_relay_retirement(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        case = self.case(polls=(0,))
+        case.relay.active.add('unretired')
+        with patch.object(check.termios, 'tcgetattr', return_value=case.tty.before), patch.object(
+                check, 'time', SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 3]))):
+            with self.assertRaisesRegex(Failure, 'relay connection survives exit'):
+                await case.finish(quit_key=False)
+
+    async def test_quit_requires_running_child(self):
+        case = self.case(polls=(0,))
+        with self.assertRaisesRegex(Failure, 'process exited before quit'):
+            await case.finish()
+
+    async def test_ordinary_quit_still_drains_tail(self):
+        case = self.case()
+        with patch.object(check.termios, 'tcgetattr', return_value=case.tty.before):
+            await case.finish()
+        self.assertEqual(case.tty.sent, b'q')
+        self.assertIn('final bytes', case.tty.screen.text())

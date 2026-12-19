@@ -98,4 +98,3 @@ class Terminal:
 
     def __enter__(self): return self
     def __exit__(self, *_): self.close()
-
