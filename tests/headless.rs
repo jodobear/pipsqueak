@@ -642,6 +642,33 @@ async fn history_caps_ties_and_explicit_second_source_repair() {
     }
 }
 
+fn history_ready_to_stop(records: &[Value], interrupt: bool) -> bool {
+    let live = records.iter().any(|r| {
+        r["type"] == "snapshot"
+            && r["phase"] == "live"
+            && (!interrupt || r["ids"].as_array().unwrap().len() == 2)
+    });
+    let profile = records
+        .iter()
+        .any(|r| r["type"] == "profile" && r["end"] == "eose");
+    live && profile && (interrupt || records.iter().any(|r| r["type"] == "history-end"))
+}
+
+#[test]
+fn interrupt_waits_for_both_notes_and_profile_in_either_order() {
+    let notes = json!({"type": "snapshot", "phase": "live", "ids": ["a", "b"]});
+    let profile = json!({"type": "profile", "end": "eose"});
+    let pending = json!({"type": "snapshot", "phase": "live", "ids": ["a"]});
+    assert!(!history_ready_to_stop(std::slice::from_ref(&notes), true));
+    assert!(!history_ready_to_stop(&[profile.clone(), pending], true));
+    let mut ready = [notes, profile];
+    assert!(history_ready_to_stop(&ready, true));
+    ready.reverse();
+    assert!(history_ready_to_stop(&ready, true));
+    ready[0]["end"] = json!("interrupted");
+    assert!(!history_ready_to_stop(&ready, true));
+}
+
 #[tokio::test]
 async fn history_budget_timeout_malformed_and_stop_preserve_pending() {
     for mode in [
@@ -677,35 +704,19 @@ async fn history_budget_timeout_malformed_and_stop_preserve_pending() {
             if mode == "deadline" { 100 } else { 2000 },
         );
         let mut app = App::start(&input);
+        let interrupt = matches!(mode, "stop" | "eof");
         let mut records = Vec::new();
-        if mode == "stop" || mode == "eof" {
-            // Two IDs prove both live and stalled history committed to the shared store.
-            while !records
-                .iter()
-                .any(|r: &Value| r["type"] == "snapshot" && r["ids"].as_array().unwrap().len() == 2)
-            {
-                records.push(app.next().await);
+        while !history_ready_to_stop(&records, interrupt) {
+            let row = app.next().await;
+            if interrupt {
+                assert!(
+                    !matches!(row["type"].as_str(), Some("history-page" | "history-end")),
+                    "{mode}: history finished before shutdown: {row}"
+                );
             }
-            records.extend(app.finish(mode == "stop").await);
-        } else {
-            loop {
-                let r = app.next().await;
-                records.push(r);
-                // History reports and observations use independent channels. Wait
-                // for each positive control before asking runtime to stop.
-                let ended = records.iter().any(|r| r["type"] == "history-end");
-                let observed = records
-                    .iter()
-                    .any(|r| r["type"] == "snapshot" && r["phase"] == "live");
-                let profile = records
-                    .iter()
-                    .any(|r| r["type"] == "profile" && r["end"] == "eose");
-                if ended && observed && profile {
-                    break;
-                }
-            }
-            records.extend(app.finish(true).await);
+            records.push(row);
         }
+        records.extend(app.finish(mode != "eof").await);
         assert!(
             records
                 .iter()
@@ -725,6 +736,10 @@ async fn history_budget_timeout_malformed_and_stop_preserve_pending() {
             .iter()
             .find(|r| r["type"] == "history-page")
             .unwrap();
+        if interrupt {
+            assert_eq!(page["end"], "interrupted", "{mode}: {page}");
+            assert_eq!(end["end"], "interrupted", "{mode}: {end}");
+        }
         if mode == "budget" {
             assert_eq!(end["end"], "budget");
             assert_eq!(end["primary_pending"]["until"], 100);

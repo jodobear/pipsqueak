@@ -341,12 +341,16 @@ class ThreadResourceChecks(unittest.IsolatedAsyncioTestCase):
                 if error.errno == errno.EADDRINUSE and owner.server.is_serving():
                     self.assertFalse(entry.called)
                     owner.server.close()
+                    clock.monotonic.return_value = 4.875
                 raise
 
-        with patch.object(socket, 'create_server', bind), patch.object(i1.Case, '__aenter__') as entry:
+        with patch.object(socket, 'create_server', bind), patch.object(
+                i1.Case, '__aenter__') as entry, patch.object(acceptance, 'time') as clock:
+            clock.monotonic.return_value = 0
             self.case.directory.mkdir()
             async with self.case:
                 entry.assert_awaited_once()
+                self.assertEqual(self.case.started, 4.875)
                 self.assertFalse(owner.server.is_serving())
                 self.assertTrue(self.case.sentinel.server.is_serving())
                 self.assertEqual(owner.contacts, 0)
@@ -355,7 +359,7 @@ class ThreadResourceChecks(unittest.IsolatedAsyncioTestCase):
         busy = OSError(errno.EADDRINUSE, 'busy')
         with patch.object(socket, 'create_server', side_effect=busy) as bind, patch.object(
                 acceptance, 'time') as clock, patch.object(i1, 'Terminal') as launch:
-            clock.monotonic.side_effect = [0, 1, 6]
+            clock.monotonic.side_effect = [0, 4.999, 5]
             with self.assertRaisesRegex(Failure, '127[.]0[.]0[.]1:43973.*in use'):
                 await self.case.__aenter__()
             self.assertEqual(bind.call_count, 2)
