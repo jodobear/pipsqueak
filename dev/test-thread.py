@@ -334,23 +334,25 @@ class ThreadResourceChecks(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(owner.close)
         create = socket.create_server
 
+        acquired = None
+
         def bind(address):
+            nonlocal acquired
             try:
-                return create(address)
+                listener = create(address)
             except OSError as error:
                 if error.errno == errno.EADDRINUSE and owner.server.is_serving():
                     self.assertFalse(entry.called)
                     owner.server.close()
-                    clock.monotonic.return_value = 4.875
                 raise
+            acquired = time.monotonic()
+            return listener
 
-        with patch.object(socket, 'create_server', bind), patch.object(
-                i1.Case, '__aenter__') as entry, patch.object(acceptance, 'time') as clock:
-            clock.monotonic.return_value = 0
+        with patch.object(socket, 'create_server', bind), patch.object(i1.Case, '__aenter__') as entry:
             self.case.directory.mkdir()
             async with self.case:
                 entry.assert_awaited_once()
-                self.assertEqual(self.case.started, 4.875)
+                self.assertGreaterEqual(self.case.started, acquired)
                 self.assertFalse(owner.server.is_serving())
                 self.assertTrue(self.case.sentinel.server.is_serving())
                 self.assertEqual(owner.contacts, 0)

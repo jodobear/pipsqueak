@@ -115,9 +115,14 @@ async def main():
                     hint = urlsplit(extra['hint'])
                     _, forbidden = await asyncio.open_connection('127.0.0.1', hint.port)
                     forbidden.close(); await forbidden.wait_closed()
-                ingest(event, 'thread')
                 if mode == 'eager-close-second' and opened == 2:
                     await retire(ident, 'before-Escape')
+                    # Pong confirms the peer read CLOSE before this draw can trigger Escape.
+                    writer.write(b'\x89\x80' + os.urandom(4))
+                    await writer.drain()
+                    if await reader.readexactly(2) != b'\x8a\x00':
+                        raise RuntimeError('expected empty WebSocket pong')
+                ingest(event, 'thread')
     task = asyncio.create_task(incoming())
     try:
         while True:
