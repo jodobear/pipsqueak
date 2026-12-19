@@ -199,6 +199,7 @@ async fn escape_retires_actually_pending_thread_demand_and_late_valid_input() {
     store.insert(verified(&bundle["root"]), None, u64::MAX);
     let (client, owner) = Client::open(store, Capacity::new(8).unwrap(), || 2_000_000_000);
     let owner = tokio::spawn(owner);
+    let outcome = std::panic::AssertUnwindSafe(async {
     let primary_filter: Filter =
         serde_json::from_value(json!({"authors":[bundle["author"]],"kinds":[1],"limit":50}))
             .unwrap();
@@ -420,15 +421,26 @@ async fn escape_retires_actually_pending_thread_demand_and_late_valid_input() {
     drop(primary);
     drop(feed);
     drop(current);
+    (baseline, after, a_id, primary_id, b_id)
+    }).catch_unwind().await;
+    // Mutation/assertion failures unwind the scenario, retiring held demand and
+    // observers. Always join both owners before propagating that failure.
     client.shutdown();
-    let store = owner.await.unwrap();
+    let stopped = owner.await;
+    pool.shutdown();
+    let network_stopped = pool_driver.await;
+    let store = stopped.unwrap();
+    network_stopped.unwrap().unwrap();
+    eprintln!("cleanup: SDK and pool/managed transport owners joined");
+    let (baseline, after, a_id, primary_id, b_id) = match outcome {
+        Ok(value) => value,
+        Err(panic) => std::panic::resume_unwind(panic),
+    };
     assert!(store.revision() > baseline.revision);
     assert!(
         !crate::ids(&store.timeline(&Filter::default(), Capacity::new(50).unwrap()))
             .contains(&extra["events"]["late"]["id"].as_str().unwrap().to_owned())
     );
-    pool.shutdown();
-    pool_driver.await.unwrap().unwrap();
 
     eprintln!(
         "pending={a_id} primary={primary_id} B={b_id} baseline_revision={} retired_revision={} final_revision={} sources={URL}",
