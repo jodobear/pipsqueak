@@ -223,6 +223,9 @@ ties, missing note recovery with explicit repair, disabled repair without consen
 request budget, total deadline, timeout, malformed input, store refusal, concurrent
 live/profile progress, stop/EOF with outstanding history, exact pending bounds,
 CLI validation and connection retirement.
+Redirect checks identify the operation that received HTTP 302. A fresh finite
+operation must fail specifically on 302 within its unchanged 1000 ms budget;
+a different operation waiting in transport cooldown is not redirect proof.
 
 Fixture: published [NIP-13 mined note](https://github.com/nostr-protocol/nips/blob/master/13.md#example-mined-note).
 

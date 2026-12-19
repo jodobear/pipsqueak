@@ -643,57 +643,265 @@ async fn redirect_request<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> Re
     Ok(())
 }
 
+struct RedirectPeer {
+    url: String,
+    destination: TcpListener,
+    contacts: std::sync::Arc<AtomicUsize>,
+    writes: std::sync::Arc<AtomicUsize>,
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<Result<(), String>>,
+}
+impl RedirectPeer {
+    async fn start() -> Self {
+        let (redirect, url) = listener().await;
+        let (destination, destination_url) = listener().await;
+        let contacts = std::sync::Arc::new(AtomicUsize::new(0));
+        let writes = std::sync::Arc::new(AtomicUsize::new(0));
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
+        let (accepted, written) = (contacts.clone(), writes.clone());
+        let start = std::time::Instant::now();
+        let task = tokio::spawn(async move {
+            loop {
+                let (socket, _) = tokio::select! {
+                    biased;
+                    _ = &mut stopped => return Ok(()),
+                    result = redirect.accept() => result.map_err(|e| e.to_string())?,
+                };
+                let number = accepted.fetch_add(1, Ordering::SeqCst) + 1;
+                eprintln!("redirect accept {number} at {:?}", start.elapsed());
+                let reply = async {
+                    let mut socket = BufReader::new(socket);
+                    redirect_request(&mut socket).await?;
+                    eprintln!("redirect full request {number} at {:?}", start.elapsed());
+                    socket.get_mut().write_all(format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {destination_url}\r\nContent-Length: 0\r\n\r\n"
+                    ).as_bytes()).await.map_err(|e| e.to_string())?;
+                    written.fetch_add(1, Ordering::SeqCst);
+                    eprintln!("redirect 302 written {number} at {:?}", start.elapsed());
+                    Ok::<(), String>(())
+                };
+                tokio::select! {
+                    biased;
+                    _ = &mut stopped => return Ok(()),
+                    result = timeout(Duration::from_secs(3), reply) => {
+                        result.map_err(|_| "redirect peer IO deadline".to_string())??;
+                    }
+                }
+            }
+        });
+        Self {
+            url,
+            destination,
+            contacts,
+            writes,
+            stop,
+            task,
+        }
+    }
+    async fn finish(self) -> (usize, usize) {
+        let _ = self.stop.send(());
+        let peer = self.task.await;
+        let destination_contact = timeout(Duration::from_millis(20), self.destination.accept())
+            .await
+            .is_ok();
+        eprintln!("redirect cleanup: peer={peer:?}, destination_contact={destination_contact}");
+        peer.unwrap().unwrap();
+        assert!(!destination_contact, "redirect destination contacted");
+        (
+            self.contacts.load(Ordering::SeqCst),
+            self.writes.load(Ordering::SeqCst),
+        )
+    }
+}
+
+fn is_302_failure<E>(
+    end: &Option<
+        applecider::client::FetchEnd<
+            applecider::relay::PooledRelayError<applecider::relay::RelayOperationError<E>>,
+        >,
+    >,
+) -> bool {
+    use applecider::{
+        client::FetchEnd,
+        relay::{PooledRelayError, RelayOperationError},
+        streams::SendError,
+    };
+    matches!(end, Some(FetchEnd::Failed(PooledRelayError::Relay(RelayOperationError::Admission(SendError::Failed(detail)))))
+        if detail.contains("HTTP error: 302 Found"))
+}
+
 #[tokio::test]
 async fn redirects_are_not_followed() {
-    let (redirect, url) = listener().await;
-    let (destination, destination_url) = listener().await;
-    let start = std::time::Instant::now();
-    let task = tokio::spawn(async move {
-        timeout(Duration::from_secs(3), async {
-            let (stream, _) = redirect.accept().await.map_err(|e| e.to_string())?;
-            eprintln!("redirect accepted at {:?}", start.elapsed());
-            let mut stream = BufReader::new(stream);
-            redirect_request(&mut stream).await?;
-            eprintln!("redirect full request at {:?}", start.elapsed());
-            stream.get_mut().write_all(format!(
-                "HTTP/1.1 302 Found\r\nLocation: {destination_url}\r\nContent-Length: 0\r\n\r\n"
-            ).as_bytes()).await.map_err(|e| e.to_string())?;
-            eprintln!("redirect 302 written at {:?}", start.elapsed());
-            Ok::<(), String>(())
-        })
-        .await
-        .map_err(|_| "redirect peer deadline".to_string())?
-    });
+    let peer = RedirectPeer::start().await;
     let cache = Cache::new("");
-    let mut app = App::start(&args(&cache, &[url], 1000));
-    eprintln!(
-        "redirect child spawned at {:?}; product budget=1000ms",
-        start.elapsed()
-    );
-    let profile = async {
+    let mut app = App::start(&args(&cache, std::slice::from_ref(&peer.url), 1000));
+    let start = std::time::Instant::now();
+    let observed = async {
+        let mut live_302 = false;
         loop {
-            let r = app.try_next().await?;
-            if r["type"] == "profile" {
-                return Ok::<_, String>(r);
+            let record = app.try_next().await?;
+            let failed_302 = record["end"] == "failed"
+                && record["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.contains("HTTP error: 302 Found"));
+            if record["type"] == "live" && failed_302 {
+                live_302 = true;
+            }
+            if record["type"] == "profile" {
+                eprintln!(
+                    "redirect profile at {:?}: {record}; earlier_live_302={live_302}",
+                    start.elapsed()
+                );
+                return Ok::<_, String>((record, failed_302, live_302));
             }
         }
     }
     .await;
-    eprintln!("redirect profile at {:?}: {profile:?}", start.elapsed());
-    // Collect every cleanup result before verdict assertions can panic.
     let finish = app.try_finish(true).await;
-    let peer = task.await;
-    let destination_contact = timeout(Duration::from_millis(20), destination.accept())
-        .await
-        .is_ok();
+    let (contacts, writes) = peer.finish().await;
     eprintln!(
-        "redirect cleanup: finish={:?}, peer={peer:?}, destination_contact={destination_contact}",
+        "redirect app cleanup: finish={:?}, contacts={contacts}, writes={writes}, observed={observed:?}",
         finish.as_ref().map(Vec::len)
     );
     finish.unwrap();
-    peer.unwrap().unwrap();
-    assert!(!destination_contact, "redirect destination contacted");
-    assert_eq!(profile.unwrap()["end"], "failed");
+    let (profile, profile_302, earlier_live_302) = observed.unwrap();
+    // A timeout is never redirect proof. Only an earlier, explicit live 302
+    // plus its sole handshake can establish that the profile awaited cooldown.
+    let profile_waited_for_cooldown =
+        profile["end"] == "timeout" && earlier_live_302 && contacts == 1 && writes == 1;
+    assert!(
+        writes > 0 && (profile_302 || profile_waited_for_cooldown),
+        "no owning-operation 302 proof: {profile}"
+    );
+}
+
+#[tokio::test]
+async fn redirect_finite_first_reports_302_failure() {
+    use applecider::{
+        Filter,
+        relay::{WebSocketPool, WebSocketRelayFactory},
+        sdk::WebSocketClient,
+        store::EventStore,
+        streams::Capacity,
+    };
+    let peer = RedirectPeer::start().await;
+    let (pool, network) = WebSocketPool::new(WebSocketRelayFactory, Default::default()).unwrap();
+    let relay = pool.relay(&peer.url).unwrap();
+    let network = tokio::spawn(network);
+    let (client, owner) =
+        WebSocketClient::open(EventStore::new(), Capacity::new(8).unwrap(), || {
+            2_000_000_000
+        });
+    let owner = tokio::spawn(owner);
+    let profile = client
+        .refresh(
+            &relay,
+            Filter {
+                authors: Some(vec![AUTHOR.into()]),
+                kinds: Some(vec![0]),
+                limit: Some(1),
+                ..Default::default()
+            },
+            Duration::from_millis(1000),
+        )
+        .await;
+    client.shutdown();
+    let _ = owner.await.unwrap();
+    pool.shutdown();
+    network.await.unwrap().unwrap();
+    let counts = peer.finish().await;
+    assert_eq!(counts, (1, 1));
+    assert!(
+        is_302_failure(&profile.unwrap().end),
+        "finite operation must fail specifically on 302"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn redirect_live_first_leaves_profile_pending_in_cooldown() {
+    use applecider::{
+        Filter,
+        relay::{WebSocketPool, WebSocketRelayFactory},
+        sdk::WebSocketClient,
+        store::EventStore,
+        streams::Capacity,
+    };
+    // Keep virtual time fixed during real loopback I/O. Bound this guard by
+    // real time so a broken handshake cannot leave the test spinning forever.
+    let guard = tokio::spawn(async {
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_secs(3) {
+            tokio::task::yield_now().await;
+        }
+    });
+    let peer = RedirectPeer::start().await;
+    let (pool, network) = WebSocketPool::new(WebSocketRelayFactory, Default::default()).unwrap();
+    let relay = pool.relay(&peer.url).unwrap();
+    let network = tokio::spawn(network);
+    let (client, owner) =
+        WebSocketClient::open(EventStore::new(), Capacity::new(8).unwrap(), || {
+            2_000_000_000
+        });
+    let owner = tokio::spawn(owner);
+    let mut live = client
+        .follow(
+            &relay,
+            Filter {
+                authors: Some(vec![AUTHOR.into()]),
+                kinds: Some(vec![1]),
+                limit: Some(50),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    while live.changed().await.is_ok() {}
+    let live_302 = is_302_failure(&live.report().end);
+    drop(live);
+    let mut profile = Box::pin(client.refresh(
+        &relay,
+        Filter {
+            authors: Some(vec![AUTHOR.into()]),
+            kinds: Some(vec![0]),
+            limit: Some(1),
+            ..Default::default()
+        },
+        Duration::from_millis(1000),
+    ));
+    let initially_pending = futures::poll!(profile.as_mut()).is_pending();
+    // Start was queued by that poll. This FIFO SDK command barrier confirms
+    // the read's admission acknowledgement before advancing virtual time.
+    client
+        .timeline(&Filter::default(), Capacity::new(1).unwrap())
+        .await
+        .unwrap();
+    let admitted_pending = futures::poll!(profile.as_mut()).is_pending();
+    tokio::time::advance(Duration::from_millis(999)).await;
+    let still_pending = futures::poll!(profile.as_mut()).is_pending();
+    let counts = (
+        peer.contacts.load(Ordering::SeqCst),
+        peer.writes.load(Ordering::SeqCst),
+    );
+    eprintln!(
+        "live-first: live302={live_302}, admitted_pending={admitted_pending}, at999ms pending={still_pending}, contacts/writes={counts:?}"
+    );
+    drop(profile);
+    client.shutdown();
+    let _ = owner.await.unwrap();
+    pool.shutdown();
+    network.await.unwrap().unwrap();
+    // Stop the peer before releasing the real-I/O clock guard.
+    let _ = peer.stop.send(());
+    let task = peer.task.await;
+    guard.abort();
+    let _ = guard.await;
+    let destination_contact = timeout(Duration::from_millis(20), peer.destination.accept())
+        .await
+        .is_ok();
+    task.unwrap().unwrap();
+    assert!(!destination_contact);
+    assert!(live_302 && initially_pending && admitted_pending && still_pending);
+    assert_eq!(counts, (1, 1), "no profile handshake during cooldown");
 }
 
 #[tokio::test]
