@@ -70,7 +70,9 @@ complex emoji/grapheme layout may differ by terminal. Ghostty visual acceptance
 requires separate terminal trial.
 
 Thread lifecycle commands use a 256-entry channel. Terminal reads wait for command
-capacity; each admitted Open/Close remains ordered. Signals, cache-frame output
+capacity. Before the first cache frame completes, commands retire local views
+and only the latest open view remains deferred. No relay contact occurs before
+that frame completes. Afterward, every admitted Open/Close remains ordered. Signals, cache-frame output
 and resize polling continue while ordinary input waits. Quit bytes behind waiting
 ordinary input become visible as command consumption resumes. Thread callbacks
 retain generation checks; updates keep their existing runtime scheduling.

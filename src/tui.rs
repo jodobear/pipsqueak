@@ -63,9 +63,13 @@ impl View {
     }
     fn close_thread(&mut self) {
         self.retire_thread();
-        if let Some(tx) = &self.commands {
-            tx.try_send(crate::thread::Command::Close)
-                .expect("input admission reserves command capacity");
+        if let Some(tx) = &self.commands
+            && let Err(error) = tx.try_send(crate::thread::Command::Close)
+        {
+            assert!(
+                matches!(error, tokio::sync::mpsc::error::TrySendError::Closed(_)),
+                "input admission reserves command capacity"
+            );
         }
     }
     fn open_thread(&mut self) {
@@ -86,12 +90,16 @@ impl View {
             status: "Loading direct replies…".into(),
             ..Default::default()
         }));
-        if let Some(tx) = &self.commands {
-            tx.try_send(crate::thread::Command::Open {
+        if let Some(tx) = &self.commands
+            && let Err(error) = tx.try_send(crate::thread::Command::Open {
                 generation: self.thread_generation,
                 root,
             })
-            .expect("input admission reserves command capacity");
+        {
+            assert!(
+                matches!(error, tokio::sync::mpsc::error::TrySendError::Closed(_)),
+                "input admission reserves command capacity"
+            );
         }
     }
     fn index(&self) -> usize {
@@ -661,6 +669,18 @@ mod tests {
             Ok((100, 24))
         }
     }
+    #[test]
+    fn retired_runtime_command_receiver_does_not_panic_on_keys() {
+        let (commands, receiver) = tokio::sync::mpsc::channel(256);
+        drop(receiver);
+        let mut view = View {
+            commands: Some(commands),
+            ..Default::default()
+        };
+        view.timeline(&page(&notes()));
+        assert!(!Keys::default().consume(b"tb", &mut view));
+    }
+
     #[tokio::test]
     async fn burst_thread_commands_stay_bounded_without_lost_lifecycle() {
         struct Burst(RefCell<std::collections::VecDeque<u8>>);
@@ -789,7 +809,7 @@ mod tests {
         panic!("quit did not follow restored command capacity");
     }
 
-    async fn ui_first_cache_gate(empty: bool, quit_pending: bool) {
+    async fn ui_first_cache_gate(empty: bool, quit_pending: bool, quit: u8) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let event: Event = serde_json::from_str(NOTE).unwrap();
         let config = Config::parse([
@@ -817,6 +837,9 @@ mod tests {
         };
         let mut signals = Signals::open().unwrap();
         let projection = Projection::default();
+        let (commands, receiver) = tokio::sync::mpsc::channel(256);
+        projection.view.borrow_mut().commands = Some(commands);
+        *projection.commands.borrow_mut() = Some(receiver);
         let mut output = projection.clone();
         let (stop_tx, stop_rx) = oneshot::channel();
         let (_, close_rx) = oneshot::channel();
@@ -859,6 +882,10 @@ mod tests {
             !projection.view.borrow().cached,
             "gate opened before actual cache frame completed"
         );
+        if !empty && !quit_pending {
+            input.send(b"tbt".to_vec()).unwrap();
+            assert!(futures::poll!(ui.as_mut()).is_pending());
+        }
         tokio::select! {
             _=listener.accept()=>panic!("network contacted while cache frame pending"),
             result=runtime.as_mut()=>panic!("runtime ended while frame pending: {result:?}"),
@@ -870,32 +897,50 @@ mod tests {
             assert!(projection.view.borrow().cached);
             tokio::time::timeout(Duration::from_secs(1),async {
                 tokio::select! {
-                    connected=listener.accept()=>{drop(connected.unwrap());},
+                    ()=async {
+                        let (socket, _) = listener.accept().await.unwrap();
+                        if empty { return; }
+                        let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+                        loop {
+                            let message = socket.next().await.unwrap().unwrap();
+                            let value: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                            if value[0] == "REQ" && !value[2]["#e"].is_null() {
+                                let root: Event = serde_json::from_str(NOTE).unwrap();
+                                assert_eq!(value[2], serde_json::json!({"kinds":[1],"limit":50,"#e":[root.id]}));
+                                break;
+                            }
+                        }
+                    }=>{},
                     result=runtime.as_mut()=>panic!("runtime ended before network release: {result:?}"),
                     ()=ui.as_mut()=>panic!("UI ended before input"),
                 }
             }).await.unwrap();
         }
-        input.send(b"q".to_vec()).unwrap();
-        tokio::time::timeout(Duration::from_secs(1), ui.as_mut())
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(1), runtime.as_mut())
-            .await
-            .unwrap()
-            .unwrap();
+        if quit_pending {
+            input.send(vec![b'b'; 255]).unwrap();
+            assert!(futures::poll!(ui.as_mut()).is_pending());
+        }
+        input.send(vec![quit]).unwrap();
+        let (_, result) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(ui.as_mut(), runtime.as_mut())
+        })
+        .await
+        .unwrap();
+        result.unwrap();
         assert_eq!(projection.view.borrow().cached, !quit_pending);
     }
     #[tokio::test]
     async fn ui_first_waits_for_actual_populated_or_empty_cache_frame_then_releases_network() {
         for empty in [false, true] {
-            ui_first_cache_gate(empty, false).await;
+            ui_first_cache_gate(empty, false, b'q').await;
         }
     }
     #[tokio::test]
     async fn ui_first_quit_retires_runtime_with_actual_cache_frame_stalled() {
         for empty in [false, true] {
-            ui_first_cache_gate(empty, true).await;
+            for quit in [b'q', 3, 4] {
+                ui_first_cache_gate(empty, true, quit).await;
+            }
         }
     }
     #[tokio::test]

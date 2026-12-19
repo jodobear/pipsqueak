@@ -361,11 +361,25 @@ async fn run_inner(
             json!({"type":"secondary-snapshot","phase":"cache","ids":secondary_ids}),
         )?;
     }
+    let mut thread_commands = out.thread_commands();
+    let mut pending_thread = None;
+    tokio::pin!(cache_ready);
+    // Before contact is allowed, retire local commands and retain only latest open.
+    // This keeps bounded input draining while the first cache frame is stalled.
     // CLI must physically flush both cache records before contacting any relay.
-    tokio::select! {
-        biased;
-        result = &mut stop => { result?; return emit(out, json!({"type":"stopped"})); }
-        result = cache_ready => result?,
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut stop => { result?; return emit(out, json!({"type":"stopped"})); }
+            result = &mut cache_ready => { result?; break; }
+            command = async { thread_commands.as_mut().unwrap().recv().await }, if thread_commands.is_some() => {
+                match command {
+                    Some(command @ thread::Command::Open { .. }) => pending_thread = Some(command),
+                    Some(thread::Command::Close) => pending_thread = None,
+                    None => { thread_commands.take(); }
+                }
+            }
+        }
     }
     let (pool, network) = WebSocketPool::new(WebSocketRelayFactory, Default::default())?;
     let relays = config
@@ -376,9 +390,17 @@ async fn run_inner(
     let (client, owner) = WebSocketClient::open(store, Capacity::new(MAX_RELAYS * 2 + 2)?, now);
     let owner = tokio::spawn(owner);
     let network = tokio::spawn(network);
-    let mut thread_commands = out.thread_commands();
     let (thread_tx, mut thread_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut thread = thread::Session::default();
+    if let Some(command) = pending_thread {
+        thread.command(
+            command,
+            client.clone(),
+            relays.clone(),
+            config.timeout,
+            thread_tx.clone(),
+        );
+    }
     let mut snapshots = client.observe(filter.clone(), size);
     let mut secondary_snapshots = secondary_filter.clone().map(|f| client.observe(f, size));
     let mut secondary_admission = secondary_filter.map(|f| Box::pin(client.follow(&relays[0], f)));
