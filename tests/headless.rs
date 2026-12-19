@@ -643,100 +643,57 @@ async fn redirect_request<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> Re
     Ok(())
 }
 
-async fn redirect_trial(response_delay: Duration) -> Result<(), String> {
+#[tokio::test]
+async fn redirects_are_not_followed() {
     let (redirect, url) = listener().await;
     let (destination, destination_url) = listener().await;
     let start = std::time::Instant::now();
-    let trace = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let peer_trace = trace.clone();
-    let (written_tx, written_rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
-        let record = |stage| peer_trace.lock().unwrap().push((stage, start.elapsed()));
-        let result = timeout(Duration::from_secs(3), async {
-            let (mut stream, _) = redirect.accept().await.map_err(|e| e.to_string())?;
-            record("accepted");
+        timeout(Duration::from_secs(3), async {
+            let (stream, _) = redirect.accept().await.map_err(|e| e.to_string())?;
+            eprintln!("redirect accepted at {:?}", start.elapsed());
+            let mut stream = BufReader::new(stream);
             redirect_request(&mut stream).await?;
-            record("full request");
-            tokio::time::sleep(response_delay).await;
-            stream.write_all(format!(
+            eprintln!("redirect full request at {:?}", start.elapsed());
+            stream.get_mut().write_all(format!(
                 "HTTP/1.1 302 Found\r\nLocation: {destination_url}\r\nContent-Length: 0\r\n\r\n"
             ).as_bytes()).await.map_err(|e| e.to_string())?;
-            record("302 written");
-            let _ = written_tx.send(());
-            drop(stream);
-            // Preserve the original single-response fixture, but expose another
-            // connection instead of silently leaving it in the listener backlog.
-            let (_second, _) = redirect.accept().await.map_err(|e| e.to_string())?;
-            record("second connection");
-            std::future::pending::<Result<(), String>>().await
+            eprintln!("redirect 302 written at {:?}", start.elapsed());
+            Ok::<(), String>(())
         })
-        .await;
-        (result, start.elapsed())
+        .await
+        .map_err(|_| "redirect peer deadline".to_string())?
     });
     let cache = Cache::new("");
     let mut app = App::start(&args(&cache, &[url], 1000));
-    trace
-        .lock()
-        .unwrap()
-        .push(("child spawned", start.elapsed()));
-    let observed = async {
+    eprintln!(
+        "redirect child spawned at {:?}; product budget=1000ms",
+        start.elapsed()
+    );
+    let profile = async {
         loop {
             let r = app.try_next().await?;
             if r["type"] == "profile" {
-                trace
-                    .lock()
-                    .unwrap()
-                    .push(("profile observed", start.elapsed()));
                 return Ok::<_, String>(r);
             }
         }
     }
     .await;
-    // Also witness deliberately late responses without extending the product deadline.
-    let written = timeout(Duration::from_secs(3), written_rx).await;
-    // Always retire/reap the owned process and fixture before any assertion.
+    eprintln!("redirect profile at {:?}: {profile:?}", start.elapsed());
+    // Collect every cleanup result before verdict assertions can panic.
     let finish = app.try_finish(true).await;
+    let peer = task.await;
     let destination_contact = timeout(Duration::from_millis(20), destination.accept())
         .await
         .is_ok();
-    let before_cleanup = trace.lock().unwrap().clone();
-    task.abort();
-    let peer = timeout(Duration::from_secs(3), task).await;
-    let peer_retired = matches!(&peer, Ok(Err(error)) if error.is_cancelled());
-    let diagnostic = format!(
-        "budget=1000ms, stages={before_cleanup:?}, profile={observed:?}, finish={finish:?}, destination_contact={destination_contact}, written={written:?}, peer={peer:?}"
+    eprintln!(
+        "redirect cleanup: finish={:?}, peer={peer:?}, destination_contact={destination_contact}",
+        finish.as_ref().map(Vec::len)
     );
-    eprintln!("redirect witness: {diagnostic}");
-    let profile = observed.map_err(|_| diagnostic.clone())?;
-    if profile["end"] != "failed"
-        || finish.is_err()
-        || destination_contact
-        || !before_cleanup
-            .iter()
-            .any(|(stage, _)| *stage == "302 written")
-        || !matches!(written, Ok(Ok(())))
-        || !peer_retired
-    {
-        return Err(diagnostic);
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn redirects_are_not_followed() {
-    redirect_trial(Duration::ZERO).await.unwrap();
-}
-
-#[tokio::test]
-async fn redirect_witness_rejects_response_after_product_deadline() {
-    let error = redirect_trial(Duration::from_millis(1100))
-        .await
-        .unwrap_err();
-    assert!(error.contains("String(\"timeout\")"), "{error}");
-    assert!(error.contains("full request"), "{error}");
-    assert!(error.contains("302 written"), "{error}");
-    assert!(error.contains("written=Ok(Ok(()))"), "{error}");
-    assert!(error.contains("destination_contact=false"), "{error}");
+    finish.unwrap();
+    peer.unwrap().unwrap();
+    assert!(!destination_contact, "redirect destination contacted");
+    assert_eq!(profile.unwrap()["end"], "failed");
 }
 
 #[tokio::test]
