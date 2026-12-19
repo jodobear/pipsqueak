@@ -8,10 +8,13 @@ rust-version = "1.100"
 applecider = { git = "https://github.com/jodobear/rustic-applesauce", rev = "abca682bb9deedab0e4b907c29dbcd75ecc7df1c" }
 futures = "0.3"
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "io-util", "signal"] }
 url = "2"
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "termios"] }
+
+unicode-width = "=0.2.2"
 
 [dev-dependencies]
+rustix = { version = "1", features = ["pty"] }
 tokio-tungstenite = "0.30"
 nostr = { version = "=0.45.11", default-features = false, features = ["std", "os-rng"] }

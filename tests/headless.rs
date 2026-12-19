@@ -2120,3 +2120,376 @@ async fn history_continuation_reconstructs_synchronous_sixteen_gap_summary() {
             .unwrap();
     }
 }
+
+#[tokio::test]
+async fn tui_rejects_invalid_cache_before_terminal_setup_and_network() {
+    let (listener, url) = listener().await;
+    let cache = Cache::new(&NOTE.replace("mining", "tampered"));
+    let mut input = args(&cache, &[url], 100);
+    input.push("--tui".into());
+    let output = Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+        .args(input)
+        .output()
+        .await
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("verification failed"));
+    assert!(
+        timeout(Duration::from_millis(20), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn tui_optional_modes_rejected_headless_modes_preserved() {
+    let cache = Cache::new("");
+    let base = args(&cache, &["ws://127.0.0.1:12345".into()], 100);
+    assert!(!Config::parse(base.clone()).unwrap().tui());
+    let mut tui = base.clone();
+    tui.insert(0, "--tui".into());
+    assert!(Config::parse(tui.clone()).unwrap().tui());
+    tui.push("--tui".into());
+    assert!(Config::parse(tui).is_err());
+    for options in [
+        vec!["--reconnect-attempts".into(), "0".into()],
+        vec!["--secondary-author".into(), "0".repeat(64)],
+    ] {
+        let mut input = base.clone();
+        input.extend(options);
+        assert!(Config::parse(input.clone()).is_ok());
+        input.push("--tui".into());
+        assert!(
+            Config::parse(input)
+                .unwrap_err()
+                .to_string()
+                .contains("currently excludes")
+        );
+    }
+}
+
+#[tokio::test]
+async fn tui_stderr_preserves_append_and_shared_regular_file_offset() {
+    use std::io::{Read, Seek, Write};
+    for append in [true, false] {
+        let cache = Cache::new("previous lines\n");
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .append(append)
+            .open(&cache.0)
+            .unwrap();
+        file.seek(std::io::SeekFrom::End(0)).unwrap();
+        let previous = file.stream_position().unwrap();
+        let status = Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+            .args(["--tui", "--unknown\x1b]52;attack\x07", "bad"])
+            .stderr(Stdio::from(file.try_clone().unwrap()))
+            .stdout(Stdio::null())
+            .stdin(Stdio::null())
+            .status()
+            .await
+            .unwrap();
+        assert!(!status.success());
+        let position = file.stream_position().unwrap();
+        assert!(
+            position > previous,
+            "stderr must advance inherited shared offset"
+        );
+        file.write_all(b"after diagnostic\n").unwrap();
+        file.rewind().unwrap();
+        let mut body = String::new();
+        file.read_to_string(&mut body).unwrap();
+        assert!(
+            body.starts_with("previous lines\n"),
+            "stderr overwrote earlier file bytes"
+        );
+        assert!(body.ends_with("after diagnostic\n"));
+        assert_eq!(body.matches("applecider-timeline:").count(), 1);
+        assert!(body.contains("\\u{1b}]52;attack\\u{7}"));
+        assert!(!body.contains('\x1b'));
+        assert!(!body.contains('\x07'));
+    }
+}
+
+#[tokio::test]
+async fn tui_stderr_full_pipe_does_not_block_or_change_shared_flags() {
+    use std::{io::Write, os::fd::OwnedFd};
+    let (_reader, writer) = std::io::pipe().unwrap();
+    let mut file = std::fs::File::from(OwnedFd::from(writer));
+    let flags = rustix::fs::fcntl_getfl(&file).unwrap();
+    rustix::fs::fcntl_setfl(&file, flags | rustix::fs::OFlags::NONBLOCK).unwrap();
+    loop {
+        match file.write(&[b'x'; 4096]) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    rustix::fs::fcntl_setfl(&file, flags).unwrap();
+    let status = timeout(
+        Duration::from_secs(1),
+        Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+            .args(["--tui", "--unknown", "bad"])
+            .kill_on_drop(true)
+            .stderr(Stdio::from(file.try_clone().unwrap()))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .status(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!status.success());
+    assert_eq!(rustix::fs::fcntl_getfl(&file).unwrap(), flags);
+}
+
+#[tokio::test]
+async fn tui_owned_pty_restores_once_on_quit_and_signals() {
+    use rustix::{
+        fs::OFlags,
+        pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
+    };
+    use std::{
+        io::{Read, Write},
+        os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+    };
+    use tokio::io::unix::AsyncFd;
+    const RESTORE: &[u8] = b"\x1b[0m\x1b[?25h\x1b[?7h\x1b[?1049l";
+    for signal in [None, Some("-INT"), Some("-TERM"), Some("-HUP")] {
+        let master =
+            openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let name = ptsname(&master, Vec::new()).unwrap();
+        let slave = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(OFlags::NOCTTY.bits() as i32)
+            .open(std::ffi::OsStr::from_bytes(name.to_bytes()))
+            .unwrap();
+        rustix::termios::tcsetwinsize(
+            &slave,
+            rustix::termios::Winsize {
+                ws_row: 24,
+                ws_col: 100,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            },
+        )
+        .unwrap();
+        let saved = rustix::termios::tcgetattr(&slave).unwrap();
+        let master = std::fs::File::from(master);
+        let flags = rustix::fs::fcntl_getfl(&master).unwrap();
+        rustix::fs::fcntl_setfl(&master, flags | OFlags::NONBLOCK).unwrap();
+        // SAFETY: AsyncFd owns master; descriptor never replaced.
+        let master = unsafe { AsyncFd::register(master) }
+            .map_err(|e| e.into_parts().1)
+            .unwrap();
+        let (listener, url) = listener().await;
+        let server = tokio::spawn(relay(listener, "slow", false));
+        let cache = Cache::new(NOTE);
+        let mut input = args(&cache, &[url], 1000);
+        input.push("--tui".into());
+        let mut child = Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+            .args(input)
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut output = Vec::new();
+        timeout(Duration::from_secs(3), async {
+            loop {
+                let mut ready = master.readable().await.unwrap();
+                let mut bytes = [0; 8192];
+                if let Ok(result) = ready.try_io(|fd| fd.get_ref().read(&mut bytes)) {
+                    let n = result.unwrap();
+                    assert!(n > 0);
+                    output.extend_from_slice(&bytes[..n]);
+                    assert!(output.len() < 256 * 1024);
+                    if output
+                        .windows(b"It's just me mining my own business".len())
+                        .any(|w| w == b"It's just me mining my own business")
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        // Require live relay work before stop; ensures normal driver cleanup runs.
+        // Observe the first relay report in UI bytes, without parsing any JSONL.
+        timeout(Duration::from_secs(3), async {
+            while !output
+                .windows(b"live eose".len())
+                .any(|w| w == b"live eose")
+            {
+                let mut ready = master.readable().await.unwrap();
+                let mut bytes = [0; 8192];
+                if let Ok(result) = ready.try_io(|fd| fd.get_ref().read(&mut bytes)) {
+                    let n = result.unwrap();
+                    assert!(n > 0);
+                    output.extend_from_slice(&bytes[..n]);
+                    assert!(output.len() < 256 * 1024);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        if let Some(signal) = signal {
+            assert!(
+                Command::new("/bin/kill")
+                    .args([signal, &child.id().unwrap().to_string()])
+                    .status()
+                    .await
+                    .unwrap()
+                    .success()
+            );
+        } else {
+            master.get_ref().write_all(b"q").unwrap();
+        }
+        assert!(
+            timeout(Duration::from_secs(2), child.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+        timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+        loop {
+            let mut bytes = [0; 8192];
+            match master.get_ref().read(&mut bytes) {
+                Ok(0) => break,
+                Ok(n) => output.extend_from_slice(&bytes[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert_eq!(
+            output
+                .windows(RESTORE.len())
+                .filter(|w| *w == RESTORE)
+                .count(),
+            1,
+            "successful terminal exit must restore once"
+        );
+        let restored = rustix::termios::tcgetattr(&slave).unwrap();
+        assert_eq!(restored.input_modes, saved.input_modes);
+        assert_eq!(restored.output_modes, saved.output_modes);
+        assert_eq!(restored.control_modes, saved.control_modes);
+        assert_eq!(restored.local_modes, saved.local_modes);
+        assert_eq!(
+            format!("{:?}", restored.special_codes),
+            format!("{:?}", saved.special_codes)
+        );
+    }
+}
+
+#[tokio::test]
+async fn tui_signal_during_stalled_startup_exits_and_restores_termios() {
+    use rustix::{
+        fs::OFlags,
+        pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
+        termios::{self, LocalModes},
+    };
+    use std::{
+        io::Write,
+        os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+    };
+    for signal in ["-INT", "-TERM", "-HUP"] {
+        let master =
+            openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let name = ptsname(&master, Vec::new()).unwrap();
+        let mut slave = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(OFlags::NOCTTY.bits() as i32)
+            .open(std::ffi::OsStr::from_bytes(name.to_bytes()))
+            .unwrap();
+        termios::tcsetwinsize(
+            &slave,
+            termios::Winsize {
+                ws_row: 24,
+                ws_col: 100,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            },
+        )
+        .unwrap();
+        let mut saved = termios::tcgetattr(&slave).unwrap();
+        // Keep IXON off before suspending output. Raw entry must not resume it
+        // merely by disabling software input flow control.
+        saved.input_modes.remove(termios::InputModes::IXON);
+        termios::tcsetattr(&slave, termios::OptionalActions::Now, &saved).unwrap();
+        termios::tcflow(&slave, termios::Action::OOff).unwrap();
+        let flags = rustix::fs::fcntl_getfl(&slave).unwrap();
+        rustix::fs::fcntl_setfl(&slave, flags | OFlags::NONBLOCK).unwrap();
+        loop {
+            match slave.write(&[b'x'; 4096]) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        rustix::fs::fcntl_setfl(&slave, flags).unwrap();
+        let (listener, url) = listener().await;
+        let cache = Cache::new(NOTE);
+        let mut input = args(&cache, &[url], 1000);
+        input.push("--tui".into());
+        let mut child = Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+            .args(input)
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        // Observe raw entry, leave master entirely undrained, then signal immediately.
+        timeout(Duration::from_secs(1), async {
+            while termios::tcgetattr(&slave)
+                .unwrap()
+                .local_modes
+                .contains(LocalModes::ECHO)
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            Command::new("/bin/kill")
+                .args([signal, &child.id().unwrap().to_string()])
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        // Saturated output cannot promise terminal escape restoration. Exit must remain bounded.
+        let status = timeout(Duration::from_secs(2), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            status.code(),
+            Some(1),
+            "blocked restoration must report failure"
+        );
+        let restored = termios::tcgetattr(&slave).unwrap();
+        assert_eq!(format!("{restored:?}"), format!("{saved:?}"));
+        assert!(
+            timeout(Duration::from_millis(10), listener.accept())
+                .await
+                .is_err()
+        );
+        termios::tcflow(&slave, termios::Action::OOn).unwrap();
+        drop(master);
+    }
+}

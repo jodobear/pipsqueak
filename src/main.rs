@@ -4,6 +4,7 @@ use std::{
     fs::File,
     io::{Read, Write},
     os::fd::OwnedFd,
+    os::unix::fs::OpenOptionsExt,
 };
 use tokio::io::unix::AsyncFd;
 
@@ -103,15 +104,39 @@ fn read_regular(
 
 #[tokio::main(worker_threads = 2)]
 async fn main() {
+    let tui_requested = std::env::args().skip(1).any(|arg| arg == "--tui");
     let result: Result<()> = async {
         let config = Config::parse(std::env::args().skip(1))?;
         let store = load_cache(&config)?;
+        if config.tui() {
+            return applecider_timeline::run_tui(config, store).await;
+        }
         let (tx, rx) = tokio::sync::oneshot::channel();
         run_stdout(config, store, stop_input(tx), rx).await
     }
     .await;
     if let Err(error) = result {
-        let _ = writeln!(std::io::stderr(), "applecider-timeline: {error}");
+        let diagnostic = format!(
+            "applecider-timeline: {}\n",
+            applecider_timeline::terminal_text(&error.to_string(), 2048)
+        );
+        let regular = rustix::fs::fstat(std::io::stderr())
+            .map(|stat| rustix::fs::FileType::from_raw_mode(stat.st_mode).is_file())
+            .unwrap_or(false);
+        if !tui_requested || regular {
+            // Keep inherited regular-file offset and O_APPEND exactly as supplied.
+            let _ = std::io::stderr().write_all(diagnostic.as_bytes());
+        } else {
+            // Reopen pipes/devices only. O_NONBLOCK must not change shared flags.
+            // Best effort diagnostic; the nonzero exit still exposes failure.
+            if let Ok(mut stderr) = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(OFlags::NONBLOCK.bits() as i32)
+                .open("/proc/self/fd/2")
+            {
+                let _ = stderr.write_all(diagnostic.as_bytes());
+            }
+        }
         std::process::exit(1);
     }
 }
