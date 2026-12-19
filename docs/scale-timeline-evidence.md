@@ -1,5 +1,7 @@
 # Larger SDK timeline comparisons
 
+[Replay at the delivered SDK pin](live-cost-replay.md) includes current verifier work and offer-delay measurements.
+
 At 8,192 and 65,536 retained events, all 12 measured pairs per size were eligible.
 Zero pairs reached 100x for external p95 or paced rate at either size. Median
 TS/Rust p95 ratios span 22.78x..40.68x at 8,192 and 21.85x..49.66x at 65,536.
