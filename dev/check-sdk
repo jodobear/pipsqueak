@@ -37,34 +37,28 @@ if locked.count(source) != 1:
 manifest.write_text(original.replace(match[0], 'applecider = { path = "../sdk" }'))
 lock.write_text(locked.replace(source, ""))
 PY
-cargo metadata --locked --format-version 1 > "$work/metadata.json"
-python3 - "$work/metadata.json" <<'PY'
-import json, sys
-from pathlib import Path
-
-packages = json.loads(Path(sys.argv[1]).read_text())["packages"]
-sdk = [p["manifest_path"] for p in packages if p["name"] == "applecider"]
-if sdk != [str(Path("../sdk/Cargo.toml").resolve())]:
-    raise SystemExit(f"Unexpected SDK resolution: {sdk}")
-PY
-cargo test --locked --test headless | tee "$work/results"
+app_id=$(python3 -B dev/sdk_replay.py resolve)
+cargo test --locked --offline --test headless | tee "$work/results"
 grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$work/results" ||
   { echo "No headless tests passed" >&2; exit 1; }
 
 # Terminal projection uses the same SDK path; replay its direct regressions too.
-cargo test --locked --lib tui::tests | tee "$work/tui-results"
+cargo test --locked --offline --lib tui::tests | tee "$work/tui-results"
 grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$work/tui-results" ||
   { echo "No TUI tests passed" >&2; exit 1; }
 
-# Bind acceptance to this archived app's freshly built candidate binary.
-cargo build --locked --bin applecider-timeline
-python3 -B dev/check-terminal --out "$work/terminal-keys" -- "$CARGO_TARGET_DIR/debug/applecider-timeline"
-python3 -B dev/check-terminal --out "$work/terminal-arrows" --arrows -- "$CARGO_TARGET_DIR/debug/applecider-timeline"
-
 # Actual selected-thread handlers and deterministic SDK cancellation/authority gates.
-cargo test --locked --lib tui::thread_tests | tee "$work/thread-results"
+cargo test --locked --offline --lib tui::thread_tests | tee "$work/thread-results"
 grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$work/thread-results" ||
   { echo "No selected-thread tests passed" >&2; exit 1; }
 python3 -B dev/test-thread.py
 python3 -O -B dev/test-thread.py
-python3 -B dev/check-thread --out "$work/thread" -- "$CARGO_TARGET_DIR/debug/applecider-timeline"
+
+# Run all Rust tests before building the default binary. Tests can rebuild it
+# with dev features. Cargo may also reuse a matching build in this private target.
+binary=$(cargo build --locked --offline --bin applecider-timeline --message-format=json-render-diagnostics |
+  python3 -B dev/sdk_replay.py executable "$app_id")
+echo "Timeline executable $binary"
+python3 -B dev/check-terminal --out "$work/terminal-keys" -- "$binary"
+python3 -B dev/check-terminal --out "$work/terminal-arrows" --arrows -- "$binary"
+python3 -B dev/check-thread --out "$work/thread" -- "$binary"

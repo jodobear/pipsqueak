@@ -5,6 +5,7 @@ Rust toolchain and SDK pin stay in Cargo files. Use owned ephemeral loopback;
 no public relay or real keys needed. Fixtures contain signed synthetic events.
 
 ```sh
+python3 -B dev/test-check-sdk.py
 python3 -B dev/test-terminal.py
 python3 -O -B dev/test-terminal.py
 python3 -B dev/test-thread.py
@@ -32,11 +33,19 @@ roots, narrow filters, cross-author/hostile replies, feed progress during and af
 thread, invalid/retired frames, source hints and shutdown. Full history remains
 deferred.
 
-`dev/check-sdk SDK_CHECKOUT FULL_SDK_SHA` retains committed-snapshot, metadata,
-lock, headless and TUI-unit guards. It builds archived app against candidate SDK
-in its own target, then runs both I1 PTY modes and I2 against that exact binary with fresh
-scratch outputs. Replay candidate SDK revisions after independent review; normal
-pushes and pull requests retain the app pin. See [SDK replay](../AGENTS.md#sdk-replay).
+Run `dev/check-sdk SDK_CHECKOUT FULL_SDK_SHA` after the pinned checks.
+Replay uses committed snapshots and runs Cargo locked and offline. Populate
+the native cache first. Cargo metadata checks the archived app and its SDK
+path without fetching other targets. `cargo pkgid` must find one SDK.
+`cargo tree` must show that exact path and version as a direct normal
+dependency for the configured target.
+
+After the headless, TUI and selected-thread tests, Cargo reports the default
+binary in its build JSON. Both PTY modes and the selected-thread check use
+that executable inside the private target directory. An explicit native
+`CARGO_BUILD_TARGET` works too. The replay controls use tiny local crates to
+check SDK selection and executable identity. See [SDK replay](../AGENTS.md#sdk-replay)
+for review and manual runs.
 
 Suite derives from independent v5 acceptance and fault controls. Queued-shutdown
 tests adapt to Python 3.12's connection count and Python 3.13's transport tracking.
