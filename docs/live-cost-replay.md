@@ -8,6 +8,9 @@ TS adapter uses Applesauce `6642bf3925e5cfdfd4e17174c094609c3f6d2517`, Node
 preserves the default TS batching and Rust coalescing. These are SDK adapter
 results. Earlier campaigns used an older Rust SDK pin. [512-event release](live-timeline-evidence.md) · [Larger releases](scale-timeline-evidence.md)
 
+A separate [slow-reader adapter replay](live-cost-replay/pressure/pressure.md)
+records bounded FIFO visibility, shutdown controls and timing exclusions.
+
 ## Matched work
 
 Both adapters ingest 128 signed cache notes, then an older B-only prefill of
