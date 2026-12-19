@@ -83,6 +83,9 @@ impl Shared {
     }
 }
 pub(crate) trait Output {
+    fn timeline(&mut self, _page: &applecider::store::Timeline) -> Result<()> {
+        Ok(())
+    }
     fn emit(&mut self, value: Value) -> Result<()>;
 }
 

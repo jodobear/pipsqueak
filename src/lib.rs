@@ -1,5 +1,6 @@
 //! Headless feed runtime. The SDK owns verification, ordering, and network reads.
 mod output;
+mod tui;
 use applecider::{
     Filter,
     client::{FetchEnd, RelayFetch},
@@ -21,6 +22,7 @@ use std::{
     path::PathBuf,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+pub use tui::{run_tui, terminal_text};
 use url::{Host, Url};
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -35,6 +37,7 @@ const STORE_EVENTS: usize = 65_536;
 
 #[derive(Debug)]
 pub struct Config {
+    tui: bool,
     cache: PathBuf,
     author: String,
     relays: Vec<String>,
@@ -47,12 +50,20 @@ pub struct Config {
 impl Config {
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self> {
         let mut args = args.into_iter();
+        let mut tui = false;
         let (mut cache, mut author, mut timeout) = (None, None, None);
         let (mut secondary, mut reconnect_attempts) = (None, None);
         let mut relays = Vec::new();
         let mut history_options = std::collections::BTreeMap::new();
         let mut seen = HashSet::new();
         while let Some(flag) = args.next() {
+            if flag == "--tui" {
+                if tui {
+                    return Err("repeated option: --tui".into());
+                }
+                tui = true;
+                continue;
+            }
             let value = args
                 .next()
                 .ok_or_else(|| format!("missing value for {flag}"))?;
@@ -109,7 +120,14 @@ impl Config {
             return Err("at least one --relay required".into());
         }
         let history = history::Options::parse(history_options, &relays)?;
+        if tui && (history.is_some() || secondary.is_some() || reconnect_attempts.is_some()) {
+            return Err(
+                "--tui currently excludes history, secondary-author and reconnect-attempts options"
+                    .into(),
+            );
+        }
         Ok(Self {
+            tui,
             secondary,
             reconnect_attempts: reconnect_attempts.unwrap_or(0),
             history,
@@ -118,6 +136,11 @@ impl Config {
             relays,
             timeout: timeout.ok_or("--timeout-ms required")?,
         })
+    }
+
+    /// Whether the CLI should open the interactive terminal feed.
+    pub fn tui(&self) -> bool {
+        self.tui
     }
 
     fn filter(&self, kind: u64, limit: usize) -> Filter {
@@ -314,7 +337,9 @@ async fn run_inner(
     tokio::pin!(stop);
     let size = Capacity::new(50)?;
     let filter = config.filter(1, 50);
-    let mut last_ids = ids(&store.timeline(&filter, size));
+    let cached = store.timeline(&filter, size);
+    out.timeline(&cached)?;
+    let mut last_ids = ids(&cached);
     emit(
         out,
         json!({"type":"snapshot","phase":"cache","ids":last_ids}),
@@ -475,6 +500,7 @@ async fn run_inner(
                         }
                         page = snapshots.next() => {
                             let page = page.ok_or("SDK observation ended unexpectedly")??;
+                            out.timeline(&page)?;
                             let current = ids(&page);
                             if current != last_ids {
                                 emit(out, json!({"type":"snapshot","phase":"live","ids":current,"revision":page.revision}))?;

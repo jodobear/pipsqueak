@@ -2120,3 +2120,51 @@ async fn history_continuation_reconstructs_synchronous_sixteen_gap_summary() {
             .unwrap();
     }
 }
+
+#[tokio::test]
+async fn tui_rejects_invalid_cache_before_terminal_setup_and_network() {
+    let (listener, url) = listener().await;
+    let cache = Cache::new(&NOTE.replace("mining", "tampered"));
+    let mut input = args(&cache, &[url], 100);
+    input.push("--tui".into());
+    let output = Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+        .args(input)
+        .output()
+        .await
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("verification failed"));
+    assert!(
+        timeout(Duration::from_millis(20), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn tui_optional_modes_rejected_headless_modes_preserved() {
+    let cache = Cache::new("");
+    let base = args(&cache, &["ws://127.0.0.1:12345".into()], 100);
+    assert!(!Config::parse(base.clone()).unwrap().tui());
+    let mut tui = base.clone();
+    tui.insert(0, "--tui".into());
+    assert!(Config::parse(tui.clone()).unwrap().tui());
+    tui.push("--tui".into());
+    assert!(Config::parse(tui).is_err());
+    for options in [
+        vec!["--reconnect-attempts".into(), "0".into()],
+        vec!["--secondary-author".into(), "0".repeat(64)],
+    ] {
+        let mut input = base.clone();
+        input.extend(options);
+        assert!(Config::parse(input.clone()).is_ok());
+        input.push("--tui".into());
+        assert!(
+            Config::parse(input)
+                .unwrap_err()
+                .to_string()
+                .contains("currently excludes")
+        );
+    }
+}
