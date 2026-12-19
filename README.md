@@ -195,6 +195,8 @@ CLI validation and connection retirement.
 
 Fixture: published [NIP-13 mined note](https://github.com/nostr-protocol/nips/blob/master/13.md#example-mined-note).
 
+[Independent PTY checks, replay commands and Ghostty capture](docs/terminal-checks.md).
+
 Terminal regressions cover cache-before-network gate, live text after EOSE while
 profile pending, stable navigation/resize, signed hostile content sanitization,
 slow output cancellation and CLI refusal. SDK replay retains headless suite and
