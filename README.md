@@ -69,6 +69,12 @@ readable. Diagnostics use same escaping. UTF-8 text uses Unicode cell widths;
 complex emoji/grapheme layout may differ by terminal. Ghostty visual acceptance
 requires separate terminal trial.
 
+Thread lifecycle commands use a 256-entry channel. Terminal reads wait for command
+capacity; each admitted Open/Close remains ordered. Signals, cache-frame output
+and resize polling continue while ordinary input waits. Quit bytes behind waiting
+ordinary input become visible as command consumption resumes. Thread callbacks
+retain generation checks; updates keep their existing runtime scheduling.
+
 One coalesced SDK snapshot, one pending frame; no render queue or blocking I/O
 worker. SDK store limits below still apply. Rendering bounds: 240 columns,
 80 rows, first 4096 characters per visible note, 256 status characters. Larger

@@ -83,9 +83,7 @@ impl Shared {
     }
 }
 pub(crate) trait Output {
-    fn thread_commands(
-        &mut self,
-    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<crate::thread::Command>> {
+    fn thread_commands(&mut self) -> Option<tokio::sync::mpsc::Receiver<crate::thread::Command>> {
         None
     }
     fn thread_update(&mut self, _update: crate::thread::Update) -> Result<()> {

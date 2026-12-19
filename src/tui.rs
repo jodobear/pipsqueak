@@ -53,15 +53,19 @@ struct View {
     cached: bool,
     thread: Option<Box<View>>,
     thread_generation: u64,
-    commands: Option<tokio::sync::mpsc::UnboundedSender<crate::thread::Command>>,
+    commands: Option<tokio::sync::mpsc::Sender<crate::thread::Command>>,
 }
 impl View {
-    fn close_thread(&mut self) {
+    fn retire_thread(&mut self) {
         self.thread_generation += 1;
         self.thread = None;
         self.generation += 1;
+    }
+    fn close_thread(&mut self) {
+        self.retire_thread();
         if let Some(tx) = &self.commands {
-            let _ = tx.send(crate::thread::Command::Close);
+            tx.try_send(crate::thread::Command::Close)
+                .expect("input admission reserves command capacity");
         }
     }
     fn open_thread(&mut self) {
@@ -83,10 +87,11 @@ impl View {
             ..Default::default()
         }));
         if let Some(tx) = &self.commands {
-            let _ = tx.send(crate::thread::Command::Open {
+            tx.try_send(crate::thread::Command::Open {
                 generation: self.thread_generation,
                 root,
-            });
+            })
+            .expect("input admission reserves command capacity");
         }
     }
     fn index(&self) -> usize {
@@ -138,12 +143,10 @@ struct Projection {
     view: Rc<RefCell<View>>,
     changed: Rc<Notify>,
     cache_ready: Rc<Notify>,
-    commands: Rc<RefCell<Option<tokio::sync::mpsc::UnboundedReceiver<crate::thread::Command>>>>,
+    commands: Rc<RefCell<Option<tokio::sync::mpsc::Receiver<crate::thread::Command>>>>,
 }
 impl Output for Projection {
-    fn thread_commands(
-        &mut self,
-    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<crate::thread::Command>> {
+    fn thread_commands(&mut self) -> Option<tokio::sync::mpsc::Receiver<crate::thread::Command>> {
         self.commands.borrow_mut().take()
     }
     fn thread_update(&mut self, update: crate::thread::Update) -> Result<()> {
@@ -512,9 +515,14 @@ async fn interact(
             tokio::pin!(write);
             // Never cancel a partially written frame for updates. Coalesce in View.
             loop {
+                let sender = projection.view.borrow().commands.clone();
+                // One command per byte, plus a pending Escape before the first byte.
+                let available = sender.as_ref().map_or(bytes.len(), |tx| {
+                    tx.capacity().saturating_sub(1).min(bytes.len())
+                });
                 tokio::select! {
                     biased;
-                    n = terminal.read(&mut bytes) => {
+                    n = terminal.read(&mut bytes[..available]), if available > 0 => {
                         let n = n?;
                         if n == 0 || keys.consume(&bytes[..n], &mut projection.view.borrow_mut()) { return Ok(()); }
                         tokio::task::yield_now().await;
@@ -522,9 +530,16 @@ async fn interact(
                     _ = signals.interrupt.recv() => return Ok(()),
                     _ = signals.terminate.recv() => return Ok(()),
                     _ = signals.hangup.recv() => return Ok(()),
+                    result = async {
+                        let permits = sender.as_ref().expect("command sender").reserve_many(2).await?;
+                        drop(permits);
+                        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+                    }, if available == 0 => { result?; }
                     result = &mut write => { result?; break; }
                     _ = tick.tick() => {
-                        keys.escape(&mut projection.view.borrow_mut());
+                        if sender.as_ref().is_none_or(|tx| tx.capacity() > 0) {
+                            keys.escape(&mut projection.view.borrow_mut());
+                        }
                         if pending.is_none() { break; }
                     },
                     _ = projection.changed.notified(), if pending.is_none() => break,
@@ -554,7 +569,7 @@ pub async fn run_tui(config: Config, store: EventStore) -> Result<()> {
     let mut signals = Signals::open()?;
     let mut terminal = Terminal::open(&signals)?;
     let projection = Projection::default();
-    let (commands_tx, commands_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (commands_tx, commands_rx) = tokio::sync::mpsc::channel(256);
     projection.view.borrow_mut().commands = Some(commands_tx);
     *projection.commands.borrow_mut() = Some(commands_rx);
     projection.view.borrow_mut().status = "Cache verified · connecting after first frame".into();
@@ -574,7 +589,7 @@ pub async fn run_tui(config: Config, store: EventStore) -> Result<()> {
     );
     let ui = async {
         let result = interact(&terminal, &projection, &mut signals).await;
-        projection.view.borrow_mut().close_thread();
+        projection.view.borrow_mut().retire_thread();
         let _ = stop_tx.send(result);
     };
     tokio::pin!(runtime);
@@ -646,6 +661,134 @@ mod tests {
             Ok((100, 24))
         }
     }
+    #[tokio::test]
+    async fn burst_thread_commands_stay_bounded_without_lost_lifecycle() {
+        struct Burst(RefCell<std::collections::VecDeque<u8>>);
+        impl TerminalIo for Burst {
+            async fn read(&self, bytes: &mut [u8]) -> Result<usize> {
+                let mut input = self.0.borrow_mut();
+                let count = bytes.len().min(input.len());
+                for byte in &mut bytes[..count] {
+                    *byte = input.pop_front().unwrap();
+                }
+                Ok(count)
+            }
+            async fn write(&self, _: &[u8]) -> Result<()> {
+                Ok(())
+            }
+            fn size(&self) -> Result<(usize, usize)> {
+                Ok((100, 24))
+            }
+        }
+        let mut input = b"tb".repeat(128_000);
+        input.push(b'q');
+        let terminal = Burst(RefCell::new(input.into()));
+        let (commands, mut receiver) = tokio::sync::mpsc::channel(256);
+        let projection = Projection::default();
+        projection.view.borrow_mut().commands = Some(commands);
+        projection.view.borrow_mut().timeline(&page(&notes()));
+        let mut signals = Signals::open().unwrap();
+        let consume = async {
+            let mut peak = 0;
+            for i in 0..256_000 {
+                let command = receiver.recv().await.unwrap();
+                peak = peak.max(receiver.len() + 1);
+                match command {
+                    crate::thread::Command::Open { generation, .. } => {
+                        assert_eq!(i % 2, 0);
+                        assert_eq!(generation, i + 1);
+                    }
+                    crate::thread::Command::Close => assert_eq!(i % 2, 1),
+                }
+            }
+            peak
+        };
+        let (result, peak) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(interact(&terminal, &projection, &mut signals), consume)
+        })
+        .await
+        .expect("bounded lifecycle delivery");
+        result.unwrap();
+        assert!(peak <= 256);
+        assert_eq!(receiver.len(), 0);
+        assert_eq!(projection.view.borrow().thread_generation, 256_000);
+        eprintln!("256000 lifecycle commands retained; peak queue={peak}");
+    }
+
+    #[tokio::test]
+    async fn full_thread_commands_preserve_cache_progress_and_queued_quit() {
+        saturated_thread_commands(false).await;
+    }
+    #[tokio::test]
+    async fn pending_escape_preserves_last_command_slot() {
+        saturated_thread_commands(true).await;
+    }
+    async fn saturated_thread_commands(pending_escape: bool) {
+        let (commands, mut receiver) = tokio::sync::mpsc::channel(256);
+        let projection = Projection::default();
+        projection.view.borrow_mut().commands = Some(commands);
+        projection.view.borrow_mut().timeline(&page(&notes()));
+        let (frames, mut emitted) = tokio::sync::mpsc::unbounded_channel();
+        let (input, incoming) = tokio::sync::mpsc::unbounded_channel();
+        let terminal = ScriptedTerminal {
+            frames,
+            writes: tokio::sync::Semaphore::new(2),
+            input: tokio::sync::Mutex::new(incoming),
+        };
+        if pending_escape {
+            input.send(vec![b'b'; 255]).unwrap();
+            input.send(vec![27]).unwrap();
+            input.send(vec![b't']).unwrap();
+        } else {
+            // Pending Escape adds a command before the first following input byte.
+            input.send(vec![27]).unwrap();
+            input.send(vec![b'b'; 255]).unwrap();
+        }
+        input.send(vec![b'q']).unwrap();
+        let mut signals = Signals::open().unwrap();
+        let ui = interact(&terminal, &projection, &mut signals);
+        tokio::pin!(ui);
+        for _ in 0..10 {
+            assert!(futures::poll!(ui.as_mut()).is_pending());
+        }
+        let queued = if pending_escape { 255 } else { 256 };
+        assert_eq!(receiver.len(), queued);
+        assert!(
+            projection.view.borrow().cached,
+            "commands blocked cache frame"
+        );
+        assert!(emitted.try_recv().is_ok());
+        assert!(emitted.try_recv().is_ok());
+        for _ in 0..queued {
+            assert!(matches!(
+                receiver.try_recv().unwrap(),
+                crate::thread::Command::Close
+            ));
+        }
+        // Ordinary input waits for capacity; queued quit follows resumed consumption.
+        for _ in 0..10 {
+            if let std::task::Poll::Ready(result) = futures::poll!(ui.as_mut()) {
+                result.unwrap();
+                if pending_escape {
+                    assert!(matches!(
+                        receiver.try_recv().unwrap(),
+                        crate::thread::Command::Close
+                    ));
+                    assert!(matches!(
+                        receiver.try_recv().unwrap(),
+                        crate::thread::Command::Open {
+                            generation: 257,
+                            ..
+                        }
+                    ));
+                }
+                assert_eq!(receiver.len(), 0);
+                return;
+            }
+        }
+        panic!("quit did not follow restored command capacity");
+    }
+
     async fn ui_first_cache_gate(empty: bool, quit_pending: bool) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let event: Event = serde_json::from_str(NOTE).unwrap();

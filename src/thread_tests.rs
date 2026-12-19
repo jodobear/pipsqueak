@@ -122,7 +122,7 @@ fn command(keys: &mut Keys, projection: &Projection, input: &[u8]) {
 }
 fn apply_command(
     session: &mut Session,
-    receiver: &mut mpsc::UnboundedReceiver<Command>,
+    receiver: &mut mpsc::Receiver<Command>,
     client: &Client<crate::Socket>,
     relays: &[applecider::relay::PooledRelay<crate::Socket>],
     tx: &mpsc::UnboundedSender<Update>,
@@ -265,7 +265,7 @@ async fn selected_thread_lifecycle(closed: bool) {
     let mut projection = Projection::default();
     let initial = feed.next().await.unwrap().unwrap();
     projection.timeline(&initial).unwrap();
-    let (caller_tx, mut caller_rx) = mpsc::unbounded_channel();
+    let (caller_tx, mut caller_rx) = mpsc::channel(256);
     projection.view.borrow_mut().commands = Some(caller_tx);
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut session = Session::default();
