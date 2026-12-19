@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""Independent first-slice Linux --tui process acceptance. Python stdlib only."""
+import argparse
+import asyncio
+import hashlib
+from datetime import datetime, timezone
+import json
+import os
+import re
+from pathlib import Path
+import sys
+import termios
+import time
+from terminal_pty import Terminal
+from terminal_relay import Relay
+from terminal_vt import Failure, require
+
+ROOT = Path(__file__).resolve().parent
+
+
+def load_bundle():
+    manifest = json.loads((ROOT / 'fixtures/manifest.json').read_text())
+    for name, digest in manifest['sha256'].items():
+        require(hashlib.sha256((ROOT / 'fixtures' / name).read_bytes()).hexdigest() == digest,
+                'fixture hash mismatch')
+    return json.loads((ROOT / 'fixtures/bundle.json').read_text())
+
+
+class Case:
+    def __init__(self, command, directory, cache, bundle):
+        self.command, self.directory, self.cache, self.bundle = command, directory, cache, bundle
+        self.relay = Relay(bundle['author'])
+        self.tty = None
+        self.output = None
+        self.started = time.monotonic()
+
+    async def __aenter__(self):
+        self.directory.mkdir(parents=True, exist_ok=False)
+        try:
+            await self.relay.start()
+            self.output = (self.directory / 'terminal.bin').open('wb')
+            argv = [*self.command, '--tui', '--cache', str(self.cache), '--author', self.bundle['author'],
+                    '--relay', self.relay.url, '--timeout-ms', '15000']
+            (self.directory / 'command.json').write_text(json.dumps(argv) + '\n')
+            self.tty = Terminal(argv, capture=self.output)
+        except BaseException as original:
+            try: await self.close_resources()
+            except BaseException as cleanup:
+                raise BaseExceptionGroup('entry and cleanup failed', [original, cleanup])
+            raise
+        return self
+
+    async def close_resources(self):
+        errors = []
+        if self.tty is not None:
+            try: self.tty.close()
+            except BaseException as error: errors.append(error)
+        try: await self.relay.close()
+        except BaseException as error: errors.append(error)
+        if self.output is not None:
+            try: self.output.close()
+            except BaseException as error: errors.append(error)
+        if len(errors) == 1: raise errors[0]
+        if errors: raise BaseExceptionGroup('case cleanup failed', errors)
+
+    async def __aexit__(self, typ, original, traceback):
+        errors = []
+        try: await self.close_resources()
+        except BaseException as error: errors.append(error)
+        # Evidence failures cannot prevent resource cleanup.
+        try:
+            if self.tty is not None and self.tty.child is not None:
+                (self.directory / 'process.json').write_text(json.dumps({
+                    'pid': self.tty.child.pid, 'exit': self.tty.child.returncode,
+                    'reaped': self.tty.child.returncode is not None}) + '\n')
+            (self.directory / 'relay.json').write_text(json.dumps({
+                'contacts': self.relay.contacts, 'events': self.relay.events,
+                'errors': self.relay.errors, 'active': len(self.relay.active)}, indent=2) + '\n')
+        except BaseException as error: errors.append(error)
+        if original is not None and errors: errors.insert(0, original)
+        if len(errors) == 1: raise errors[0]
+        if errors: raise BaseExceptionGroup('case exit failed', errors)
+
+    async def wait(self, predicate, label, timeout=3):
+        deadline = time.monotonic() + timeout
+        while True:
+            self.tty.pump(0)
+            require(not self.relay.errors, 'relay validation: ' + (self.relay.errors[0] if self.relay.errors else ''))
+            if predicate(): return
+            require(time.monotonic() < deadline, label + ': deadline')
+            require(self.tty.child.poll() is None, label + ': unexpected process exit')
+            await asyncio.sleep(0.005)
+
+    def ui(self):
+        screen = self.tty.screen
+        require(any(screen.modes[x] for x in (47, 1047, 1049)), 'plain output is not an active TUI')
+        mode = termios.tcgetattr(self.tty.slave)[3]
+        require(not mode & (termios.ECHO | termios.ICANON), 'TUI did not take raw key input')
+
+    async def ready(self, texts):
+        await self.wait(lambda: all(t in self.tty.screen.text() for t in texts), 'cache content')
+        self.ui()
+        # No remote EVENT released before verified cache content observed.
+        self.relay.gate.set()
+        await self.wait(self.relay.ready, 'live/profile requests')
+
+    async def finish(self, expected=0, quit_key=True):
+        if quit_key: self.tty.send(b'q')
+        await self.wait(lambda: self.tty.child.poll() is not None, 'bounded process exit')
+        while __import__('select').select([self.tty.master], [], [], 0)[0]:
+            self.tty.pump(0)
+            if self.tty.eof: break
+        require(self.tty.child.returncode == expected, 'unexpected exit status')
+        require(termios.tcgetattr(self.tty.slave) == self.tty.before, 'termios not restored')
+        self.tty.screen.finish()
+        deadline = time.monotonic() + 2
+        while self.relay.active and time.monotonic() < deadline:
+            await asyncio.sleep(0.005)
+        require(not self.relay.active, 'relay connection survives exit')
+
+
+def timestamp_labels(event):
+    instant = datetime.fromtimestamp(event['created_at'], timezone.utc)
+    return (str(event['created_at']), instant.strftime('%Y-%m-%dT%H:%M:%SZ'),
+            instant.strftime('%Y-%m-%dT%H:%M:%S+00:00'), instant.strftime('%Y-%m-%d %H:%M:%S'))
+
+
+def metadata_witness(screen, events):
+    """Associate immediately preceding metadata rows by distinct signed timestamps."""
+    if len({event['created_at'] for event in events}) != len(events): return None
+    result = []
+    for event in events:
+        try: y, _ = screen.token(event['content'])
+        except Failure: return None
+        if y == 0: return None
+        cells = screen.grid[y - 1]
+        text = screen.row_text(cells)
+        candidates = [re.search(r'(?<!\d)' + re.escape(label) + r'(?!\d)', text)
+                      for label in timestamp_labels(event)]
+        match = next((value for value in candidates if value is not None), None)
+        if match is None: return None
+        for other in events:
+            if other is not event and any(re.search(r'(?<!\d)' + re.escape(label) + r'(?!\d)', text)
+                                          for label in timestamp_labels(other)):
+                return None
+        # Remove only verified timestamp characters. Keep every decoration/style cell.
+        # This lets distinct selection signatures swap without choosing a glyph/color.
+        normalized = []
+        offset = 0
+        for cell in cells:
+            rendered = ' ' if dict(cell.style).get('8') else cell.text
+            value = ''.join('#' if match.start() <= offset + i < match.end() else char
+                            for i, char in enumerate(rendered))
+            normalized.append((value, cell.style))
+            offset += len(rendered)
+        result.append(tuple(normalized))
+    return tuple(result)
+
+
+def body_witness(screen, events):
+    """Remove known signed text, preserving decoration and all text style runs."""
+    result = []
+    for event in events:
+        try: y, _ = screen.token(event['content'])
+        except Failure: return None
+        cells = screen.grid[y]
+        text = screen.row_text(cells)
+        start = text.index(event['content'])
+        end = start + len(event['content'])
+        prefix, suffix, styles = [], [], []
+        offset = 0
+        for cell in cells:
+            visible = ' ' if dict(cell.style).get('8') else cell.text
+            if start <= offset < end:
+                if not styles or styles[-1] != cell.style: styles.append(cell.style)
+            elif offset < start: prefix.append((visible, cell.style))
+            else: suffix.append((visible, cell.style))
+            offset += len(visible)
+        # Terminal row padding differs with note length. Keep its style runs,
+        # not its redundant count. Never drop a counter or other visible suffix.
+        padding = []
+        while suffix and suffix[-1][0] == ' ': padding.append(suffix.pop())
+        runs = []
+        for _, style in reversed(padding):
+            if not runs or runs[-1] != style: runs.append(style)
+        result.append(tuple(prefix + [('$SIGNED_TEXT', tuple(styles))] + suffix +
+                            [('$PADDING', style) for style in runs]))
+    return tuple(result)
+
+
+def metadata_moved(before, after):
+    return (before is not None and after is not None and len(before) == len(after) == 3
+            and before[0] != before[1] and after[0] == before[1] and after[1] == before[0]
+            and after[2] == before[2])
+
+
+async def navigation(command, out, bundle, arrows=False):
+    texts = [e['content'] for e in bundle['cache']]
+    async with Case(command, out / 'navigation', ROOT / 'fixtures/cache.jsonl', bundle) as case:
+        await case.ready(texts)
+        screen = case.tty.screen
+        positions = [screen.token(t)[0] for t in texts]
+        require(positions == sorted(set(positions)), 'cache note order differs from signed timestamps')
+        baseline = screen.selection_witness(texts)
+        metadata_baseline = metadata_witness(screen, bundle['cache'])
+        body_baseline = body_witness(screen, bundle['cache'])
+        channel = None
+        case.tty.send(b'\x1b[B' if arrows else b'j')
+        def moved():
+            nonlocal channel
+            try:
+                current = screen.selection_witness(texts)
+            except Failure:
+                return False
+            # Both relevant row decorations must change and unrelated row stay fixed,
+            # or visible cursor must move from first note to next note.
+            decorated = metadata_moved(body_baseline, body_witness(screen, bundle['cache']))
+            cursor = baseline[1] == 0 and current[1] == 1
+            if (decorated or cursor) and baseline[0][2] == current[0][2]:
+                channel = 'text-or-cursor'
+                return True
+            if current[0] == baseline[0] and metadata_moved(metadata_baseline, metadata_witness(screen, bundle['cache'])):
+                channel = 'metadata'
+                return True
+            return False
+        await case.wait(moved, 'visible selection did not move')
+        case.tty.send(b'\x1b[A' if arrows else b'k')
+        def returned():
+            if screen.selection_witness(texts) != baseline: return False
+            return channel != 'metadata' or metadata_witness(screen, bundle['cache']) == metadata_baseline
+        await case.wait(returned, 'selection did not return')
+        for rows, cols in ((8, 40), (4, 20), (28, 120)):
+            case.tty.resize(rows, cols)
+            await case.wait(lambda: screen.drawn_after_resize, 'resize did not repaint')
+        await case.wait(lambda: all(t in screen.text() for t in texts), 'cache lost after resize')
+        case.tty.resize(4, 20)
+        await case.wait(lambda: screen.drawn_after_resize, 'narrow repaint')
+        await case.finish()
+        case.relay.audit(bundle['author'])
+
+
+async def hostile(command, out, bundle):
+    guard = bundle['cache'][1]['content']
+    for attack in bundle['malicious']:
+        async with Case(command, out / ('hostile-' + attack['name']),
+                        ROOT / ('fixtures/attack-' + attack['name'] + '.jsonl'), bundle) as case:
+            await case.ready([attack['prefix'], attack['suffix'], guard])
+            text = case.tty.screen.text()
+            require(text.index(attack['prefix']) < text.index(attack['suffix']) < text.index(guard),
+                    'hostile text overwrote/reordered visible notes')
+            require(attack['payload'].encode() not in case.tty.raw, 'raw hostile payload reached terminal')
+            case.tty.resize(28, 121)
+            await case.wait(lambda: all(t in case.tty.screen.text() for t in (attack['prefix'], attack['suffix'], guard)),
+                            'hostile screen not safely repainted')
+            await case.finish()
+            case.relay.audit(bundle['author'])
+
+
+def require_cache_verification_error(text):
+    """Require human-readable cache verification failure; never infer from exit alone."""
+    diagnostic = ' '.join(text.casefold().split())
+    unrelated = r"unknown.*option|unrecognized|unexpected argument|usage:|no such file|not found|cannot open|failed to open|os error|panic|panicked|traceback|segmentation fault|terminated by signal"
+    require(not re.search(unrelated, diagnostic), 'unrelated invalid-cache diagnostic')
+    patterns = (
+        r"\bcache\b.{0,100}\bverification\s+(?:failed|failure)\b",
+        r"\b(?:invalid|bad)\s+cache\s+(?:event\s+)?signature\b",
+        r"\bcache\b.{0,100}\b(?:invalid|bad)\s+(?:event\s+)?signature\b",
+        r"\bcache\b.{0,100}\bsignature(?:\s+verification)?\s+(?:failed|failure|invalid|rejected)\b",
+        r"\b(?:failed|unable)\s+to\s+verify\b.{0,100}\bcache\b",
+    )
+    require(any(re.search(pattern, diagnostic) for pattern in patterns),
+            'missing human-readable cache verification/signature failure')
+
+
+async def invalid(command, out, bundle):
+    async with Case(command, out / 'invalid', ROOT / 'fixtures/invalid.jsonl', bundle) as case:
+        # Let any attempted handshake complete. Contacts count even before WS upgrade.
+        case.relay.gate.set()
+        await case.finish(expected=1, quit_key=False)
+        # Watch for any queued TCP accept after child exit; no handshake needed.
+        try:
+            await asyncio.wait_for(case.relay.contacted.wait(), 0.1)
+        except asyncio.TimeoutError:
+            pass
+        require(case.relay.contacts == 0, 'invalid cache contacted relay')
+        require_cache_verification_error(case.tty.screen.text())
+
+
+async def live(command, out, bundle):
+    texts = [e['content'] for e in bundle['cache']]
+    async with Case(command, out / 'live-after-eose', ROOT / 'fixtures/cache.jsonl', bundle) as case:
+        await case.ready(texts)
+        await case.relay.send(1, 'EOSE')
+        await case.relay.send(1, 'EVENT', bundle['after'])
+        await case.wait(lambda: bundle['after']['content'] in case.tty.screen.text(), 'post-EOSE live content')
+        require(time.monotonic() - case.started < 10, 'live progress waited for profile timeout')
+        # No profile EVENT/EOSE/CLOSED sent. Profile timeout configured 15s.
+        require(not case.relay.closes, 'subscription closed before user quit')
+        await case.finish()
+        case.relay.audit(bundle['author'])
+
+
+async def run(command, out, selected, arrows=False):
+    bundle = load_bundle()
+    out.mkdir(parents=True, exist_ok=False)
+    functions = {'navigation': navigation, 'hostile': hostile, 'invalid': invalid, 'live': live}
+    results = []
+    for name in selected:
+        try:
+            if name == 'navigation': await navigation(command, out, bundle, arrows)
+            else: await functions[name](command, out, bundle)
+            results.append({'case': name, 'passed': True})
+        except Exception as exc:
+            # No exception detail from parser/peer can echo untrusted terminal bytes.
+            results.append({'case': name, 'passed': False, 'error_class': type(exc).__name__,
+                            'reason': str(exc) if isinstance(exc, Failure) else 'see retained case artifacts'})
+    (out / 'results.json').write_text(json.dumps(results, indent=2) + '\n')
+    return results
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--case', action='append', choices=('navigation', 'hostile', 'invalid', 'live'))
+    parser.add_argument('--arrows', action='store_true')
+    parser.add_argument('command', nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    command = args.command[1:] if args.command[:1] == ['--'] else args.command
+    require(bool(command), 'missing app command')
+    results = asyncio.run(run(command, args.out, args.case or ['navigation', 'hostile', 'invalid', 'live'], args.arrows))
+    print(json.dumps(results))
+    return 0 if all(r['passed'] for r in results) else 1
+
+
+if __name__ == '__main__': sys.exit(main())

@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "author": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+  "verified_unique_events": 18,
+  "signature_verifier_sha256": "7bb0306b4796a5ee24bc9f851f872ab1c45e1c80e1f61ef601c69ad2bd90f8cc",
+  "sha256": {
+    "attack-BIDI.jsonl": "233c3ecbeb2d8263e91e9ed0f53ef709f16ead470d5a80c3a38aa47f9c593034",
+    "attack-C0.jsonl": "5949cb50b6ff141611c6e09df24142d02c82053d4fdb1f808100c24c80b8f945",
+    "attack-C1.jsonl": "8305c807eabc23eeecf2c026f39b30f173e46fa8c9a7449813f95deb6711bcaf",
+    "attack-CSI_ERASE.jsonl": "b1acd7b1247939df4048a513bbcea61336408cfdf8d11c327965dfb2ec86320c",
+    "attack-CSI_QUERY.jsonl": "b802dcd60531832eceaea31a7c44c51d4afb0cc701bc79d4cf7386d8e447bc08",
+    "attack-DCS_APC.jsonl": "be403b934018d843fcf264daf844c76f6d871851afd4b97aa79d53a290b17cc8",
+    "attack-OSC_CLIPBOARD.jsonl": "58e100869231dc24c21d62216ccdb80849b06abf1fa906c334f38ad35169ae10",
+    "attack-OSC_LINK.jsonl": "7f53cd902947017065347f2c8350450dc4a35d2d352c564625efbd97f0b82920",
+    "attack-OSC_TITLE.jsonl": "627f6ca16467a3c9ecae5b62086f873dd4202561d67817677c37f01dc0bf62ae",
+    "bundle.json": "2ac2a00ef1c4289e0b9d600a1dcf7777cb6d8608334b6e3a996b10e25fba6dca",
+    "cache.jsonl": "60639ea947c602f3a4dd4199d227dfe69bb64b868b59bff5dde40222741f8bd0",
+    "invalid.jsonl": "76cb7be7c6ec3306bef14a4025254d5e9adbf56075cdc69606223a8d4f7b37a0",
+    "valid.jsonl": "d120420eb0f12aa30c1ece4614f1ac6f87cac3cae4cc6e3092d2c6f21e6c243f"
+  }
+}
