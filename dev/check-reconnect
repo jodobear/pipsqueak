@@ -22,6 +22,15 @@ async def quiet(case, contacts):
         await asyncio.sleep(0.005)
 
 
+async def narrow_warning(case):
+    for columns in [20, 30, 34]:
+        previous = len(case.tty.raw)
+        case.tty.resize(8, columns)
+        await case.wait(lambda: len(case.tty.raw) > previous and any(
+            line.startswith('coverage unresolved') for line in case.tty.screen.text().splitlines()),
+            f'new warning-first frame at {columns} columns')
+
+
 async def reconnect(command, out, bundle, attempts, policy=False):
     cache = out / 'cache.jsonl'
     cache.write_text(json.dumps(bundle['root']) + '\n')
@@ -76,9 +85,7 @@ async def reconnect(command, out, bundle, attempts, policy=False):
             await case.wait(lambda: 'budget exhausted' in case.tty.screen.text() and 'coverage unresolved' in case.tty.screen.text(), 'budget exhaustion warning')
             require(len(case.tty.raw) > raw_before_exhaustion, 'no new exhaustion frame')
             require('source ' + case.relay.url.rstrip('/') in case.tty.screen.text(), 'exhaustion source missing')
-            case.tty.resize(8, 30)
-            await case.wait(lambda: any(line.startswith('coverage unresolved') for line in
-                                      case.tty.screen.text().splitlines()), 'narrow continuity warning first')
+            await narrow_warning(case)
         await quiet(case, 2 if attempts and not policy else 1)
         await case.finish()
         require(not case.relay.active, 'socket survived stop')
@@ -110,9 +117,7 @@ async def multiple_sources(command, out, bundle):
             await case.wait(lambda: 'coverage unresolved' in case.tty.screen.text() and
                             'reconnect used 1/1' in case.tty.screen.text() and
                             case.relay.url.rstrip('/') in case.tty.screen.text(), 'latest source outcome with unresolved warning')
-            case.tty.resize(8, 30)
-            await case.wait(lambda: any(line.startswith('coverage unresolved') for line in
-                                      case.tty.screen.text().splitlines()), 'multi-source narrow warning')
+            await narrow_warning(case)
             require(not other.errors, 'other source peer error')
             await case.finish()
     finally:
