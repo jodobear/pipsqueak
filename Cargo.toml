@@ -15,5 +15,6 @@ rustix = { version = "1", features = ["fs", "termios"] }
 unicode-width = "=0.2.2"
 
 [dev-dependencies]
+rustix = { version = "1", features = ["pty"] }
 tokio-tungstenite = "0.30"
 nostr = { version = "=0.45.11", default-features = false, features = ["std", "os-rng"] }

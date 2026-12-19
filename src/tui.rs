@@ -131,13 +131,38 @@ impl Output for Projection {
     }
 }
 
+trait TerminalIo {
+    async fn write(&self, bytes: &[u8]) -> Result<()>;
+    async fn read(&self, bytes: &mut [u8]) -> Result<usize>;
+    fn size(&self) -> Result<(usize, usize)>;
+}
+
+struct Signals {
+    interrupt: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+    hangup: tokio::signal::unix::Signal,
+}
+impl Signals {
+    fn open() -> Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+            hangup: signal(SignalKind::hangup())?,
+        })
+    }
+}
+
 struct Terminal {
     input: AsyncFd<File>,
     output: AsyncFd<File>,
     original: Termios,
+    restore_output: bool,
+    restore_attrs: bool,
 }
 impl Terminal {
-    fn open() -> Result<Self> {
+    fn open(_signals: &Signals) -> Result<Self> {
+        // Signal streams must exist before raw mode can change process behavior.
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return Err("--tui requires terminal stdin and stdout".into());
         }
@@ -158,12 +183,33 @@ impl Terminal {
             input,
             output,
             original,
+            restore_output: true,
+            restore_attrs: true,
         };
         let mut raw = terminal.original.clone();
         raw.make_raw();
         termios::tcsetattr(terminal.input.get_ref(), OptionalActions::Now, &raw)?;
         Ok(terminal)
     }
+    async fn restore(&mut self) -> Result<()> {
+        let output = tokio::time::timeout_at(
+            Instant::now() + Duration::from_millis(200),
+            self.write(RESTORE),
+        )
+        .await;
+        if matches!(&output, Ok(Ok(()))) {
+            self.restore_output = false;
+        }
+        let attrs = termios::tcsetattr(self.input.get_ref(), OptionalActions::Now, &self.original);
+        if attrs.is_ok() {
+            self.restore_attrs = false;
+        }
+        output.map_err(|_| "terminal restoration output timed out after 200 ms")??;
+        attrs?;
+        Ok(())
+    }
+}
+impl TerminalIo for Terminal {
     async fn write(&self, bytes: &[u8]) -> Result<()> {
         write_terminal(&self.output, bytes).await
     }
@@ -186,8 +232,12 @@ impl Terminal {
 impl Drop for Terminal {
     fn drop(&mut self) {
         // Best effort fallback for cancellation/panic. Normal exit checks both results.
-        let _ = self.output.get_ref().write(RESTORE);
-        let _ = termios::tcsetattr(self.input.get_ref(), OptionalActions::Now, &self.original);
+        if self.restore_output {
+            let _ = self.output.get_ref().write(RESTORE);
+        }
+        if self.restore_attrs {
+            let _ = termios::tcsetattr(self.input.get_ref(), OptionalActions::Now, &self.original);
+        }
     }
 }
 
@@ -336,20 +386,22 @@ impl Keys {
     }
 }
 
-async fn interact(terminal: &Terminal, projection: &Projection) -> Result<()> {
-    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+async fn interact(
+    terminal: &impl TerminalIo,
+    projection: &Projection,
+    signals: &mut Signals,
+) -> Result<()> {
     let mut keys = Keys::default();
     let mut bytes = [0; 256];
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut rendered = None;
-    let mut pending: Option<Vec<u8>> = Some(b"\x1b[?1049h\x1b[?25l\x1b[?7l".to_vec());
+    // Tag the concrete cache frame, never infer readiness from a prior draw.
+    let mut pending = Some((b"\x1b[?1049h\x1b[?25l\x1b[?7l".to_vec(), false));
     loop {
         {
             let write = async {
-                if let Some(frame) = &pending {
+                if let Some((frame, _)) = &pending {
                     terminal.write(frame).await
                 } else {
                     std::future::pending().await
@@ -365,9 +417,9 @@ async fn interact(terminal: &Terminal, projection: &Projection) -> Result<()> {
                         if n == 0 || keys.consume(&bytes[..n], &mut projection.view.borrow_mut()) { return Ok(()); }
                         tokio::task::yield_now().await;
                     }
-                    _ = interrupt.recv() => return Ok(()),
-                    _ = terminate.recv() => return Ok(()),
-                    _ = hangup.recv() => return Ok(()),
+                    _ = signals.interrupt.recv() => return Ok(()),
+                    _ = signals.terminate.recv() => return Ok(()),
+                    _ = signals.hangup.recv() => return Ok(()),
                     result = &mut write => { result?; break; }
                     _ = tick.tick(), if pending.is_none() => break,
                     _ = projection.changed.notified(), if pending.is_none() => break,
@@ -375,14 +427,15 @@ async fn interact(terminal: &Terminal, projection: &Projection) -> Result<()> {
             }
         }
         {
-            if pending.take().is_some() && !projection.view.borrow().cached && rendered.is_some() {
+            if pending.take().is_some_and(|(_, cache_frame)| cache_frame) {
                 projection.view.borrow_mut().cached = true;
                 projection.cache_ready.notify_one();
             }
             let size = terminal.size()?;
             let generation = projection.view.borrow().generation;
-            if rendered != Some((size, generation)) {
-                pending = Some(frame(&projection.view.borrow(), size.0, size.1));
+            if projection.view.borrow().page.is_some() && rendered != Some((size, generation)) {
+                let view = projection.view.borrow();
+                pending = Some((frame(&view, size.0, size.1), !view.cached));
                 rendered = Some((size, generation));
             }
         }
@@ -393,7 +446,8 @@ async fn interact(terminal: &Terminal, projection: &Projection) -> Result<()> {
 /// Reuses the headless runtime's verified ingestion, driver ownership and shutdown.
 /// Frames coalesce; terminal writes never block the runtime. Exit drains for 200 ms.
 pub async fn run_tui(config: Config, store: EventStore) -> Result<()> {
-    let terminal = Terminal::open()?;
+    let mut signals = Signals::open()?;
+    let mut terminal = Terminal::open(&signals)?;
     let projection = Projection::default();
     projection.view.borrow_mut().status = "Cache verified · connecting after first frame".into();
     let (stop_tx, stop_rx) = oneshot::channel();
@@ -411,7 +465,7 @@ pub async fn run_tui(config: Config, store: EventStore) -> Result<()> {
         },
     );
     let ui = async {
-        let result = interact(&terminal, &projection).await;
+        let result = interact(&terminal, &projection, &mut signals).await;
         let _ = stop_tx.send(result);
     };
     tokio::pin!(runtime);
@@ -419,19 +473,10 @@ pub async fn run_tui(config: Config, store: EventStore) -> Result<()> {
         result = &mut runtime => result,
         () = ui => runtime.await,
     };
-    let restored = tokio::time::timeout_at(
-        Instant::now() + Duration::from_millis(200),
-        terminal.write(RESTORE),
-    )
-    .await;
-    let attrs = termios::tcsetattr(
-        terminal.input.get_ref(),
-        OptionalActions::Now,
-        &terminal.original,
-    );
+    // SDK and pool owners have settled before restoring terminal state.
+    let restored = terminal.restore().await;
     runtime?;
-    restored.map_err(|_| "terminal restoration output timed out after 200 ms")??;
-    attrs?;
+    restored?;
     Ok(())
 }
 
@@ -471,6 +516,194 @@ mod tests {
                 .unwrap()
             })
             .collect()
+    }
+    struct ScriptedTerminal {
+        frames: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        writes: tokio::sync::Semaphore,
+        input: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>,
+    }
+    impl TerminalIo for ScriptedTerminal {
+        async fn write(&self, bytes: &[u8]) -> Result<()> {
+            self.frames.send(bytes.to_vec())?;
+            self.writes.acquire().await?.forget();
+            Ok(())
+        }
+        async fn read(&self, bytes: &mut [u8]) -> Result<usize> {
+            let next = self.input.lock().await.recv().await.unwrap();
+            bytes[..next.len()].copy_from_slice(&next);
+            Ok(next.len())
+        }
+        fn size(&self) -> Result<(usize, usize)> {
+            Ok((100, 24))
+        }
+    }
+    async fn ui_first_cache_gate(empty: bool, quit_pending: bool) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let event: Event = serde_json::from_str(NOTE).unwrap();
+        let config = Config::parse([
+            "--tui".into(),
+            "--cache".into(),
+            "unused".into(),
+            "--author".into(),
+            event.pubkey.clone(),
+            "--relay".into(),
+            format!("ws://{}", listener.local_addr().unwrap()),
+            "--timeout-ms".into(),
+            "100".into(),
+        ])
+        .unwrap();
+        let mut store = EventStore::new();
+        if !empty {
+            store.insert(VerifiedEvent::try_from(event).unwrap(), None, u64::MAX);
+        }
+        let (frames, mut emitted) = tokio::sync::mpsc::unbounded_channel();
+        let (input, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let terminal = ScriptedTerminal {
+            frames,
+            writes: tokio::sync::Semaphore::new(0),
+            input: tokio::sync::Mutex::new(receiver),
+        };
+        let mut signals = Signals::open().unwrap();
+        let projection = Projection::default();
+        let mut output = projection.clone();
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let (_, close_rx) = oneshot::channel();
+        let runtime = crate::run_inner(
+            config,
+            store,
+            &mut output,
+            async { stop_rx.await? },
+            close_rx,
+            async {
+                projection.cache_ready.notified().await;
+                Ok(())
+            },
+        );
+        let ui = async {
+            let result = interact(&terminal, &projection, &mut signals).await;
+            let _ = stop_tx.send(result);
+        };
+        tokio::pin!(runtime, ui);
+        // Force UI first, finish only terminal entry, keep SDK future entirely unpolled.
+        assert!(futures::poll!(ui.as_mut()).is_pending());
+        assert_eq!(emitted.try_recv().unwrap(), b"\x1b[?1049h\x1b[?25l\x1b[?7l");
+        terminal.writes.add_permits(1);
+        assert!(futures::poll!(ui.as_mut()).is_pending());
+        assert!(
+            emitted.try_recv().is_err(),
+            "UI painted placeholder before verified cache projection"
+        );
+        assert!(!projection.view.borrow().cached);
+        assert!(futures::poll!(runtime.as_mut()).is_pending());
+        assert!(futures::poll!(ui.as_mut()).is_pending());
+        let actual = String::from_utf8(emitted.try_recv().unwrap()).unwrap();
+        if empty {
+            assert!(actual.contains("No cached notes"));
+        } else {
+            assert!(actual.contains("It's just me mining my own business"));
+            assert!(!actual.contains("0 notes"));
+        }
+        assert!(
+            !projection.view.borrow().cached,
+            "gate opened before actual cache frame completed"
+        );
+        tokio::select! {
+            _=listener.accept()=>panic!("network contacted while cache frame pending"),
+            result=runtime.as_mut()=>panic!("runtime ended while frame pending: {result:?}"),
+            _=tokio::time::sleep(Duration::from_millis(10))=>{},
+        }
+        if !quit_pending {
+            terminal.writes.add_permits(1);
+            assert!(futures::poll!(ui.as_mut()).is_pending());
+            assert!(projection.view.borrow().cached);
+            tokio::time::timeout(Duration::from_secs(1),async {
+                tokio::select! {
+                    connected=listener.accept()=>{drop(connected.unwrap());},
+                    result=runtime.as_mut()=>panic!("runtime ended before network release: {result:?}"),
+                    ()=ui.as_mut()=>panic!("UI ended before input"),
+                }
+            }).await.unwrap();
+        }
+        input.send(b"q".to_vec()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), ui.as_mut())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), runtime.as_mut())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(projection.view.borrow().cached, !quit_pending);
+    }
+    #[tokio::test]
+    async fn ui_first_waits_for_actual_populated_or_empty_cache_frame_then_releases_network() {
+        for empty in [false, true] {
+            ui_first_cache_gate(empty, false).await;
+        }
+    }
+    #[tokio::test]
+    async fn ui_first_quit_retires_runtime_with_actual_cache_frame_stalled() {
+        for empty in [false, true] {
+            ui_first_cache_gate(empty, true).await;
+        }
+    }
+    #[tokio::test]
+    async fn cancelled_restore_uses_drop_to_restore_owned_terminal_attributes() {
+        use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+        use std::os::{fd::OwnedFd, unix::ffi::OsStrExt};
+        let master =
+            openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let name = ptsname(&master, Vec::new()).unwrap();
+        let slave = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(OFlags::NOCTTY.bits() as i32)
+            .open(std::ffi::OsStr::from_bytes(name.to_bytes()))
+            .unwrap();
+        let original = termios::tcgetattr(&slave).unwrap();
+        let mut raw = original.clone();
+        raw.make_raw();
+        termios::tcsetattr(&slave, OptionalActions::Now, &raw).unwrap();
+        let (_reader, writer) = std::io::pipe().unwrap();
+        let mut output = File::from(OwnedFd::from(writer));
+        let flags = rustix::fs::fcntl_getfl(&output).unwrap();
+        rustix::fs::fcntl_setfl(&output, flags | OFlags::NONBLOCK).unwrap();
+        loop {
+            match output.write(&[b'x'; 4096]) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        // SAFETY: both registered descriptors remain owned and unchanged.
+        let (input, output) = unsafe {
+            (
+                AsyncFd::register(slave.try_clone().unwrap()),
+                AsyncFd::register(output),
+            )
+        };
+        let mut terminal = Terminal {
+            input: input.map_err(|e| e.into_parts().1).unwrap(),
+            output: output.map_err(|e| e.into_parts().1).unwrap(),
+            original: original.clone(),
+            restore_attrs: true,
+            restore_output: true,
+        };
+        {
+            let restore = terminal.restore();
+            tokio::pin!(restore);
+            assert!(futures::poll!(&mut restore).is_pending());
+        }
+        assert_ne!(
+            format!("{:?}", termios::tcgetattr(&slave).unwrap()),
+            format!("{original:?}")
+        );
+        drop(terminal);
+        assert_eq!(
+            format!("{:?}", termios::tcgetattr(&slave).unwrap()),
+            format!("{original:?}")
+        );
     }
     #[tokio::test]
     async fn slow_terminal_output_remains_pending_without_blocking_stop_and_reports_closed_output()

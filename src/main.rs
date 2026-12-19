@@ -120,8 +120,14 @@ async fn main() {
             "applecider-timeline: {}\n",
             applecider_timeline::terminal_text(&error.to_string(), 2048)
         );
-        if tui_requested {
-            // Backed-up stderr must not block exit after restoration times out.
+        let regular = rustix::fs::fstat(std::io::stderr())
+            .map(|stat| rustix::fs::FileType::from_raw_mode(stat.st_mode).is_file())
+            .unwrap_or(false);
+        if !tui_requested || regular {
+            // Keep inherited regular-file offset and O_APPEND exactly as supplied.
+            let _ = std::io::stderr().write_all(diagnostic.as_bytes());
+        } else {
+            // Reopen pipes/devices only. O_NONBLOCK must not change shared flags.
             // Best effort diagnostic; the nonzero exit still exposes failure.
             if let Ok(mut stderr) = std::fs::OpenOptions::new()
                 .write(true)
@@ -130,8 +136,6 @@ async fn main() {
             {
                 let _ = stderr.write_all(diagnostic.as_bytes());
             }
-        } else {
-            let _ = std::io::stderr().write_all(diagnostic.as_bytes());
         }
         std::process::exit(1);
     }
