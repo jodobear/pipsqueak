@@ -11,7 +11,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
     process::{Child, ChildStdin, ChildStdout, Command},
-    time::timeout,
+    time::{timeout, timeout_at},
 };
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 
@@ -50,15 +50,91 @@ fn args(cache: &Cache, urls: &[String], ms: u64) -> Vec<String> {
     }
     args
 }
-struct App {
+// Harness limits are independent of the application's history/request deadlines.
+// One acquisition phase cannot extend its deadline by producing unrelated rows.
+const OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const OUTPUT_RECORDS: usize = 8192;
+const OUTPUT_LINE: usize = 256 * 1024;
+struct Output<R> {
+    reader: BufReader<R>,
+    deadline: tokio::time::Instant,
+    bytes_left: usize,
+    records_left: usize,
+}
+impl<R: tokio::io::AsyncRead + Unpin> Output<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            reader: BufReader::new(reader),
+            deadline: tokio::time::Instant::now() + Duration::from_secs(15),
+            bytes_left: OUTPUT_BYTES,
+            records_left: OUTPUT_RECORDS,
+        }
+    }
+    async fn next(&mut self) -> Result<Value, String> {
+        if tokio::time::Instant::now() >= self.deadline {
+            return Err("output phase deadline".into());
+        }
+        if self.records_left == 0 {
+            return Err("output record budget".into());
+        }
+        if self.bytes_left == 0 {
+            return Err("output byte budget".into());
+        }
+        let mut line = Vec::new();
+        let limit = OUTPUT_LINE.min(self.bytes_left);
+        let deadline = self
+            .deadline
+            .min(tokio::time::Instant::now() + Duration::from_secs(3));
+        let n = timeout_at(
+            deadline,
+            (&mut self.reader)
+                .take(limit as u64 + 1)
+                .read_until(b'\n', &mut line),
+        )
+        .await
+        .map_err(|_| "output deadline")?
+        .map_err(|e| e.to_string())?;
+        if n > self.bytes_left {
+            return Err("output byte budget".into());
+        }
+        if n > OUTPUT_LINE {
+            return Err("output line budget".into());
+        }
+        if n == 0 {
+            return Err("unexpected stdout EOF".into());
+        }
+        if line.last() != Some(&b'\n') {
+            return Err("unterminated stdout record".into());
+        }
+        self.bytes_left -= n;
+        self.records_left -= 1;
+        serde_json::from_slice(&line).map_err(|e| e.to_string())
+    }
+    async fn until(&mut self, kind: &str) -> Result<Vec<Value>, String> {
+        let mut records = Vec::new();
+        loop {
+            let record = self.next().await?;
+            let done = record["type"] == kind;
+            records.push(record);
+            if done {
+                return Ok(records);
+            }
+        }
+    }
+}
+struct App<R = ChildStdout> {
     child: Child,
     input: Option<ChildStdin>,
-    output: BufReader<ChildStdout>,
+    output: Output<R>,
 }
 impl App {
     fn start(args: &[String]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
-            .args(args)
+        let mut command = Command::new(env!("CARGO_BIN_EXE_applecider-timeline"));
+        command.args(args);
+        Self::spawn(command)
+    }
+    fn spawn(mut command: Command) -> Self {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -67,53 +143,262 @@ impl App {
             .unwrap();
         Self {
             input: child.stdin.take(),
-            output: BufReader::new(child.stdout.take().unwrap()),
+            output: Output::new(child.stdout.take().unwrap()),
             child,
         }
     }
+}
+impl<R: tokio::io::AsyncRead + Unpin> App<R> {
+    async fn reap_failure(&mut self) -> Result<(), String> {
+        self.input.take();
+        let kill = self.child.start_kill();
+        let wait = timeout(Duration::from_secs(3), self.child.wait()).await;
+        kill.map_err(|e| e.to_string())?;
+        wait.map_err(|_| "child reap deadline")?
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    async fn try_next(&mut self) -> Result<Value, String> {
+        let result = self.output.next().await;
+        if result.is_err() {
+            self.reap_failure().await?;
+        }
+        result
+    }
     async fn next(&mut self) -> Value {
-        let mut line = String::new();
-        let n = timeout(Duration::from_secs(3), self.output.read_line(&mut line))
+        self.try_next().await.unwrap()
+    }
+    async fn try_finish(&mut self, send_stop: bool) -> Result<Vec<Value>, String> {
+        self.try_finish_with_exit_timeout(send_stop, Duration::from_secs(3))
             .await
-            .expect("output deadline")
-            .unwrap();
-        assert!(n > 0, "unexpected stdout EOF");
-        serde_json::from_str(&line).unwrap()
+    }
+    async fn try_finish_with_exit_timeout(
+        &mut self,
+        send_stop: bool,
+        exit_timeout: Duration,
+    ) -> Result<Vec<Value>, String> {
+        // One deadline includes stop write, stopped acquisition, exit and stdout EOF.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        self.output.deadline = deadline;
+        self.output.bytes_left = OUTPUT_BYTES;
+        self.output.records_left = OUTPUT_RECORDS;
+        let result = timeout_at(deadline, async {
+            if send_stop {
+                self.input
+                    .as_mut()
+                    .ok_or("missing stdin")?
+                    .write_all(b"stop\n")
+                    .await
+                    .map_err(|e| e.to_string())?;
+            } else {
+                self.input.take();
+            }
+            let records = self.output.until("stopped").await?;
+            // Keep stdin open after stop: shutdown must not wait for EOF.
+            let status = timeout(exit_timeout, self.child.wait())
+                .await
+                .map_err(|_| "finish deadline")?
+                .map_err(|e| e.to_string())?;
+            if !status.success() {
+                return Err(format!("child failed: {status}"));
+            }
+            // One byte suffices to reject any output after stopped. No unbounded tail.
+            let mut tail = [0];
+            if self
+                .output
+                .reader
+                .read(&mut tail)
+                .await
+                .map_err(|e| e.to_string())?
+                != 0
+            {
+                return Err("stopped must be final stdout record".into());
+            }
+            Ok(records)
+        })
+        .await
+        .unwrap_or_else(|_| Err("finish deadline".into()));
+        if result.is_err() {
+            self.reap_failure().await?;
+        }
+        result
     }
     async fn finish(&mut self, send_stop: bool) -> Vec<Value> {
-        if send_stop {
-            self.input
-                .as_mut()
-                .unwrap()
-                .write_all(b"stop\n")
-                .await
-                .unwrap();
-        } else {
-            self.input.take();
-        }
-        let mut records = Vec::new();
-        loop {
-            let record = self.next().await;
-            let stopped = record["type"] == "stopped";
-            records.push(record);
-            if stopped {
-                break;
-            }
-        }
-        // Keep stdin open after stop: shutdown must not wait for EOF.
-        assert!(
-            timeout(Duration::from_secs(3), self.child.wait())
-                .await
-                .unwrap()
-                .unwrap()
-                .success()
-        );
-        let mut tail = String::new();
-        self.output.read_to_string(&mut tail).await.unwrap();
-        assert!(tail.is_empty(), "stopped must be final stdout record");
-        records
+        self.try_finish(send_stop).await.unwrap()
     }
 }
+
+#[tokio::test]
+async fn harness_record_and_byte_budgets_reject_wrong_records() {
+    let wrong = b"{\"type\":\"wrong\"}\n";
+    let body = wrong.repeat(16);
+    for records in [true, false] {
+        let mut output = Output::new(body.as_slice());
+        if records {
+            output.records_left = 3;
+        } else {
+            output.bytes_left = wrong.len() * 3;
+        }
+        let error = output.until("history-end").await.unwrap_err();
+        assert_eq!(
+            error,
+            if records {
+                "output record budget"
+            } else {
+                "output byte budget"
+            }
+        );
+    }
+    let body = vec![b'x'; OUTPUT_LINE + 1];
+    let mut output = Output::new(body.as_slice());
+    assert_eq!(output.next().await.unwrap_err(), "output line budget");
+}
+
+#[tokio::test(start_paused = true)]
+async fn harness_absolute_deadline_survives_continuous_wrong_records() {
+    let wrong = b"{\"type\":\"wrong\"}\n";
+    let body = wrong.repeat(16);
+    let mut output = Output::new(body.as_slice());
+    output.deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    for _ in 0..4 {
+        assert_eq!(output.next().await.unwrap()["type"], "wrong");
+        tokio::time::advance(Duration::from_millis(250)).await;
+    }
+    assert_eq!(output.next().await.unwrap_err(), "output phase deadline");
+}
+
+#[tokio::test]
+async fn harness_valid_history_and_finish_reap_child() {
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", "printf '%s\n' '{\"type\":\"history-end\"}'; IFS= read -r stop && [ \"$stop\" = stop ] || exit 7; printf '%s\n' '{\"type\":\"stopped\"}'"]);
+    let mut app = App::spawn(command);
+    assert_eq!(app.next().await["type"], "history-end");
+    assert_eq!(
+        app.try_finish(true).await.unwrap().last().unwrap()["type"],
+        "stopped"
+    );
+    assert!(app.child.id().is_none(), "valid child must be reaped");
+}
+
+#[tokio::test]
+async fn harness_wrong_records_reap_on_acquisition_and_finish_failure() {
+    for finish in [false, true] {
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "while :; do printf '%s\n' '{\"type\":\"wrong\"}'; done",
+        ]);
+        let mut app = App::spawn(command);
+        if finish {
+            // Finish uses its fixed record budget, independent of acquisition.
+            assert_eq!(
+                app.try_finish(true).await.unwrap_err(),
+                "output record budget"
+            );
+        } else {
+            app.output.records_left = 3;
+            for _ in 0..3 {
+                app.try_next().await.unwrap();
+            }
+            assert_eq!(app.try_next().await.unwrap_err(), "output record budget");
+        }
+        assert!(app.child.id().is_none(), "failed child must be reaped");
+    }
+}
+
+#[tokio::test]
+async fn harness_finish_rejects_tail_and_nonzero_exit() {
+    for script in [
+        "IFS= read -r stop && [ \"$stop\" = stop ] || exit 7; printf '%s\n' '{\"type\":\"stopped\"}' extra",
+        "IFS= read -r stop && [ \"$stop\" = stop ] || exit 7; printf '%s\n' '{\"type\":\"stopped\"}'; exit 7",
+    ] {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        let mut app = App::spawn(command);
+        assert!(app.try_finish(true).await.is_err());
+        assert!(app.child.id().is_none());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn harness_stalled_record_keeps_per_read_deadline() {
+    let (_writer, reader) = tokio::io::duplex(64);
+    let mut output = Output::new(reader);
+    let start = tokio::time::Instant::now();
+    assert_eq!(output.next().await.unwrap_err(), "output deadline");
+    assert_eq!(start.elapsed(), Duration::from_secs(3));
+}
+
+#[tokio::test]
+async fn harness_finish_deadline_reaps_child_waiting_for_more_stdin() {
+    let mut command = Command::new("/bin/sh");
+    command.args([
+        "-c",
+        "IFS= read -r stop && [ \"$stop\" = stop ] || exit 7; printf '%s\n' '{\"type\":\"stopped\"}'; read -r again",
+    ]);
+    let mut app = App::spawn(command);
+    assert_eq!(app.try_finish(true).await.unwrap_err(), "finish deadline");
+    assert!(app.child.id().is_none());
+}
+
+#[tokio::test]
+async fn harness_missing_terminal_and_unterminated_record_fail() {
+    let mut output = Output::new(&b"{\"type\":\"wrong\"}\n"[..]);
+    assert_eq!(
+        output.until("history-end").await.unwrap_err(),
+        "unexpected stdout EOF"
+    );
+    let mut output = Output::new(&b"{\"type\":\"history-end\"}"[..]);
+    assert_eq!(
+        output.next().await.unwrap_err(),
+        "unterminated stdout record"
+    );
+}
+
+// Exercise the same OS pipe adapter used by the raw pressure cases.
+#[tokio::test]
+async fn harness_pipe_adapter_stall_wrong_records_and_valid_finish() {
+    for mode in ["stall", "wrong", "valid"] {
+        let script = match mode {
+            "stall" => "read -r stop",
+            "wrong" => "while :; do printf '%s\n' '{\"type\":\"wrong\"}'; done",
+            _ => {
+                "printf '%s\n' '{\"type\":\"history-end\"}'; IFS= read -r stop && [ \"$stop\" = stop ] || exit 7; printf '%s\n' '{\"type\":\"stopped\"}'"
+            }
+        };
+        let (reader, writer) = std::io::pipe().unwrap();
+        let receiver = tokio::net::unix::pipe::Receiver::from_owned_fd(reader.into()).unwrap();
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(writer))
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut app = App {
+            input: child.stdin.take(),
+            child,
+            output: Output::new(receiver),
+        };
+        if mode == "stall" {
+            app.output.deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+            assert_eq!(app.try_next().await.unwrap_err(), "output deadline");
+        } else if mode == "wrong" {
+            app.output.records_left = 3;
+            for _ in 0..3 {
+                assert_eq!(app.try_next().await.unwrap()["type"], "wrong");
+            }
+            assert_eq!(app.try_next().await.unwrap_err(), "output record budget");
+        } else {
+            assert_eq!(app.next().await["type"], "history-end");
+            app.try_finish_with_exit_timeout(true, Duration::from_secs(1))
+                .await
+                .unwrap();
+        }
+        assert!(app.child.id().is_none(), "{mode}: child must be reaped");
+    }
+}
+
 async fn listener() -> (TcpListener, String) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -642,6 +927,33 @@ async fn history_caps_ties_and_explicit_second_source_repair() {
     }
 }
 
+fn history_ready_to_stop(records: &[Value], interrupt: bool) -> bool {
+    let live = records.iter().any(|r| {
+        r["type"] == "snapshot"
+            && r["phase"] == "live"
+            && (!interrupt || r["ids"].as_array().unwrap().len() == 2)
+    });
+    let profile = records
+        .iter()
+        .any(|r| r["type"] == "profile" && r["end"] == "eose");
+    live && profile && (interrupt || records.iter().any(|r| r["type"] == "history-end"))
+}
+
+#[test]
+fn interrupt_waits_for_both_notes_and_profile_in_either_order() {
+    let notes = json!({"type": "snapshot", "phase": "live", "ids": ["a", "b"]});
+    let profile = json!({"type": "profile", "end": "eose"});
+    let pending = json!({"type": "snapshot", "phase": "live", "ids": ["a"]});
+    assert!(!history_ready_to_stop(std::slice::from_ref(&notes), true));
+    assert!(!history_ready_to_stop(&[profile.clone(), pending], true));
+    let mut ready = [notes, profile];
+    assert!(history_ready_to_stop(&ready, true));
+    ready.reverse();
+    assert!(history_ready_to_stop(&ready, true));
+    ready[0]["end"] = json!("interrupted");
+    assert!(!history_ready_to_stop(&ready, true));
+}
+
 #[tokio::test]
 async fn history_budget_timeout_malformed_and_stop_preserve_pending() {
     for mode in [
@@ -677,35 +989,19 @@ async fn history_budget_timeout_malformed_and_stop_preserve_pending() {
             if mode == "deadline" { 100 } else { 2000 },
         );
         let mut app = App::start(&input);
+        let interrupt = matches!(mode, "stop" | "eof");
         let mut records = Vec::new();
-        if mode == "stop" || mode == "eof" {
-            // Two IDs prove both live and stalled history committed to the shared store.
-            while !records
-                .iter()
-                .any(|r: &Value| r["type"] == "snapshot" && r["ids"].as_array().unwrap().len() == 2)
-            {
-                records.push(app.next().await);
+        while !history_ready_to_stop(&records, interrupt) {
+            let row = app.next().await;
+            if interrupt {
+                assert!(
+                    !matches!(row["type"].as_str(), Some("history-page" | "history-end")),
+                    "{mode}: history finished before shutdown: {row}"
+                );
             }
-            records.extend(app.finish(mode == "stop").await);
-        } else {
-            loop {
-                let r = app.next().await;
-                records.push(r);
-                // History reports and observations use independent channels. Wait
-                // for each positive control before asking runtime to stop.
-                let ended = records.iter().any(|r| r["type"] == "history-end");
-                let observed = records
-                    .iter()
-                    .any(|r| r["type"] == "snapshot" && r["phase"] == "live");
-                let profile = records
-                    .iter()
-                    .any(|r| r["type"] == "profile" && r["end"] == "eose");
-                if ended && observed && profile {
-                    break;
-                }
-            }
-            records.extend(app.finish(true).await);
+            records.push(row);
         }
+        records.extend(app.finish(mode != "eof").await);
         assert!(
             records
                 .iter()
@@ -725,6 +1021,10 @@ async fn history_budget_timeout_malformed_and_stop_preserve_pending() {
             .iter()
             .find(|r| r["type"] == "history-page")
             .unwrap();
+        if interrupt {
+            assert_eq!(page["end"], "interrupted", "{mode}: {page}");
+            assert_eq!(end["end"], "interrupted", "{mode}: {end}");
+        }
         if mode == "budget" {
             assert_eq!(end["end"], "budget");
             assert_eq!(end["primary_pending"]["until"], 100);
@@ -1559,7 +1859,7 @@ async fn cli_repeated_close_without_secondary_keeps_primary_silent_of_secondary(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blocked_stdout_stop_and_eof_retire_active_socket_before_drain() {
     use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
-    use std::io::{BufRead, Read, Write};
+    use std::io::Write;
     for stop in [true, false] {
         let cache = Cache::new("");
         let (listener, url) = listener().await;
@@ -1579,13 +1879,13 @@ async fn blocked_stdout_stop_and_eof_retire_active_socket_before_drain() {
             .spawn()
             .unwrap();
         let mut input = child.stdin.take().unwrap();
-        let mut read = std::io::BufReader::new(read);
-        let mut cache_row = String::new();
-        read.read_line(&mut cache_row).unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&cache_row).unwrap()["phase"],
-            "cache"
-        );
+        let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(read.into()).unwrap();
+        let mut app = App {
+            child,
+            input: None,
+            output: Output::new(reader),
+        };
+        assert_eq!(app.next().await["phase"], "cache");
         let (stream, _) = timeout(Duration::from_secs(2), listener.accept())
             .await
             .unwrap()
@@ -1630,10 +1930,13 @@ async fn blocked_stdout_stop_and_eof_retire_active_socket_before_drain() {
         } else {
             drop(input);
         }
-        let status = timeout(Duration::from_millis(1000), child.wait())
-            .await
-            .expect("must exit BEFORE stdout rescue drain")
-            .unwrap();
+        let status = match timeout(Duration::from_millis(1000), app.child.wait()).await {
+            Ok(Ok(status)) => status,
+            result => {
+                app.reap_failure().await.unwrap();
+                panic!("must exit BEFORE stdout rescue drain: {result:?}");
+            }
+        };
         assert!(!status.success());
         assert!(start.elapsed() < Duration::from_millis(1000));
         assert_eq!(
@@ -1642,7 +1945,7 @@ async fn blocked_stdout_stop_and_eof_retire_active_socket_before_drain() {
             "stdout flags shared with parent must stay unchanged"
         );
         let mut stderr = String::new();
-        child
+        app.child
             .stderr
             .take()
             .unwrap()
@@ -1664,7 +1967,16 @@ async fn blocked_stdout_stop_and_eof_retire_active_socket_before_drain() {
         .expect("socket retired before drain");
         drop(filler);
         let mut tail = String::new();
-        read.read_to_string(&mut tail).unwrap();
+        timeout(
+            Duration::from_secs(3),
+            (&mut app.output.reader)
+                .take(OUTPUT_BYTES as u64 + 1)
+                .read_to_string(&mut tail),
+        )
+        .await
+        .expect("stdout rescue deadline")
+        .unwrap();
+        assert!(tail.len() <= OUTPUT_BYTES, "stdout rescue byte budget");
         for row in tail.lines() {
             let value: Value = serde_json::from_str(row).expect("no partial JSONL record");
             assert_ne!(value["type"], "stopped");
@@ -1770,28 +2082,7 @@ async fn cli_oversized_status_keeps_healthy_sibling_and_stops() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pipe_pressure_recovers_exact_latest_fifty_for_both_views() {
     use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
-    use std::io::{Read, Write};
-    async fn row(reader: &mut std::io::PipeReader, pending: &mut Vec<u8>) -> Value {
-        timeout(Duration::from_secs(3), async {
-            loop {
-                if let Some(end) = pending.iter().position(|b| *b == b'\n') {
-                    let bytes: Vec<_> = pending.drain(..=end).collect();
-                    return serde_json::from_slice(&bytes).expect("whole JSONL record");
-                }
-                let mut bytes = [0; 4096];
-                match reader.read(&mut bytes) {
-                    Ok(0) => panic!("unexpected EOF"),
-                    Ok(n) => pending.extend_from_slice(&bytes[..n]),
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        tokio::time::sleep(Duration::from_millis(1)).await
-                    }
-                    Err(e) => panic!("{e}"),
-                }
-            }
-        })
-        .await
-        .unwrap()
-    }
+    use std::io::Write;
     let (primary, primary_rows) = signed_notes(120);
     let (secondary, secondary_rows) = signed_notes(120);
     let mut expected = Vec::new();
@@ -1809,10 +2100,8 @@ async fn pipe_pressure_recovers_exact_latest_fifty_for_both_views() {
     let mut input = args(&cache, &[url], 30000);
     input[3] = primary;
     input.extend(["--secondary-author".into(), secondary.clone()]);
-    let (mut reader, writer) = std::io::pipe().unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
     let mut filler = writer.try_clone().unwrap();
-    let flags = fcntl_getfl(&reader).unwrap();
-    fcntl_setfl(&reader, flags | OFlags::NONBLOCK).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
         .args(input)
         .stdin(Stdio::piped())
@@ -1821,11 +2110,22 @@ async fn pipe_pressure_recovers_exact_latest_fifty_for_both_views() {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let mut pending = Vec::new();
-    assert_eq!(row(&mut reader, &mut pending).await["phase"], "cache");
-    assert_eq!(row(&mut reader, &mut pending).await["phase"], "cache");
-    let (stream, _) = listener.accept().await.unwrap();
-    let mut ws = accept_async(stream).await.unwrap();
+    let receiver = tokio::net::unix::pipe::Receiver::from_owned_fd(reader.into()).unwrap();
+    let mut app = App {
+        input: child.stdin.take(),
+        child,
+        output: Output::new(receiver),
+    };
+    assert_eq!(app.next().await["phase"], "cache");
+    assert_eq!(app.next().await["phase"], "cache");
+    let (stream, _) = timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut ws = timeout(Duration::from_secs(2), accept_async(stream))
+        .await
+        .unwrap()
+        .unwrap();
     let flags = fcntl_getfl(&filler).unwrap();
     fcntl_setfl(&filler, flags | OFlags::NONBLOCK).unwrap();
     let padding = format!("{}{{}}\n", " ".repeat(4093));
@@ -1872,37 +2172,20 @@ async fn pipe_pressure_recovers_exact_latest_fifty_for_both_views() {
         .unwrap();
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(child.try_wait().unwrap().is_none());
+    assert!(app.child.try_wait().unwrap().is_none());
     drop(filler);
     let mut seen = [false; 2];
     while !seen.iter().all(|s| *s) {
-        let record = row(&mut reader, &mut pending).await;
+        let record = app.next().await;
         for (i, kind) in ["snapshot", "secondary-snapshot"].iter().enumerate() {
             if record["type"] == *kind && record["ids"] == expected[i] {
                 seen[i] = true;
             }
         }
     }
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(b"stop\n")
+    app.try_finish_with_exit_timeout(true, Duration::from_secs(1))
         .await
         .unwrap();
-    loop {
-        if row(&mut reader, &mut pending).await["type"] == "stopped" {
-            break;
-        }
-    }
-    assert!(
-        timeout(Duration::from_secs(1), child.wait())
-            .await
-            .unwrap()
-            .unwrap()
-            .success()
-    );
-    assert!(pending.is_empty());
     timeout(Duration::from_secs(1), async {
         while let Some(message) = ws.next().await {
             if message.is_err() || matches!(message, Ok(Message::Close(_))) {

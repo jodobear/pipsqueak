@@ -5,14 +5,27 @@ Rust toolchain and SDK pin stay in Cargo files. Use owned ephemeral loopback;
 no public relay or real keys needed. Fixtures contain signed synthetic events.
 
 ```sh
+python3 -B dev/test-check-sdk.py
+python3 -O -B dev/test-check-sdk.py
 python3 -B dev/test-terminal.py
 python3 -O -B dev/test-terminal.py
-export CARGO_TARGET_DIR="$PWD/target"
-cargo build --locked
+python3 -B dev/test-thread.py
+python3 -O -B dev/test-thread.py
+set -euo pipefail
+app_id=$(python3 -B dev/sdk_replay.py native-id)
+binary=$(cargo build --locked --bin applecider-timeline --message-format=json-render-diagnostics |
+  python3 -B dev/sdk_replay.py executable "$app_id")
 work=$(mktemp -d "${TMPDIR:-/tmp}/timeline-terminal.XXXXXXXX")
-python3 -B dev/check-terminal --out "$work/keys" -- "$CARGO_TARGET_DIR/debug/applecider-timeline"
-python3 -B dev/check-terminal --out "$work/arrows" --arrows -- "$CARGO_TARGET_DIR/debug/applecider-timeline"
+python3 -B dev/check-terminal --out "$work/keys" -- "$binary"
+python3 -B dev/check-terminal --out "$work/arrows" --arrows -- "$binary"
+python3 -B dev/check-thread --out "$work/thread" -- "$binary"
 ```
+
+Native checks use Cargo's reported executable after the final binary build.
+The validator checks package, manifest, source, binary target, test profile,
+executable permissions and containment in Cargo metadata's target directory.
+Custom target directories and explicit native `CARGO_BUILD_TARGET` stay valid.
+No executable path is inferred from the build profile or target triple.
 
 Each runner output directory must be new. Inspect `results.json`; command exits
 nonzero on failure. Captured terminal bytes stay in `terminal.bin` files.
@@ -24,14 +37,24 @@ IDs, diagnostics, cleanup and queued shutdown callbacks. Both interpreter modes
 must pass. Actual native acceptance covers three cached notes, visible selection,
 resize/narrow quit, signed hostile content, invalid-cache refusal before contact,
 and post-EOSE live delivery with profile unanswered. `--arrows` separately checks
-Down/Up navigation. These checks retain first-slice scope; selected threads and
-full history interaction remain deferred.
+Down/Up navigation. I1 checks retain original cases. Additive I2 checks cover Enter/Escape, selected
+roots, narrow filters, cross-author/hostile replies, feed progress during and after
+thread, invalid/retired frames, source hints and shutdown. Full history remains
+deferred.
 
-`dev/check-sdk SDK_CHECKOUT FULL_SDK_SHA` retains committed-snapshot, metadata,
-lock, headless and TUI-unit guards. It builds archived app against candidate SDK
-in its own target, then runs both PTY modes against that exact binary with fresh
-scratch outputs. Replay candidate SDK revisions after independent review; normal
-pushes and pull requests retain the app pin. See [SDK replay](../AGENTS.md#sdk-replay).
+Run `dev/check-sdk SDK_CHECKOUT FULL_SDK_SHA` after the pinned checks.
+Replay uses committed snapshots and runs Cargo locked and offline. Populate
+the native cache first. Cargo metadata checks the archived app and its SDK
+path without fetching other targets. `cargo pkgid` must find one SDK.
+`cargo tree` must show that exact path and version as a direct normal
+dependency for the configured target.
+
+After the headless, TUI and selected-thread tests, Cargo reports the default
+binary in its build JSON. Both PTY modes and the selected-thread check use
+that executable inside the private target directory. An explicit native
+`CARGO_BUILD_TARGET` works too. The replay controls use tiny local crates to
+check SDK selection and executable identity. See [SDK replay](../AGENTS.md#sdk-replay)
+for review and manual runs.
 
 Suite derives from independent v5 acceptance and fault controls. Queued-shutdown
 tests adapt to Python 3.12's connection count and Python 3.13's transport tracking.
@@ -46,6 +69,37 @@ hashes before starting cases. These seals detect byte changes; the actual app's
 SDK ingestion path verifies signed cache and live events. Changed fixtures or
 expectations require independent review; preserve failing inputs and logs before
 edits.
+
+## Selected-thread gates
+
+`cargo test --locked --lib tui::thread_tests` runs actual caller handlers with
+public SDK, managed transport and deterministic connector. CI/replay reject empty
+selection. Gate pauses time, withholds all completion frames, witnesses pending
+future before Escape, then checks demand retirement. Unseen signed old-ID frame
+must leave exact store IDs/revision unchanged. Fresh primary control uses original
+subscription. Captured SDK snapshot/status callbacks released after B/feed/stop
+must remain inert; primary rows already committed remain legitimate.
+
+Connector rejects unexpected URLs before contact. Factory records relay lookups;
+exact configured source set must remain unchanged. Frozen cross-author and hostile
+fixtures include unauthorized relay hints. Actual SDK verifies original fields.
+Signed hints fix the PTY sentinel at `127.0.0.1:43973`. Each thread case waits
+up to five seconds for exclusive use before launching its child. If the port
+stays busy, free it and rerun the check. Only this hint is monitored.
+Peer CLOSE receipt order proves order, not pending demand or cancellation
+cause. Deterministic gate supplies separate evidence.
+Cancellation-disabled and callback-generation-disabled mutants must
+fail these scoped regressions.
+
+I2 self-tests use standard temporary directories, independent of checkout layout.
+No implicit `evidence/` directory required. Optional `I2_THREAD_EVIDENCE=/path`
+writes normal/optimized JSON summaries into explicit destination. Frozen fixture
+seals remain in `dev/fixtures/i2-thread-manifest.json`; I1 assets unchanged.
+Logical checker controls do not replace actual SDK/PTY trials.
+
+Limits: legacy/unmarked NIP-10, nested expansion, overflow/history, rapid A/B/A,
+tiny thread layouts and Ghostty thread interaction need further evidence. Native
+PTY checks preserve existing signal/output-error cases. GUI evidence separate.
 
 ## PTY process ownership
 
