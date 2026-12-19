@@ -620,39 +620,145 @@ async fn profile_end_reasons_remain_distinct() {
     }
 }
 
-#[tokio::test]
-async fn redirects_are_not_followed() {
+async fn redirect_request<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> Result<(), String> {
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n") {
+        if request.len() == 4096 {
+            return Err("redirect request exceeds 4096 bytes".into());
+        }
+        let byte = reader
+            .read_u8()
+            .await
+            .map_err(|e| format!("redirect request: {e}"))?;
+        request.push(byte);
+    }
+    let request = String::from_utf8(request).map_err(|e| e.to_string())?;
+    if !request.starts_with("GET / HTTP/1.1\r\n")
+        || !request
+            .to_ascii_lowercase()
+            .contains("\r\nupgrade: websocket\r\n")
+    {
+        return Err(format!("unexpected redirect request: {request:?}"));
+    }
+    Ok(())
+}
+
+async fn redirect_trial(response_delay: Duration) -> Result<(), String> {
     let (redirect, url) = listener().await;
     let (destination, destination_url) = listener().await;
+    let start = std::time::Instant::now();
+    let trace = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let peer_trace = trace.clone();
+    let (written_tx, written_rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
-        let (mut stream, _) = redirect.accept().await.unwrap();
-        let mut request = [0; 4096];
-        let _ = stream.read(&mut request).await.unwrap();
-        stream
-            .write_all(
-                format!(
-                    "HTTP/1.1 302 Found\r\nLocation: {destination_url}\r\nContent-Length: 0\r\n\r\n"
-                )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
+        let record = |stage| peer_trace.lock().unwrap().push((stage, start.elapsed()));
+        let result = timeout(Duration::from_secs(3), async {
+            let (mut stream, _) = redirect.accept().await.map_err(|e| e.to_string())?;
+            record("accepted");
+            redirect_request(&mut stream).await?;
+            record("full request");
+            tokio::time::sleep(response_delay).await;
+            stream.write_all(format!(
+                "HTTP/1.1 302 Found\r\nLocation: {destination_url}\r\nContent-Length: 0\r\n\r\n"
+            ).as_bytes()).await.map_err(|e| e.to_string())?;
+            record("302 written");
+            let _ = written_tx.send(());
+            drop(stream);
+            // Preserve the original single-response fixture, but expose another
+            // connection instead of silently leaving it in the listener backlog.
+            let (_second, _) = redirect.accept().await.map_err(|e| e.to_string())?;
+            record("second connection");
+            std::future::pending::<Result<(), String>>().await
+        })
+        .await;
+        (result, start.elapsed())
     });
     let cache = Cache::new("");
     let mut app = App::start(&args(&cache, &[url], 1000));
-    loop {
-        let r = app.next().await;
-        if r["type"] == "profile" {
-            assert_eq!(r["end"], "failed");
-            break;
+    trace
+        .lock()
+        .unwrap()
+        .push(("child spawned", start.elapsed()));
+    let observed = async {
+        loop {
+            let r = app.try_next().await?;
+            if r["type"] == "profile" {
+                trace
+                    .lock()
+                    .unwrap()
+                    .push(("profile observed", start.elapsed()));
+                return Ok::<_, String>(r);
+            }
         }
     }
-    app.finish(true).await;
-    task.await.unwrap();
+    .await;
+    // Also witness deliberately late responses without extending the product deadline.
+    let written = timeout(Duration::from_secs(3), written_rx).await;
+    // Always retire/reap the owned process and fixture before any assertion.
+    let finish = app.try_finish(true).await;
+    let destination_contact = timeout(Duration::from_millis(20), destination.accept())
+        .await
+        .is_ok();
+    let before_cleanup = trace.lock().unwrap().clone();
+    task.abort();
+    let peer = timeout(Duration::from_secs(3), task).await;
+    let peer_retired = matches!(&peer, Ok(Err(error)) if error.is_cancelled());
+    let diagnostic = format!(
+        "budget=1000ms, stages={before_cleanup:?}, profile={observed:?}, finish={finish:?}, destination_contact={destination_contact}, written={written:?}, peer={peer:?}"
+    );
+    eprintln!("redirect witness: {diagnostic}");
+    let profile = observed.map_err(|_| diagnostic.clone())?;
+    if profile["end"] != "failed"
+        || finish.is_err()
+        || destination_contact
+        || !before_cleanup
+            .iter()
+            .any(|(stage, _)| *stage == "302 written")
+        || !matches!(written, Ok(Ok(())))
+        || !peer_retired
+    {
+        return Err(diagnostic);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn redirects_are_not_followed() {
+    redirect_trial(Duration::ZERO).await.unwrap();
+}
+
+#[tokio::test]
+async fn redirect_witness_rejects_response_after_product_deadline() {
+    let error = redirect_trial(Duration::from_millis(1100))
+        .await
+        .unwrap_err();
+    assert!(error.contains("String(\"timeout\")"), "{error}");
+    assert!(error.contains("full request"), "{error}");
+    assert!(error.contains("302 written"), "{error}");
+    assert!(error.contains("written=Ok(Ok(()))"), "{error}");
+    assert!(error.contains("destination_contact=false"), "{error}");
+}
+
+#[tokio::test]
+async fn redirect_request_requires_complete_bounded_headers() {
+    let (mut writer, mut reader) = tokio::io::duplex(256);
+    writer
+        .write_all(b"GET / HTTP/1.1\r\nUpgrade: websocket\r\n")
+        .await
+        .unwrap();
+    let request = redirect_request(&mut reader);
+    tokio::pin!(request);
+    assert!(futures::poll!(request.as_mut()).is_pending());
+    writer.write_all(b"\r\n").await.unwrap();
+    request.await.unwrap();
+    let mut incomplete = &b"GET / HTTP/1.1\r\n"[..];
+    assert!(redirect_request(&mut incomplete).await.is_err());
+    let oversized = vec![b'x'; 4096];
     assert!(
-        timeout(Duration::from_millis(20), destination.accept())
+        redirect_request(&mut oversized.as_slice())
             .await
-            .is_err()
+            .unwrap_err()
+            .contains("4096")
     );
 }
 
