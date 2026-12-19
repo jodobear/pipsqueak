@@ -43,7 +43,8 @@ Raw alternate screen shows author prefix, Unix timestamp, note text, selected
 row, arrival count and latest source status. Default terminal colors, bold title,
 reverse-video selection. `j`/Down moves older; `k`/Up moves newer; `g` selects
 newest and clears arrival count. `q`, Ctrl-C or Ctrl-D quits without Enter.
-SIGINT, SIGTERM and SIGHUP also request shutdown. Resize redraws within 50 ms
+SIGINT, SIGTERM and SIGHUP also request shutdown. Handlers register before raw
+mode entry. Resize redraws within 50 ms
 when output drains. Small terminals show size notice; quit stays available.
 
 Selection follows event ID during live updates. If selected event leaves newest
@@ -66,10 +67,11 @@ worker. SDK store limits below still apply. Rendering bounds: 240 columns,
 terminals use upper-left bounded area. Intermediate frames may be skipped;
 a partially written frame finishes before replacement. Full output leaves feed
 and input polling active. Shutdown cancels reads, awaits both original drivers,
-then allows 200 ms for terminal restoration output. Saved termios restores even
-if output fails. Closed/fully blocked output can prevent restoration escapes from
-reaching terminal; failed restoration exits nonzero. TUI stderr writes remain
-nonblocking, so saturated stderr may omit diagnostic. No cache writes.
+then allows 200 ms for terminal restoration output. Successful restoration runs once after both drivers settle; Drop handles
+cancellation or failed restoration. Saved termios restores even if output fails. Closed/fully blocked output can prevent restoration escapes from
+reaching terminal; failed restoration exits nonzero. Pipe/device stderr writes remain
+nonblocking, so saturated stderr may omit diagnostic. Regular-file stderr keeps
+inherited append mode and shared offset. No cache writes.
 
 ## Output
 
