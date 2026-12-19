@@ -227,10 +227,18 @@ async fn escape_retires_actually_pending_thread_demand_and_late_valid_input() {
     let mut queued = vec![update(&mut session, &mut rx).await];
     let mut invalid = bundle["reply"].clone();
     invalid["content"] = json!("UNVERIFIED");
+    frame_input(&frames, &a_id, &bundle["reply"]);
+    loop {
+        let u = update(&mut session, &mut rx).await;
+        let done = matches!(&u, Update::Page(_, p) if p.events.len() == 2);
+        projection.thread_update(u).unwrap();
+        if done {
+            break;
+        }
+    }
     for event in [
         &bundle["unrelated"],
         &invalid,
-        &bundle["reply"],
         &extra["events"]["cross"],
         &extra["events"]["hostile"],
     ] {
@@ -239,22 +247,13 @@ async fn escape_retires_actually_pending_thread_demand_and_late_valid_input() {
     loop {
         let u = update(&mut session, &mut rx).await;
         let complete = matches!(&u, Update::Page(_, p) if p.events.len() == 4);
-        projection.thread_update(u).unwrap();
         if complete {
+            queued.push(u);
             break;
         }
+        projection.thread_update(u).unwrap();
     }
-    let a_page = projection
-        .view
-        .borrow()
-        .thread
-        .as_ref()
-        .unwrap()
-        .page
-        .clone()
-        .unwrap();
-    let a_generation = projection.view.borrow().thread_generation;
-    queued.push(Update::Page(a_generation, a_page));
+
     // Capture status produced by actual completed SDK request, not synthetic callback.
     frames
         .send(SocketFrame::Text(json!(["EOSE", a_id]).to_string()))
@@ -284,6 +283,9 @@ async fn escape_retires_actually_pending_thread_demand_and_late_valid_input() {
     // All wire completion paths held. Paused time cannot reach deadline here.
     let instant = Instant::now();
     assert!(session.active());
+    eprintln!(
+        "pending witness id={a_id}; time paused; EOSE/CLOSED/errors/input held; no prequeued CLOSE"
+    );
     assert!(
         session.drive().now_or_never().is_none(),
         "actual future must remain pending"
@@ -292,6 +294,7 @@ async fn escape_retires_actually_pending_thread_demand_and_late_valid_input() {
     command(&mut keys, &projection, b"\x1b");
     apply_command(&mut session, &mut caller_rx, &client, &relays, &tx);
     assert!(!session.active(), "Escape must drop actual pending demand");
+    eprintln!("Escape handler retired pending session id={a_id}");
     assert_eq!(
         Instant::now(),
         instant,
@@ -303,6 +306,21 @@ async fn escape_retires_actually_pending_thread_demand_and_late_valid_input() {
     tokio::pin!(all);
     let baseline = all.next().await.unwrap().unwrap();
     assert_eq!(baseline.events.len(), 4);
+    let expected: std::collections::BTreeSet<_> = [
+        &bundle["root"],
+        &bundle["reply"],
+        &extra["events"]["cross"],
+        &extra["events"]["hostile"],
+    ]
+    .map(|v| v["id"].as_str().unwrap().to_owned())
+    .into_iter()
+    .collect();
+    assert_eq!(
+        crate::ids(&baseline)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        expected
+    );
     command(&mut keys, &projection, b"g");
     apply_command(&mut session, &mut caller_rx, &client, &relays, &tx);
     frame_input(&frames, &primary_id, &bundle["unrelated"]);
@@ -334,6 +352,7 @@ async fn escape_retires_actually_pending_thread_demand_and_late_valid_input() {
     }
     let baseline = all.next().await.unwrap().unwrap();
     let b_frame = frame(&projection.view.borrow(), 120, 28);
+    eprintln!("release {} captured callbacks after B active", queued.len());
     for u in queued.clone() {
         projection.thread_update(u).unwrap();
     }
@@ -343,6 +362,8 @@ async fn escape_retires_actually_pending_thread_demand_and_late_valid_input() {
         "old A callback changed B"
     );
     assert!(wire.try_recv().is_err(), "old callback acquired demand");
+    assert!(caller_rx.try_recv().is_err(), "old callback scheduled work");
+    eprintln!("release unseen valid old-ID frame id={a_id}");
     frame_input(&frames, &a_id, &extra["events"]["late"]);
     // Same connection FIFO control on B proves old frame processed before snapshot query.
     frames
