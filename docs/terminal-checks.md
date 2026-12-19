@@ -6,6 +6,7 @@ no public relay or real keys needed. Fixtures contain signed synthetic events.
 
 ```sh
 python3 -B dev/test-check-sdk.py
+python3 -O -B dev/test-check-sdk.py
 python3 -B dev/test-terminal.py
 python3 -O -B dev/test-terminal.py
 python3 -B dev/test-thread.py
@@ -74,9 +75,12 @@ must remain inert; primary rows already committed remain legitimate.
 Connector rejects unexpected URLs before contact. Factory records relay lookups;
 exact configured source set must remain unchanged. Frozen cross-author and hostile
 fixtures include unauthorized relay hints. Actual SDK verifies original fields.
-PTY sentinel covers one named hint only. Peer CLOSE receipt order proves order,
-not pending demand or cancellation cause. Deterministic gate supplies separate
-evidence. Cancellation-disabled and callback-generation-disabled mutants must
+Signed hints fix the PTY sentinel at `127.0.0.1:43973`. Each thread case waits
+up to five seconds for exclusive use before launching its child. If the port
+stays busy, free it and rerun the check. Only this hint is monitored.
+Peer CLOSE receipt order proves order, not pending demand or cancellation
+cause. Deterministic gate supplies separate evidence.
+Cancellation-disabled and callback-generation-disabled mutants must
 fail these scoped regressions.
 
 I2 self-tests use standard temporary directories, independent of checkout layout.

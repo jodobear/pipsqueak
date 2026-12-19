@@ -1,8 +1,10 @@
 """Synthetic PTY oracle tests. Negative controls must fail for expected boundary."""
 import asyncio
 import copy
+import errno
 import json
 import os
+import socket
 from pathlib import Path
 import sys
 import tempfile
@@ -52,7 +54,7 @@ class ThreadTests(unittest.IsolatedAsyncioTestCase):
             out = Path(directory) / 'run'
             row = await run([sys.executable, '-B', str(ROOT / 'thread_inert_peer.py'), mode], out, **keys)
             processes = list(out.rglob('process.json'))
-            self.assertEqual(len(processes), 1)
+            self.assertEqual(len(processes), 1, row)
             for p in processes:
                 process = json.loads(p.read_text())
                 self.assertTrue(process['reaped'])
@@ -299,6 +301,82 @@ class OfflineChecks(unittest.TestCase):
             msg = copy.deepcopy(base); msg[2][key] = value
             with self.subTest(key=key, value=value), self.assertRaises(Failure): request_role(msg, bundle)
 
+
+
+class ThreadResourceChecks(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.case = acceptance.ThreadCase([], root / 'case', None, acceptance.load_bundle())
+
+    async def test_shutdown_during_rejected_request_keeps_writer_wait(self):
+        relay = self.case.relay
+        closing = asyncio.Event()
+
+        class Transport(asyncio.Transport):
+            def get_extra_info(self, name, default=None): return default
+            def close(self): closing.set()
+            def is_closing(self): return closing.is_set()
+
+        reader = asyncio.StreamReader()
+        protocol = asyncio.StreamReaderProtocol(reader, relay.connected)
+        relay.gate.set()
+        with patch.object(acceptance.WebSocket, 'handshake', side_effect=Failure('invalid request')):
+            protocol.connection_made(Transport())
+            async with asyncio.timeout(2):
+                await closing.wait()
+            asyncio.get_running_loop().call_soon(protocol.connection_lost, None)
+            await relay.close()
+        self.assertEqual(relay.errors, ['invalid request'])
+        self.assertFalse(relay.active or relay.tasks or relay.retiring)
+
+    async def test_busy_then_free_before_entry(self):
+        owner = await acceptance.HintSentinel(self.case.sentinel.author).start()
+        self.addAsyncCleanup(owner.close)
+        create = socket.create_server
+
+        def bind(address):
+            try:
+                return create(address)
+            except OSError as error:
+                if error.errno == errno.EADDRINUSE and owner.server.is_serving():
+                    self.assertFalse(entry.called)
+                    owner.server.close()
+                raise
+
+        with patch.object(socket, 'create_server', bind), patch.object(i1.Case, '__aenter__') as entry:
+            self.case.directory.mkdir()
+            async with self.case:
+                entry.assert_awaited_once()
+                self.assertFalse(owner.server.is_serving())
+                self.assertTrue(self.case.sentinel.server.is_serving())
+                self.assertEqual(owner.contacts, 0)
+
+    async def test_persistent_conflict_stops_before_child(self):
+        busy = OSError(errno.EADDRINUSE, 'busy')
+        with patch.object(socket, 'create_server', side_effect=busy) as bind, patch.object(
+                acceptance, 'time') as clock, patch.object(i1, 'Terminal') as launch:
+            clock.monotonic.side_effect = [0, 1, 6]
+            with self.assertRaisesRegex(Failure, '127[.]0[.]0[.]1:43973.*in use'):
+                await self.case.__aenter__()
+            self.assertEqual(bind.call_count, 2)
+            launch.assert_not_called()
+            self.assertFalse(self.case.directory.exists())
+
+    async def test_unexpected_error_fails_immediately(self):
+        denied = PermissionError(errno.EACCES, 'denied')
+        with patch.object(socket, 'create_server', side_effect=denied) as bind:
+            with self.assertRaisesRegex(Failure, 'denied') as caught:
+                await self.case.__aenter__()
+            self.assertIs(caught.exception.__cause__, denied)
+            bind.assert_called_once()
+            self.assertFalse(self.case.directory.exists())
+
+    async def test_cancellation_during_listener_start_releases_port(self):
+        with patch.object(asyncio.Server, 'start_serving', side_effect=asyncio.CancelledError):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.case.__aenter__()
+        self.assertFalse(self.case.sentinel.server.sockets)
+        self.assertFalse(self.case.directory.exists())
 
 
 class EntryChecks(unittest.TestCase):

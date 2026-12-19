@@ -4,12 +4,16 @@ from contextlib import chdir
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from sdk_replay import executable, resolve
+
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def package(path, name, version="0.1.0"):
@@ -23,6 +27,7 @@ def package(path, name, version="0.1.0"):
 class Replay(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        shutil.copy(ROOT / "rust-toolchain.toml", root)
         package(root / "sdk", "applecider")
         package(root / "app", "applecider-timeline")
         self.enterContext(chdir(root / "app"))
@@ -53,6 +58,7 @@ class Replay(unittest.TestCase):
 
     def test_explicit_native_target(self):
         info = subprocess.check_output(["rustc", "-vV"], text=True)
+        self.assertEqual(info, subprocess.check_output(["rustc", "-vV"], cwd=ROOT, text=True))
         host, = [line.split()[1] for line in info.splitlines() if line.startswith("host:")]
         os.environ["CARGO_BUILD_TARGET"] = host
         app_id = self.select()

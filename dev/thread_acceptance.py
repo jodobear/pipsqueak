@@ -1,10 +1,12 @@
 """Additive I2 contract. Reuses sealed I1 PTY, parser, cleanup and result runner."""
 import asyncio
 import copy
+import errno
 import importlib.machinery
 import importlib.util
 import hashlib
 import re
+import socket
 from urllib.parse import urlsplit
 import json
 from pathlib import Path
@@ -54,10 +56,27 @@ class HintSentinel(Relay):
         endpoint = urlsplit(self.author)
         require(endpoint.scheme == 'ws' and endpoint.hostname == '127.0.0.1' and endpoint.port == 43973,
                 'hint must name fixed private loopback sentinel')
+        # The signed hint fixes this port across checkouts. Only compete for
+        # the listener, before starting the relay or launching the child.
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                listener = socket.create_server((endpoint.hostname, endpoint.port))
+                break
+            except OSError as error:
+                if error.errno != errno.EADDRINUSE:
+                    raise Failure(f'hint sentinel bind failed at {endpoint.netloc}: {error}') from error
+                await asyncio.sleep(0.001)
+                if time.monotonic() >= deadline:
+                    raise Failure(f'hint sentinel {endpoint.netloc} in use for 5s. '
+                                  'Free the port before running check-thread') from error
         try:
-            self.server = await asyncio.start_server(self.connected, '127.0.0.1', endpoint.port)
-        except OSError as error:
-            raise Failure('unauthorized-hint sentinel bind unavailable') from error
+            # Record ownership before start_serving yields to cancellation.
+            self.server = await asyncio.start_server(self.connected, sock=listener, start_serving=False)
+        except BaseException:
+            listener.close()
+            raise
+        await self.server.start_serving()
         self.url = self.author
         return self
 
@@ -114,11 +133,15 @@ class ThreadRelay(Relay):
         except Exception as exc:
             self.errors.append(str(exc) if isinstance(exc, Failure) else type(exc).__name__)
         finally:
+            # Relay.close must join a handler already waiting for connection_lost.
+            # Cancelling it would cancel the writer's shared close future.
+            if not self.closing:
+                self.tasks.discard(task)
+                self.retiring[task] = writer
             writer.close()
             try: await writer.wait_closed()
             except ConnectionError: pass
             self.active.discard(writer)
-            self.tasks.discard(task)
 
     def by_role(self, role):
         rows = [(ws, msg[1]) for ws, msg in self.requests if self.roles[msg[1]] == role]
@@ -148,6 +171,7 @@ class ThreadCase(i1.Case):
     async def __aenter__(self):
         try:
             await self.sentinel.start()
+            self.started = time.monotonic()
             result = await super().__aenter__()
             self._entry_completed = True
             return result
