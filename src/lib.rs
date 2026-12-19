@@ -1,5 +1,6 @@
 //! Headless feed runtime. The SDK owns verification, ordering, and network reads.
 mod output;
+mod thread;
 mod tui;
 use applecider::{
     Filter,
@@ -375,6 +376,9 @@ async fn run_inner(
     let (client, owner) = WebSocketClient::open(store, Capacity::new(MAX_RELAYS * 2 + 2)?, now);
     let owner = tokio::spawn(owner);
     let network = tokio::spawn(network);
+    let mut thread_commands = out.thread_commands();
+    let (thread_tx, mut thread_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut thread = thread::Session::default();
     let mut snapshots = client.observe(filter.clone(), size);
     let mut secondary_snapshots = secondary_filter.clone().map(|f| client.observe(f, size));
     let mut secondary_admission = secondary_filter.map(|f| Box::pin(client.follow(&relays[0], f)));
@@ -419,6 +423,15 @@ async fn run_inner(
             tokio::select! {
                 biased;
                 result = &mut stop => { result?; break; }
+                command = async { thread_commands.as_mut().unwrap().recv().await }, if thread_commands.is_some() => {
+                    if let Some(command) = command {
+                        thread.command(command, client.clone(), relays.clone(), config.timeout, thread_tx.clone());
+                    } else { thread_commands.take(); }
+                }
+                update = thread_rx.recv() => {
+                    if let Some(update) = update { out.thread_update(update)?; }
+                }
+                () = thread.drive(), if thread.active() => {}
                 result = &mut close_secondary, if close_pending => {
                     close_pending = false;
                     if result.is_ok() {
@@ -516,6 +529,7 @@ async fn run_inner(
     }.await;
     // Signal both owners even when output or observation fails. Refresh futures stay
     // polled through SDK shutdown so partial counts can be reported accurately.
+    drop(thread);
     drop(secondary_admission);
     drop(secondary_live);
     drop(secondary_snapshots);

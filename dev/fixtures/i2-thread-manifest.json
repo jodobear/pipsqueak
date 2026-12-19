@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "sha256": {
+    "i2-thread.json": "61b52320edf6327e2201510e48d5cce11214ed3914775fc699f7eb51717dac9f",
+    "i2-thread-valid.jsonl": "dd3217eb9489e6ed4a3bdf085654782f8b5a10b0fca049264c5db72a5ae07d09"
+  },
+  "frozen_verifier_sha256": "7bb0306b4796a5ee24bc9f851f872ab1c45e1c80e1f61ef601c69ad2bd90f8cc"
+}

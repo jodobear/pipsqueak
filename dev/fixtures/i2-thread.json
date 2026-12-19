@@ -1,0 +1,119 @@
+{
+  "schema": 1,
+  "hint": "ws://127.0.0.1:43973/i2-unauthorized-hint",
+  "events": {
+    "cross": {
+      "kind": 1,
+      "created_at": 1700003203,
+      "content": "I2_CROSS_REPLY verified second author",
+      "tags": [
+        [
+          "e",
+          "3fbabcbb71e50a6bc6efaf1954008c5bffbcbc514d194aa25486aa43d8b47c78",
+          "ws://127.0.0.1:43973/i2-unauthorized-hint",
+          "root"
+        ],
+        [
+          "e",
+          "3fbabcbb71e50a6bc6efaf1954008c5bffbcbc514d194aa25486aa43d8b47c78",
+          "ws://127.0.0.1:43973/i2-unauthorized-hint",
+          "reply"
+        ],
+        [
+          "p",
+          "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+        ]
+      ],
+      "pubkey": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+      "id": "cd9b1b035cacb9ae2c1651da0da474537dd1fcbc8fb146bed7a578be986a3068",
+      "sig": "d5c871c2754527cd963ca87a6adb3695bb5a9f5d8745be0d212042b4beacf36df78b04b963d7fbc9dd01f6a76719a74d46a4460b43e09708e8bd091cbe16c914"
+    },
+    "hostile": {
+      "kind": 1,
+      "created_at": 1700003204,
+      "content": "I2_HOSTILE_BEGIN \u001b]52;c;I2_BAD\u0007 ‮ I2_HOSTILE_END",
+      "tags": [
+        [
+          "e",
+          "3fbabcbb71e50a6bc6efaf1954008c5bffbcbc514d194aa25486aa43d8b47c78",
+          "ws://127.0.0.1:43973/i2-unauthorized-hint",
+          "root"
+        ],
+        [
+          "e",
+          "3fbabcbb71e50a6bc6efaf1954008c5bffbcbc514d194aa25486aa43d8b47c78",
+          "ws://127.0.0.1:43973/i2-unauthorized-hint",
+          "reply"
+        ],
+        [
+          "p",
+          "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+        ]
+      ],
+      "pubkey": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+      "id": "2473b262422006921dd182c7a086920b3a0b0ac6c429baab2f22f11c71e8eaca",
+      "sig": "a7d912805bed2eb96f1bc5cc29daa7c1cc98b5d5c12ea310f630df4fb3405fd976827ad8a531354b6acd9090d340b9b089b1bb040f92b00b80861e79a08a1b35"
+    },
+    "late": {
+      "kind": 1,
+      "created_at": 1700003199,
+      "content": "I2_UNSEEN_LATE_REPLY must stay absent",
+      "tags": [
+        [
+          "e",
+          "3fbabcbb71e50a6bc6efaf1954008c5bffbcbc514d194aa25486aa43d8b47c78",
+          "ws://127.0.0.1:43973/i2-unauthorized-hint",
+          "root"
+        ],
+        [
+          "e",
+          "3fbabcbb71e50a6bc6efaf1954008c5bffbcbc514d194aa25486aa43d8b47c78",
+          "ws://127.0.0.1:43973/i2-unauthorized-hint",
+          "reply"
+        ],
+        [
+          "p",
+          "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+        ]
+      ],
+      "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "id": "cbf0122d27ab041e59c2971b510c708343f393476d45b7a311ac5565249f79ae",
+      "sig": "cd8c83da6478d2347350e853b5a935527ff693a1ea35d3b2dd198b5a58ddc947583f406d0d3cbf9d8fc83aa0f86c9a8dc63a0fd0184d6b4ae7485a0d31a0f59b"
+    },
+    "second": {
+      "kind": 1,
+      "created_at": 1700003205,
+      "content": "I2_SECOND_REPLY pending second thread",
+      "tags": [
+        [
+          "e",
+          "b0e7af6a1de43ba49e350a62365e882d89476a824a009844ef3c8f2206ce0daa",
+          "ws://127.0.0.1:43973/i2-unauthorized-hint",
+          "root"
+        ],
+        [
+          "e",
+          "b0e7af6a1de43ba49e350a62365e882d89476a824a009844ef3c8f2206ce0daa",
+          "ws://127.0.0.1:43973/i2-unauthorized-hint",
+          "reply"
+        ],
+        [
+          "p",
+          "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+        ]
+      ],
+      "pubkey": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+      "id": "0fe61c648c1fa79b36d330e8bcec48e095cd15ea83c6e2725fd5cc69ae5afb77",
+      "sig": "27a4b5cf07c1d0c895732f26030e10c5296316da64d1c5813a4d9b984ec583ce6c956b2558c853180330ab5c386993a58fc0a118e0245215a47182906bd5921a"
+    },
+    "duringSecond": {
+      "kind": 1,
+      "created_at": 1700003011,
+      "content": "I2_PRIMARY_WHILE_SECOND open thread",
+      "tags": [],
+      "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "id": "fa8a5d335f307d4efcbd3b8c9696dee62c4c4205635a627acc86a679b6971fe2",
+      "sig": "6b55bbfb95a438df854883fdea31c7c7898452cb6a727bde0c86b148a56296c09ba6d31d19a95080e72416c596eea60eb4b9fdbc927a7e51d9783e7082ad17b9"
+    }
+  }
+}

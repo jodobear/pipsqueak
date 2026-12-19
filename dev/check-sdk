@@ -60,3 +60,11 @@ grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$work/tui-results" ||
 cargo build --locked --bin applecider-timeline
 python3 -B dev/check-terminal --out "$work/terminal-keys" -- "$CARGO_TARGET_DIR/debug/applecider-timeline"
 python3 -B dev/check-terminal --out "$work/terminal-arrows" --arrows -- "$CARGO_TARGET_DIR/debug/applecider-timeline"
+
+# Actual selected-thread handlers and deterministic SDK cancellation/authority gates.
+cargo test --locked --lib tui::thread_tests | tee "$work/thread-results"
+grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$work/thread-results" ||
+  { echo "No selected-thread tests passed" >&2; exit 1; }
+python3 -B dev/test-thread.py
+python3 -O -B dev/test-thread.py
+python3 -B dev/check-thread --out "$work/thread" -- "$CARGO_TARGET_DIR/debug/applecider-timeline"

@@ -51,8 +51,44 @@ struct View {
     updates: usize,
     generation: u64,
     cached: bool,
+    thread: Option<Box<View>>,
+    thread_generation: u64,
+    commands: Option<tokio::sync::mpsc::UnboundedSender<crate::thread::Command>>,
 }
 impl View {
+    fn close_thread(&mut self) {
+        self.thread_generation += 1;
+        self.thread = None;
+        self.generation += 1;
+        if let Some(tx) = &self.commands {
+            let _ = tx.send(crate::thread::Command::Close);
+        }
+    }
+    fn open_thread(&mut self) {
+        if self.thread.is_some() {
+            return;
+        }
+        let Some(root) = self
+            .page
+            .as_ref()
+            .and_then(|p| p.events.get(self.index()))
+            .cloned()
+        else {
+            return;
+        };
+        self.thread_generation += 1;
+        self.generation += 1;
+        self.thread = Some(Box::new(View {
+            status: "Loading direct replies…".into(),
+            ..Default::default()
+        }));
+        if let Some(tx) = &self.commands {
+            let _ = tx.send(crate::thread::Command::Open {
+                generation: self.thread_generation,
+                root,
+            });
+        }
+    }
     fn index(&self) -> usize {
         self.page
             .as_ref()
@@ -102,8 +138,34 @@ struct Projection {
     view: Rc<RefCell<View>>,
     changed: Rc<Notify>,
     cache_ready: Rc<Notify>,
+    commands: Rc<RefCell<Option<tokio::sync::mpsc::UnboundedReceiver<crate::thread::Command>>>>,
 }
 impl Output for Projection {
+    fn thread_commands(
+        &mut self,
+    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<crate::thread::Command>> {
+        self.commands.borrow_mut().take()
+    }
+    fn thread_update(&mut self, update: crate::thread::Update) -> Result<()> {
+        let mut view = self.view.borrow_mut();
+        let generation = match &update {
+            crate::thread::Update::Page(g, _) | crate::thread::Update::Status(g, _) => *g,
+        };
+        if generation != view.thread_generation {
+            return Ok(());
+        }
+        let Some(thread) = &mut view.thread else {
+            return Ok(());
+        };
+        match update {
+            crate::thread::Update::Page(_, page) => thread.timeline(&page),
+            crate::thread::Update::Status(_, status) => thread.status = terminal_text(&status, 256),
+        }
+        view.generation += 1;
+        self.changed.notify_one();
+        Ok(())
+    }
+
     fn timeline(&mut self, page: &Timeline) -> Result<()> {
         self.view.borrow_mut().timeline(page);
         self.changed.notify_one();
@@ -268,7 +330,16 @@ fn clipped(text: &str, columns: usize) -> String {
         .collect()
 }
 fn frame(view: &View, columns: usize, rows: usize) -> Vec<u8> {
-    let mut lines: Vec<(bool, String)> = vec![(false, "Applecider  /  verified feed".into())];
+    let feed = view;
+    let view = feed.thread.as_deref().unwrap_or(feed);
+    let mut lines: Vec<(bool, String)> = vec![(
+        false,
+        if feed.thread.is_some() {
+            format!("Applecider / direct replies · Feed: {} new", feed.updates)
+        } else {
+            "Applecider / verified feed".into()
+        },
+    )];
     let count = view.page.as_ref().map_or(0, |p| p.events.len());
     lines.push((
         false,
@@ -332,7 +403,10 @@ fn frame(view: &View, columns: usize, rows: usize) -> Vec<u8> {
             view.status.clone()
         },
     ));
-    lines.push((false, "j/k ↑/↓ move  ·  g newest  ·  q quit".into()));
+    lines.push((
+        false,
+        "j/k ↑/↓ move · Enter replies · Esc feed · g newest · q quit".into(),
+    ));
     let mut out = String::from("\x1b[H\x1b[2J");
     use std::fmt::Write;
     for (row, (selected, text)) in lines.into_iter().take(rows).enumerate() {
@@ -356,12 +430,40 @@ fn frame(view: &View, columns: usize, rows: usize) -> Vec<u8> {
 #[derive(Default)]
 struct Keys(u8);
 impl Keys {
+    fn escape(&mut self, view: &mut View) {
+        if self.0 == 1 {
+            view.close_thread();
+            self.0 = 0;
+        }
+    }
+
     fn consume(&mut self, bytes: &[u8], view: &mut View) -> bool {
         for &byte in bytes {
             // Stop keys work even after incomplete/unknown escape sequences.
             if matches!(byte, b'q' | 3 | 4) {
                 return true;
             }
+            if self.0 == 1 && !matches!(byte, b'[' | b'O') {
+                self.escape(view);
+            }
+            if self.0 == 0 && matches!(byte, b'\r' | b'\n' | b't') {
+                view.open_thread();
+                continue;
+            }
+            if self.0 == 0 && byte == b'b' {
+                view.close_thread();
+                continue;
+            }
+            if self.0 == 0 && byte == b'g' {
+                view.close_thread();
+                view.move_by(isize::MIN);
+                view.updates = 0;
+                continue;
+            }
+            let view = match view.thread {
+                Some(ref mut thread) => thread.as_mut(),
+                None => &mut *view,
+            };
             match (self.0, byte) {
                 (0, 27) => self.0 = 1,
                 (1, b'[' | b'O') => self.0 = 2,
@@ -421,7 +523,10 @@ async fn interact(
                     _ = signals.terminate.recv() => return Ok(()),
                     _ = signals.hangup.recv() => return Ok(()),
                     result = &mut write => { result?; break; }
-                    _ = tick.tick(), if pending.is_none() => break,
+                    _ = tick.tick() => {
+                        keys.escape(&mut projection.view.borrow_mut());
+                        if pending.is_none() { break; }
+                    },
                     _ = projection.changed.notified(), if pending.is_none() => break,
                 }
             }
@@ -449,6 +554,9 @@ pub async fn run_tui(config: Config, store: EventStore) -> Result<()> {
     let mut signals = Signals::open()?;
     let mut terminal = Terminal::open(&signals)?;
     let projection = Projection::default();
+    let (commands_tx, commands_rx) = tokio::sync::mpsc::unbounded_channel();
+    projection.view.borrow_mut().commands = Some(commands_tx);
+    *projection.commands.borrow_mut() = Some(commands_rx);
     projection.view.borrow_mut().status = "Cache verified · connecting after first frame".into();
     let (stop_tx, stop_rx) = oneshot::channel();
     let (_, close_rx) = oneshot::channel();
@@ -466,6 +574,7 @@ pub async fn run_tui(config: Config, store: EventStore) -> Result<()> {
     );
     let ui = async {
         let result = interact(&terminal, &projection, &mut signals).await;
+        projection.view.borrow_mut().close_thread();
         let _ = stop_tx.send(result);
     };
     tokio::pin!(runtime);
@@ -972,3 +1081,7 @@ mod tests {
         std::fs::remove_file(cache).unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "thread_tests.rs"]
+mod thread_tests;
