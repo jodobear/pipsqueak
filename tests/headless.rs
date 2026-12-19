@@ -734,7 +734,9 @@ fn is_302_failure<E>(
 async fn redirects_are_not_followed() {
     let peer = RedirectPeer::start().await;
     let cache = Cache::new("");
-    let mut app = App::start(&args(&cache, std::slice::from_ref(&peer.url), 1000));
+    // This concurrent profile must expire before the shared 1 s cooldown.
+    // The independent finite-first test below retains its strict 1000 ms budget.
+    let mut app = App::start(&args(&cache, std::slice::from_ref(&peer.url), 300));
     let start = std::time::Instant::now();
     let observed = async {
         let mut live_302 = false;
