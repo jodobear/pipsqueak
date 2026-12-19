@@ -60,8 +60,13 @@ replies stay outside author-only feed. Feed arrivals continue while thread open;
 `Feed: N new` shows progress. Escape cancels unfinished reply refresh and retires
 observer callbacks; accepted historical rows stay retained. EOSE ends finite reply
 refresh, so later replies require reopening. Legacy/unmarked ancestry and nested
-thread expansion remain unsupported. History, repair, secondary-author and reconnect options
-currently rejected with `--tui`, including explicit reconnect count zero.
+thread expansion remain unsupported. History, repair and secondary-author options remain rejected with `--tui`.
+Opt in to primary-feed reconnect with `--reconnect-attempts 1`, up to 3.
+Default 0 disables reconnect. The same typed interruption policy and lifetime
+budget as headless mode apply. Cached rows and selection remain local across
+reconnect; replay does not prove gap coverage. A persistent continuity footer
+shows used retries or exhaustion and unresolved coverage, including in thread
+view. Thread refresh remains finite and does not retry automatically.
 
 Untrusted controls, C0/C1, ESC, directional formatting and selected invisible
 formatting characters render as literal Unicode escapes. Surrounding text stays

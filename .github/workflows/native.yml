@@ -56,6 +56,7 @@ jobs:
           python3 -B dev/check-terminal --out "$work/keys" -- "$binary"
           python3 -B dev/check-terminal --out "$work/arrows" --arrows -- "$binary"
           python3 -B dev/check-thread --out "$work/thread" -- "$binary"
+          python3 -B dev/check-reconnect --out "$work/reconnect" -- "$binary"
       - name: Validate candidate revision
         if: github.event_name == 'workflow_dispatch'
         env:

@@ -2498,10 +2498,17 @@ fn tui_optional_modes_rejected_headless_modes_preserved() {
     assert!(Config::parse(tui.clone()).unwrap().tui());
     tui.push("--tui".into());
     assert!(Config::parse(tui).is_err());
-    for options in [
-        vec!["--reconnect-attempts".into(), "0".into()],
-        vec!["--secondary-author".into(), "0".repeat(64)],
-    ] {
+    for attempts in ["0", "1", "3"] {
+        let mut input = base.clone();
+        input.extend([
+            "--tui".into(),
+            "--reconnect-attempts".into(),
+            attempts.into(),
+        ]);
+        assert!(Config::parse(input).unwrap().tui());
+    }
+    {
+        let options = vec!["--secondary-author".into(), "0".repeat(64)];
         let mut input = base.clone();
         input.extend(options);
         assert!(Config::parse(input.clone()).is_ok());
