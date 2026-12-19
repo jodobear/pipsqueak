@@ -11,13 +11,21 @@ python3 -B dev/test-terminal.py
 python3 -O -B dev/test-terminal.py
 python3 -B dev/test-thread.py
 python3 -O -B dev/test-thread.py
-export CARGO_TARGET_DIR="$PWD/target"
-cargo build --locked
+set -euo pipefail
+app_id=$(python3 -B dev/sdk_replay.py native-id)
+binary=$(cargo build --locked --bin applecider-timeline --message-format=json-render-diagnostics |
+  python3 -B dev/sdk_replay.py executable "$app_id")
 work=$(mktemp -d "${TMPDIR:-/tmp}/timeline-terminal.XXXXXXXX")
-python3 -B dev/check-terminal --out "$work/keys" -- "$CARGO_TARGET_DIR/debug/applecider-timeline"
-python3 -B dev/check-terminal --out "$work/arrows" --arrows -- "$CARGO_TARGET_DIR/debug/applecider-timeline"
-python3 -B dev/check-thread --out "$work/thread" -- "$CARGO_TARGET_DIR/debug/applecider-timeline"
+python3 -B dev/check-terminal --out "$work/keys" -- "$binary"
+python3 -B dev/check-terminal --out "$work/arrows" --arrows -- "$binary"
+python3 -B dev/check-thread --out "$work/thread" -- "$binary"
 ```
+
+Native checks use Cargo's reported executable after the final binary build.
+The validator checks package, manifest, source, binary target, test profile,
+executable permissions and containment in Cargo metadata's target directory.
+Custom target directories and explicit native `CARGO_BUILD_TARGET` stay valid.
+No executable path is inferred from the build profile or target triple.
 
 Each runner output directory must be new. Inspect `results.json`; command exits
 nonzero on failure. Captured terminal bytes stay in `terminal.bin` files.

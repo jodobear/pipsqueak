@@ -1,4 +1,4 @@
-"""Check Cargo's SDK selection and locate the archived Timeline binary."""
+"""Locate the native Timeline binary and check SDK replay selection."""
 
 import json
 import os
@@ -16,14 +16,20 @@ def cargo(command, *args):
     )
 
 
+def native_package():
+    metadata = json.loads(cargo("metadata", "--format-version", "1", "--no-deps"))
+    app, = metadata["packages"]
+    if app["name"] != APP or app["manifest_path"] != str(Path.cwd() / "Cargo.toml"):
+        raise SystemExit("Expected the Timeline package")
+    return app, Path(metadata["target_directory"]).resolve()
+
+
 def resolve():
     # Read only workspace declarations. An unfiltered resolve fetches foreign crates.
     sdk = Path("../sdk").resolve()
-    app, = json.loads(cargo("metadata", "--format-version", "1", "--no-deps"))["packages"]
+    app, _ = native_package()
     paths = [dep.get("path") for dep in app["dependencies"]
              if dep["name"] == "applecider" and dep["kind"] is None]
-    if app["name"] != APP or app["manifest_path"] != str(Path.cwd() / "Cargo.toml"):
-        raise SystemExit("Expected the archived Timeline package")
     if paths != [str(sdk)]:
         raise SystemExit(f"Unexpected SDK declaration: {paths}")
 
@@ -60,9 +66,9 @@ def executable(messages, app_id):
             or target["name"] != APP or target["kind"] != ["bin"]
             or target["src_path"] != str(Path.cwd() / "src/main.rs")
             or artifact["profile"]["test"] is not False):
-        raise SystemExit("Expected the archived Timeline binary")
+        raise SystemExit("Expected the Timeline binary")
     binary = Path(artifact["executable"]).resolve()
-    private = Path(os.environ["CARGO_TARGET_DIR"]).resolve()
+    _, private = native_package()
     if (not binary.is_relative_to(private) or binary.name != APP
             or not binary.is_file() or not os.access(binary, os.X_OK)):
         raise SystemExit(f"Invalid Timeline executable: {binary}")
@@ -70,9 +76,11 @@ def executable(messages, app_id):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["resolve"]:
+    if sys.argv[1:] == ["native-id"]:
+        print(native_package()[0]["id"])
+    elif sys.argv[1:] == ["resolve"]:
         print(resolve())
     elif len(sys.argv) == 3 and sys.argv[1] == "executable":
         print(executable(map(json.loads, sys.stdin), sys.argv[2]))
     else:
-        raise SystemExit("Expected resolve or executable APP_ID")
+        raise SystemExit("Expected native-id, resolve or executable APP_ID")

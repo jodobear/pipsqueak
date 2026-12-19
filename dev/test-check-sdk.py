@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from sdk_replay import executable, resolve
+from sdk_replay import executable, native_package, resolve
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,6 +42,24 @@ class Replay(unittest.TestCase):
         )
         subprocess.run(["cargo", "generate-lockfile", "--offline", "--quiet"], check=True)
         return resolve()
+
+    def test_native_pin_and_configured_target(self):
+        # Native discovery leaves the declared dependency and lock untouched.
+        self.select()
+        before = {name: Path(name).read_bytes() for name in ("Cargo.toml", "Cargo.lock")}
+        del os.environ["CARGO_TARGET_DIR"]
+        Path(".cargo").mkdir()
+        custom = Path("../custom-native").resolve()
+        Path(".cargo/config.toml").write_text(f'[build]\ntarget-dir = "{custom}"\n')
+        app, target = native_package()
+        self.assertEqual(target, custom)
+        messages = subprocess.check_output(
+            ["cargo", "build", "--offline", "--locked", "--bin", "applecider-timeline",
+             "--message-format=json-render-diagnostics"], text=True)
+        binary = executable(map(json.loads, messages.splitlines()), app["id"])
+        self.assertTrue(binary.is_relative_to(custom))
+        self.assertTrue(binary.is_file())
+        self.assertEqual(before, {name: Path(name).read_bytes() for name in before})
 
     def test_wrong_selection(self):
         package(Path("../other"), "applecider", "0.2.0")
@@ -76,11 +94,17 @@ class Replay(unittest.TestCase):
         for records in ([], [artifact, artifact], [dict(artifact, executable=None)],
                         [dict(artifact, package_id="other")],
                         [dict(artifact, profile={"test": True})],
+                        [dict(artifact, manifest_path=str(Path.cwd() / "other.toml"))],
+                        [dict(artifact, target=dict(artifact["target"], kind=["lib"]))],
+                        [dict(artifact, target=dict(artifact["target"], src_path="other.rs"))],
                         [dict(artifact, target=dict(artifact["target"], name="other"))],
                         [dict(artifact, executable=str(outside))]):
             with self.subTest(records=records), self.assertRaises(SystemExit):
                 executable(records, app_id)
         binary = Path(artifact["executable"])
+        binary.chmod(0o644)
+        with self.assertRaises(SystemExit):
+            executable([artifact], app_id)
         binary.unlink()
         with self.assertRaises(SystemExit):
             executable([artifact], app_id)
