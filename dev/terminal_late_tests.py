@@ -7,6 +7,32 @@ from terminal_relay import Relay
 
 
 class LateCallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_shutdown_during_handler_retirement_keeps_close_waiter(self):
+        relay = Relay('author')
+        relay.gate.set()
+        waiting = asyncio.Event()
+        closed = asyncio.get_running_loop().create_future()
+
+        class Writer:
+            def close(self): pass
+            def is_closing(self): return True
+            async def wait_closed(self):
+                waiting.set()
+                await closed
+
+        with patch('terminal_relay.WebSocket.handshake', side_effect=ConnectionResetError):
+            relay.connected(None, Writer())
+            await asyncio.wait_for(waiting.wait(), 1)
+            shutdown = asyncio.create_task(relay.close())
+            # Let cleanup cancel any remaining handler before transport retirement.
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            if not closed.done():
+                closed.set_result(None)
+            await asyncio.wait_for(shutdown, 3)
+        self.assertFalse(closed.cancelled())
+        self.assertFalse(relay.active or relay.tasks or relay.retiring)
+
     async def test_queued_connection_made_first_close_retires(self):
         loop = asyncio.get_running_loop()
         relay = Relay('author')

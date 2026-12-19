@@ -117,25 +117,29 @@ class Relay:
         self.contacts += 1
         self.contacted.set()
         if self.closing:
-            errors = []
-            try: writer.close()
-            except BaseException as error: errors.append(error)
-            task = asyncio.create_task(self.retire_late(writer, errors))
-            self.retiring[task] = writer
+            self.retire(writer)
             return
         task = asyncio.create_task(self.accept(reader, writer))
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
 
-    async def retire_late(self, writer, errors):
+    def retire(self, writer):
+        # A handler cancellation must never cancel the transport's close waiter.
+        errors = []
+        try: writer.close()
+        except BaseException as error: errors.append(error)
+        task = asyncio.create_task(self.wait_for_close(writer, errors))
+        self.retiring[task] = writer
+
+    async def wait_for_close(self, writer, errors):
         # Keep completed tasks owned until close() observes their result.
         try: await asyncio.wait_for(writer.wait_closed(), 2)
         except ConnectionError: pass
         except BaseException as error: errors.append(error)
         if writer.is_closing(): self.active.discard(writer)
-        else: errors.append(Failure('late writer did not close'))
+        else: errors.append(Failure('writer did not close'))
         if len(errors) == 1: raise errors[0]
-        if errors: raise BaseExceptionGroup('late writer cleanup failed', errors)
+        if errors: raise BaseExceptionGroup('writer cleanup failed', errors)
 
     async def accept(self, reader, writer):
         task = asyncio.current_task()
@@ -169,10 +173,8 @@ class Relay:
         except Exception as exc:
             self.errors.append(str(exc) if isinstance(exc, Failure) else type(exc).__name__)
         finally:
-            writer.close()
-            try: await writer.wait_closed()
-            except ConnectionError: pass
-            self.active.discard(writer)
+            if not self.closing:
+                self.retire(writer)
             self.tasks.discard(task)
 
     def subscription(self, kind):
@@ -207,8 +209,7 @@ class Relay:
             except BaseException as error: errors.append(error)
         writers = list(self.active.difference(self.retiring.values()))
         for writer in writers:
-            try: writer.close()
-            except BaseException as error: errors.append(error)
+            self.retire(writer)
         tasks = list(self.tasks)
         for task in tasks:
             try: task.cancel()
@@ -216,13 +217,6 @@ class Relay:
         if tasks:
             try: await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 2)
             except BaseException as error: errors.append(error)
-        for writer in writers:
-            if not hasattr(writer, 'wait_closed'): continue
-            try: await asyncio.wait_for(writer.wait_closed(), 2)
-            except ConnectionError: pass  # Peer reset still retires transport, as in accept().
-            except BaseException as error: errors.append(error)
-            else: self.active.discard(writer)
-            if writer.is_closing(): self.active.discard(writer)
         if self.server is not None:
             try: await asyncio.wait_for(self.server.wait_closed(), 2)
             except BaseException as error: errors.append(error)

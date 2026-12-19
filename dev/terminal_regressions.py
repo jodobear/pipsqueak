@@ -193,13 +193,18 @@ class CaseCleanupTests(unittest.IsolatedAsyncioTestCase):
             def close(self):
                 self.closed = True
                 if self.fail: raise OSError('writer close fault')
+            def is_closing(self): return self.closed
+            async def wait_closed(self): self.waited = True
         relay = Relay('author'); relay.server = Server()
         first, second = Writer(True), Writer(False)
         relay.active = {first, second}
         task = asyncio.create_task(asyncio.sleep(100))
         relay.tasks = {task}
-        with self.assertRaises(BaseExceptionGroup): await relay.close()
+        with self.assertRaises(BaseExceptionGroup) as caught: await relay.close()
+        self.assertCountEqual([str(error) for error in caught.exception.exceptions],
+                              ['server close fault', 'writer close fault'])
         self.assertTrue(relay.server.waited and first.closed and second.closed and task.done())
+        self.assertTrue(first.waited and second.waited)
 
     async def test_server_wait_follows_handler_cancellation(self):
         task = asyncio.create_task(asyncio.sleep(100))
