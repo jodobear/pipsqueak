@@ -121,11 +121,8 @@ impl Config {
             return Err("at least one --relay required".into());
         }
         let history = history::Options::parse(history_options, &relays)?;
-        if tui && (history.is_some() || secondary.is_some() || reconnect_attempts.is_some()) {
-            return Err(
-                "--tui currently excludes history, secondary-author and reconnect-attempts options"
-                    .into(),
-            );
+        if tui && (history.is_some() || secondary.is_some()) {
+            return Err("--tui currently excludes history and secondary-author options".into());
         }
         Ok(Self {
             tui,

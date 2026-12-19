@@ -19,6 +19,7 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/timeline-terminal.XXXXXXXX")
 python3 -B dev/check-terminal --out "$work/keys" -- "$binary"
 python3 -B dev/check-terminal --out "$work/arrows" --arrows -- "$binary"
 python3 -B dev/check-thread --out "$work/thread" -- "$binary"
+python3 -B dev/check-reconnect --out "$work/reconnect" -- "$binary"
 ```
 
 Native checks use Cargo's reported executable after the final binary build.
@@ -139,3 +140,25 @@ Automated PTY checks run without a GUI.
 
 Original PNG SHA-256:
 `216aa4ae15e49898491d178b64ddd97d5cb65d08e10b32aab0fee6456d7afb80`.
+
+## Opt-in reconnect acceptance
+
+`dev/check-reconnect --out NEW_DIRECTORY -- BINARY` runs an explicit binary
+under owned PTYs. Default and explicit-zero policies prohibit reconnection.
+A retry while a thread is open must preserve the exact author/kind/limit filter, avoid
+profile retries, retain cache and accept fresh feed content. A second disconnect
+exhausts the lifetime budget. Nostr CLOSED stays terminal. Every case checks
+stop, process exit, terminal restoration and socket retirement. The selected
+thread case runs with reconnect enabled, retaining close/feed progress and stale
+callback checks. The combined case closes the thread after reconnect and sends
+stale subscription frames on the new transport before fresh feed progress.
+A separate two-source case verifies the last reporting source and outcome,
+persistent unresolved coverage and warning-first narrow rendering. Coverage
+remains unresolved; no timing or speed claim.
+
+An isolated KWin virtual-display Ghostty trial exercised Enter/Escape thread
+open/close, feed arrival, one reconnect and `q`. App, Ghostty and compositor
+exited zero; saved termios matched and relay sockets retired. Private HOME,
+runtime directory, D-Bus session and display excluded the user's session.
+Rootless Xwayland image capture failed with `X_GetImage BadMatch`, so this
+trial establishes functional interaction and cleanup, not visual acceptance.

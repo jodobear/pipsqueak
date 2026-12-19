@@ -51,6 +51,7 @@ struct View {
     updates: usize,
     generation: u64,
     cached: bool,
+    continuity: String,
     thread: Option<Box<View>>,
     thread_generation: u64,
     commands: Option<tokio::sync::mpsc::Sender<crate::thread::Command>>,
@@ -187,6 +188,20 @@ impl Output for Projection {
         let kind = value["type"].as_str().unwrap_or("update");
         if kind != "snapshot" && kind != "stopped" {
             let mut view = self.view.borrow_mut();
+            if matches!(kind, "live-retry" | "live-exhausted") {
+                let summary = if kind == "live-retry" {
+                    format!("reconnect used {}/{}", value["attempt"], value["limit"])
+                } else {
+                    "budget exhausted".into()
+                };
+                view.continuity = terminal_text(
+                    &format!(
+                        "coverage unresolved · {summary} · last source {}",
+                        value["relay"].as_str().unwrap_or("")
+                    ),
+                    256,
+                );
+            }
             view.status = terminal_text(
                 &format!(
                     "{} {} {} {}",
@@ -351,6 +366,7 @@ fn frame(view: &View, columns: usize, rows: usize) -> Vec<u8> {
             "Applecider / verified feed".into()
         },
     )];
+    let footer = if feed.continuity.is_empty() { 2 } else { 3 };
     let count = view.page.as_ref().map_or(0, |p| p.events.len());
     lines.push((
         false,
@@ -362,7 +378,7 @@ fn frame(view: &View, columns: usize, rows: usize) -> Vec<u8> {
             count
         ),
     ));
-    let body_rows = rows.saturating_sub(4);
+    let body_rows = rows.saturating_sub(footer + 2);
     if let Some(page) = &view.page {
         // Three rows per note, keeping the selected note anchored across updates.
         let slots = (body_rows / 3).max(1);
@@ -402,9 +418,12 @@ fn frame(view: &View, columns: usize, rows: usize) -> Vec<u8> {
             lines.push((false, "No cached notes. Waiting for live feed…".into()));
         }
     }
-    lines.truncate(rows.saturating_sub(2));
-    while lines.len() < rows.saturating_sub(2) {
+    lines.truncate(rows.saturating_sub(footer));
+    while lines.len() < rows.saturating_sub(footer) {
         lines.push((false, String::new()));
+    }
+    if !feed.continuity.is_empty() {
+        lines.push((false, feed.continuity.clone()));
     }
     lines.push((
         false,

@@ -120,7 +120,8 @@ class ThreadRelay(Relay):
                 if msg[0] == 'REQ':
                     role = request_role(msg, self.bundle)
                     require(msg[1] not in self.roles, 'subscription ID reused')
-                    require(not any(r == role and ident not in self.closes for ident, r in self.roles.items()), 'duplicate active role')
+                    require(not any(self.roles[previous[1]] == role and previous[1] not in self.closes
+                                    and not peer.writer.is_closing() for peer, previous in self.requests), 'duplicate active role')
                     self.roles[msg[1]] = role
                     self.requests.append((ws, msg))
                 elif msg[0] == 'CLOSE':

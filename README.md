@@ -60,8 +60,13 @@ replies stay outside author-only feed. Feed arrivals continue while thread open;
 `Feed: N new` shows progress. Escape cancels unfinished reply refresh and retires
 observer callbacks; accepted historical rows stay retained. EOSE ends finite reply
 refresh, so later replies require reopening. Legacy/unmarked ancestry and nested
-thread expansion remain unsupported. History, repair, secondary-author and reconnect options
-currently rejected with `--tui`, including explicit reconnect count zero.
+thread expansion remain unsupported. History, repair and secondary-author options remain rejected with `--tui`.
+Opt in to primary-feed reconnect with `--reconnect-attempts 1`, up to 3.
+Default 0 disables reconnect. The same typed interruption policy and lifetime
+budget as headless mode apply. Cached rows and selection remain local across
+reconnect; replay does not prove gap coverage. A persistent continuity footer
+shows unresolved coverage first, then used retries or exhaustion and the latest
+reporting source, including in thread view. Each source retains its own budget. Thread refresh remains finite and does not retry automatically.
 
 Untrusted controls, C0/C1, ESC, directional formatting and selected invisible
 formatting characters render as literal Unicode escapes. Surrounding text stays
@@ -218,6 +223,9 @@ ties, missing note recovery with explicit repair, disabled repair without consen
 request budget, total deadline, timeout, malformed input, store refusal, concurrent
 live/profile progress, stop/EOF with outstanding history, exact pending bounds,
 CLI validation and connection retirement.
+Redirect checks identify the operation that received HTTP 302. A fresh finite
+operation must fail specifically on 302 within its unchanged 1000 ms budget;
+a different operation waiting in transport cooldown is not redirect proof.
 
 Fixture: published [NIP-13 mined note](https://github.com/nostr-protocol/nips/blob/master/13.md#example-mined-note).
 
