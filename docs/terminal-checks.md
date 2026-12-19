@@ -145,12 +145,16 @@ Original PNG SHA-256:
 
 `dev/check-reconnect --out NEW_DIRECTORY -- BINARY` runs an explicit binary
 under owned PTYs. Default and explicit-zero policies prohibit reconnection.
-One admitted retry must preserve the exact author/kind/limit filter, avoid
+A retry while a thread is open must preserve the exact author/kind/limit filter, avoid
 profile retries, retain cache and accept fresh feed content. A second disconnect
 exhausts the lifetime budget. Nostr CLOSED stays terminal. Every case checks
 stop, process exit, terminal restoration and socket retirement. The selected
 thread case runs with reconnect enabled, retaining close/feed progress and stale
-callback checks. Coverage remains unresolved; no timing or speed claim.
+callback checks. The combined case closes the thread after reconnect and sends
+stale subscription frames on the new transport before fresh feed progress.
+A separate two-source case verifies the last reporting source and outcome,
+persistent unresolved coverage and warning-first narrow rendering. Coverage
+remains unresolved; no timing or speed claim.
 
 An isolated KWin virtual-display Ghostty trial exercised Enter/Escape thread
 open/close, feed arrival, one reconnect and `q`. App, Ghostty and compositor

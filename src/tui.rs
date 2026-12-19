@@ -189,14 +189,18 @@ impl Output for Projection {
         if kind != "snapshot" && kind != "stopped" {
             let mut view = self.view.borrow_mut();
             if matches!(kind, "live-retry" | "live-exhausted") {
-                view.continuity = if kind == "live-retry" {
-                    format!(
-                        "Reconnect used {}/{} · coverage unresolved",
-                        value["attempt"], value["limit"]
-                    )
+                let summary = if kind == "live-retry" {
+                    format!("reconnect used {}/{}", value["attempt"], value["limit"])
                 } else {
-                    "Reconnect budget exhausted · coverage unresolved".into()
+                    "budget exhausted".into()
                 };
+                view.continuity = terminal_text(
+                    &format!(
+                        "coverage unresolved · {summary} · last source {}",
+                        value["relay"].as_str().unwrap_or("")
+                    ),
+                    256,
+                );
             }
             view.status = terminal_text(
                 &format!(

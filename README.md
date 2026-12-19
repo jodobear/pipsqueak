@@ -65,8 +65,8 @@ Opt in to primary-feed reconnect with `--reconnect-attempts 1`, up to 3.
 Default 0 disables reconnect. The same typed interruption policy and lifetime
 budget as headless mode apply. Cached rows and selection remain local across
 reconnect; replay does not prove gap coverage. A persistent continuity footer
-shows used retries or exhaustion and unresolved coverage, including in thread
-view. Thread refresh remains finite and does not retry automatically.
+shows unresolved coverage first, then used retries or exhaustion and the latest
+reporting source, including in thread view. Each source retains its own budget. Thread refresh remains finite and does not retry automatically.
 
 Untrusted controls, C0/C1, ESC, directional formatting and selected invisible
 formatting characters render as literal Unicode escapes. Surrounding text stays

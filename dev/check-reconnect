@@ -6,7 +6,7 @@ import json
 import struct
 import time
 from pathlib import Path
-from thread_acceptance import ThreadCase, load_bundle, thread
+from thread_acceptance import ThreadCase, load_bundle, thread, STALE
 from terminal_vt import require
 
 
@@ -15,6 +15,8 @@ async def quiet(case, contacts):
     while time.monotonic() < deadline:
         case.tty.pump(0)
         require(case.relay.contacts == contacts, 'unauthorized reconnect')
+        require(len([1 for _, msg in case.relay.requests if msg[2].get('kinds') == [1] and '#e' not in msg[2]]) == contacts,
+                'lifetime feed admission budget exceeded')
         require(not case.relay.errors, 'relay failure')
         require(case.tty.poll_exit() is None, 'feed exited')
         await asyncio.sleep(0.005)
@@ -35,6 +37,12 @@ async def reconnect(command, out, bundle, attempts, policy=False):
             await case.relay.deliver('feed', 'CLOSED', 'policy denies feed')
             await case.wait(lambda: 'live-ended' in case.tty.screen.text(), 'policy terminal status')
         else:
+            thread_id = None
+            if attempts:
+                case.tty.send(b'\r')
+                await case.wait(lambda: case.relay.by_role(bundle['root']['id']), 'thread open before disconnect')
+                thread_id = case.relay.by_role(bundle['root']['id'])[1]
+                await case.wait(lambda: 'direct replies' in case.tty.screen.text(), 'thread rendered before disconnect')
             await ws.frame(struct.pack('!H', 1012), opcode=8)
             if attempts:
                 await case.wait(lambda: case.relay.by_role('feed')[1] != original, 'reconnected feed')
@@ -43,6 +51,16 @@ async def reconnect(command, out, bundle, attempts, policy=False):
                         'reconnect broadened selector')
                 require(len([1 for _, msg in case.relay.requests if msg[2].get('kinds') == [0]]) == 1,
                         'profile retried')
+                await case.wait(lambda: 'direct replies' in case.tty.screen.text() and
+                                'coverage unresolved' in case.tty.screen.text(), 'open thread across reconnect')
+                case.tty.send(b'\x1b')
+                await case.wait(lambda: 'verified feed' in case.tty.screen.text(), 'close thread after reconnect')
+                case.primary_open()
+                current_ws = case.relay.by_role('feed')[0]
+                for stale in [['CLOSED', thread_id, STALE],
+                              ['EVENT', thread_id, bundle['thread']['events']['late']]]:
+                    case.relay.events.append(('out', stale))
+                    await current_ws.send(stale)
                 await case.relay.deliver('feed', 'EVENT', bundle['unrelated'])
                 await case.relay.deliver('feed', 'EVENT', bundle['after'])
                 await case.wait(lambda: bundle['after']['content'] in case.tty.screen.text(), 'post-reconnect arrival')
@@ -54,10 +72,51 @@ async def reconnect(command, out, bundle, attempts, policy=False):
                 require(text.count(bundle['unrelated']['content']) == 1, 'replayed duplicate rendered twice')
                 await case.relay.deliver('feed', 'EOSE')
                 await case.relay.by_role('feed')[0].frame(struct.pack('!H', 1012), opcode=8)
-            await case.wait(lambda: 'coverage unresolved' in case.tty.screen.text(), 'continuity warning')
+            raw_before_exhaustion = len(case.tty.raw)
+            await case.wait(lambda: 'budget exhausted' in case.tty.screen.text() and 'coverage unresolved' in case.tty.screen.text(), 'budget exhaustion warning')
+            require(len(case.tty.raw) > raw_before_exhaustion, 'no new exhaustion frame')
+            require('source ' + case.relay.url.rstrip('/') in case.tty.screen.text(), 'exhaustion source missing')
+            case.tty.resize(8, 30)
+            await case.wait(lambda: any(line.startswith('coverage unresolved') for line in
+                                      case.tty.screen.text().splitlines()), 'narrow continuity warning first')
         await quiet(case, 2 if attempts and not policy else 1)
         await case.finish()
         require(not case.relay.active, 'socket survived stop')
+
+
+async def multiple_sources(command, out, bundle):
+    from thread_acceptance import ThreadRelay
+    other = ThreadRelay(bundle)
+    await other.start()
+    other.gate.set()
+    cache = out / 'cache.jsonl'
+    cache.write_text(json.dumps(bundle['root']) + '\n')
+    try:
+        async with ThreadCase(command + ['--relay', other.url, '--reconnect-attempts', '1'],
+                              out / 'pty', cache, bundle) as case:
+            await case.ready([bundle['root']['content']])
+            await case.wait(other.ready, 'second configured source ready')
+            for peer in [other, case.relay]:
+                await peer.deliver('profile', 'EOSE')
+            initial = other.by_role('feed')[1]
+            await other.by_role('feed')[0].frame(struct.pack('!H', 1012), opcode=8)
+            await case.wait(lambda: other.by_role('feed')[1] != initial, 'first source reconnect')
+            await other.by_role('feed')[0].frame(struct.pack('!H', 1012), opcode=8)
+            await case.wait(lambda: 'budget exhausted' in case.tty.screen.text() and
+                            other.url.rstrip('/') in case.tty.screen.text(), 'source-specific exhaustion')
+            initial = case.relay.by_role('feed')[1]
+            await case.relay.by_role('feed')[0].frame(struct.pack('!H', 1012), opcode=8)
+            await case.wait(lambda: case.relay.by_role('feed')[1] != initial, 'other source reconnect')
+            await case.wait(lambda: 'coverage unresolved' in case.tty.screen.text() and
+                            'reconnect used 1/1' in case.tty.screen.text() and
+                            case.relay.url.rstrip('/') in case.tty.screen.text(), 'latest source outcome with unresolved warning')
+            case.tty.resize(8, 30)
+            await case.wait(lambda: any(line.startswith('coverage unresolved') for line in
+                                      case.tty.screen.text().splitlines()), 'multi-source narrow warning')
+            require(not other.errors, 'other source peer error')
+            await case.finish()
+    finally:
+        await other.close()
 
 
 async def run(command, out):
@@ -73,6 +132,13 @@ async def run(command, out):
             rows.append({'case': name, 'passed': True})
         except Exception as exc:
             rows.append({'case': name, 'passed': False, 'reason': str(exc)})
+    directory = out / 'multiple-sources'
+    directory.mkdir()
+    try:
+        await multiple_sources(command, directory, bundle)
+        rows.append({'case': 'multiple-sources', 'passed': True})
+    except Exception as exc:
+        rows.append({'case': 'multiple-sources', 'passed': False, 'reason': str(exc)})
     directory = out / 'thread'
     directory.mkdir()
     try:
