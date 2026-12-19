@@ -148,6 +148,61 @@ fn frame_input(tx: &mpsc::UnboundedSender<SocketFrame>, id: &str, event: &Value)
 
 #[tokio::test(start_paused = true)]
 async fn escape_retires_actually_pending_thread_demand_and_late_valid_input() {
+    selected_thread_lifecycle(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_sdk_closed_diagnostic_is_inert_after_escape() {
+    selected_thread_lifecycle(true).await;
+}
+
+const CLOSED_MARKER: &str = "I2_QUEUED_SDK_CLOSED_DIAGNOSTIC";
+
+fn assert_closed_inert(projection: &mut Projection, callback: &Update, phase: &str) {
+    let state = |projection: &Projection| {
+        let view = projection.view.borrow();
+        (
+            frame(&view, 120, 28),
+            view.page.as_ref().map(crate::ids),
+            view.updates,
+            view.selected.clone(),
+            view.generation,
+            view.thread_generation,
+            view.thread.as_ref().map(|thread| {
+                (
+                    thread.page.as_ref().map(crate::ids),
+                    thread.status.clone(),
+                    thread.selected.clone(),
+                    std::ptr::from_ref(thread.as_ref()) as usize,
+                )
+            }),
+        )
+    };
+    let before = state(projection);
+    // Discard preexisting repaint permit, so stale dispatch must not schedule one.
+    let _ = projection.changed.notified().now_or_never();
+    projection.thread_update(callback.clone()).unwrap();
+    assert!(
+        !String::from_utf8(frame(&projection.view.borrow(), 120, 28))
+            .unwrap()
+            .contains(CLOSED_MARKER),
+        "retired CLOSED diagnostic rendered after {phase}"
+    );
+    assert_eq!(
+        state(projection),
+        before,
+        "retired CLOSED callback changed projection after {phase}"
+    );
+    assert!(
+        projection.changed.notified().now_or_never().is_none(),
+        "retired CLOSED callback scheduled output after {phase}"
+    );
+    eprintln!(
+        "CLOSED release after {phase}: marker absent, primary IDs/count and projection unchanged, no repaint"
+    );
+}
+
+async fn selected_thread_lifecycle(closed: bool) {
     let (bundle, extra) = fixtures();
     let config = Config::parse(
         [
@@ -226,6 +281,7 @@ async fn escape_retires_actually_pending_thread_demand_and_late_valid_input() {
     assert_ne!(a_id, primary_id);
     // Capture actual scheduled callback before caller dispatch.
     let mut queued = vec![update(&mut session, &mut rx).await];
+    let mut held_closed = None;
     let mut invalid = bundle["reply"].clone();
     invalid["content"] = json!("UNVERIFIED");
     frame_input(&frames, &a_id, &bundle["reply"]);
@@ -257,17 +313,30 @@ async fn escape_retires_actually_pending_thread_demand_and_late_valid_input() {
 
     // Capture status produced by actual completed SDK request, not synthetic callback.
     frames
-        .send(SocketFrame::Text(json!(["EOSE", a_id]).to_string()))
+        .send(SocketFrame::Text(if closed { json!(["CLOSED", a_id, CLOSED_MARKER]).to_string() } else { json!(["EOSE", a_id]).to_string() }))
         .unwrap();
     loop {
         let u = update(&mut session, &mut rx).await;
         let done = matches!(&u, Update::Status(_, _));
-        queued.push(u);
-        if done {
-            break;
-        }
+        if closed && done {
+            let Update::Status(generation, status) = &u else { unreachable!() };
+            assert_eq!(*generation, projection.view.borrow().thread_generation);
+            assert_eq!(status, &format!("Reply refresh closed: {CLOSED_MARKER} · 3 accepted · 0 dropped"), "must capture exact real SDK CLOSED diagnostic before dispatch");
+            assert!(!projection.view.borrow().thread.as_ref().unwrap().status.contains(CLOSED_MARKER));
+            eprintln!("captured actual SDK status before dispatch: generation={generation} id={a_id} status={status}");
+            // Positive control dispatches a clone of that actual SDK callback while A
+            // remains active. Keep original callback held through Escape and B.
+            projection.thread_update(u.clone()).unwrap();
+            assert_eq!(&projection.view.borrow().thread.as_ref().unwrap().status, status);
+            assert!(String::from_utf8(frame(&projection.view.borrow(), 120, 28)).unwrap().contains(CLOSED_MARKER));
+            eprintln!("active CLOSED control rendered exact diagnostic");
+            held_closed = Some(u);
+        } else { queued.push(u); }
+        if done { break; }
     }
-    assert_eq!(wire.recv().await.unwrap(), json!(["CLOSE", a_id]));
+    // CLOSED already retires the relay request. EOSE still requires local CLOSE.
+    if closed { assert!(wire.try_recv().is_err()); }
+    else { assert_eq!(wire.recv().await.unwrap(), json!(["CLOSE", a_id])); }
     command(&mut keys, &projection, b"\x1b");
     apply_command(&mut session, &mut caller_rx, &client, &relays, &tx);
     command(&mut keys, &projection, b"\r");
@@ -362,6 +431,12 @@ async fn escape_retires_actually_pending_thread_demand_and_late_valid_input() {
         b_frame,
         "old A callback changed B"
     );
+    if let Some(callback) = &held_closed {
+        assert!(session.active());
+        assert!(session.drive().now_or_never().is_none());
+        assert_closed_inert(&mut projection, callback, "B active");
+        assert!(session.active(), "B session lost pending operation");
+    }
     assert!(wire.try_recv().is_err(), "old callback acquired demand");
     assert!(caller_rx.try_recv().is_err(), "old callback scheduled work");
     eprintln!("release unseen valid old-ID frame id={a_id}");
@@ -375,6 +450,7 @@ async fn escape_retires_actually_pending_thread_demand_and_late_valid_input() {
             break;
         }
     }
+    if closed { assert_eq!(wire.recv().await.unwrap(), json!(["CLOSE", b_id])); }
     let mut current = client.observe(Filter::default(), Capacity::new(50).unwrap());
     let after = current.next().await.unwrap().unwrap();
     assert_eq!(
@@ -392,6 +468,12 @@ async fn escape_retires_actually_pending_thread_demand_and_late_valid_input() {
         projection.thread_update(u).unwrap();
     }
     assert_eq!(frame(&projection.view.borrow(), 120, 28), old);
+    if let Some(callback) = &held_closed {
+        assert_closed_inert(&mut projection, callback, "feed return");
+        assert!(!session.active());
+        assert!(wire.try_recv().is_err(), "feed callback acquired demand");
+        assert!(caller_rx.try_recv().is_err(), "feed callback scheduled work");
+    }
     frame_input(&frames, &primary_id, &extra["events"]["duringSecond"]);
     loop {
         primary.changed().await.unwrap();
@@ -411,11 +493,18 @@ async fn escape_retires_actually_pending_thread_demand_and_late_valid_input() {
     }
     assert!(keys.consume(b"q", &mut projection.view.borrow_mut()));
     projection.view.borrow_mut().close_thread();
+    if closed { apply_command(&mut session, &mut caller_rx, &client, &relays, &tx); }
     let stopped = frame(&projection.view.borrow(), 120, 28);
     for u in queued {
         projection.thread_update(u).unwrap();
     }
     assert_eq!(frame(&projection.view.borrow(), 120, 28), stopped);
+    if let Some(callback) = &held_closed {
+        assert_closed_inert(&mut projection, callback, "stop");
+        assert!(!session.active());
+        assert!(wire.try_recv().is_err(), "stopped callback acquired demand");
+        assert!(caller_rx.try_recv().is_err(), "stopped callback scheduled work");
+    }
     assert_eq!(*attempts.lock().unwrap(), vec![URL.to_owned()]);
     assert_eq!(*lookups.lock().unwrap(), vec![URL.to_owned()]);
     drop(primary);
