@@ -740,6 +740,11 @@ async fn redirects_are_not_followed() {
         let mut live_302 = false;
         loop {
             let record = app.try_next().await?;
+            if matches!(record["type"].as_str(), Some("live" | "profile"))
+                && record["relay"].as_str() != Some(peer.url.as_str())
+            {
+                return Err(format!("redirect report for unexpected relay: {record}"));
+            }
             let failed_302 = record["end"] == "failed"
                 && record["detail"]
                     .as_str()
@@ -811,8 +816,10 @@ async fn redirect_finite_first_reports_302_failure() {
     network.await.unwrap().unwrap();
     let counts = peer.finish().await;
     assert_eq!(counts, (1, 1));
+    let profile = profile.unwrap();
+    assert_eq!(&profile.relay, relay.identity());
     assert!(
-        is_302_failure(&profile.unwrap().end),
+        is_302_failure(&profile.end),
         "finite operation must fail specifically on 302"
     );
 }
@@ -843,63 +850,60 @@ async fn redirect_live_first_leaves_profile_pending_in_cooldown() {
             2_000_000_000
         });
     let owner = tokio::spawn(owner);
-    let mut live = client
-        .follow(
+    let control = timeout(Duration::from_secs(2), async {
+        let mut live = client
+            .follow(
+                &relay,
+                Filter {
+                    authors: Some(vec![AUTHOR.into()]),
+                    kinds: Some(vec![1]),
+                    limit: Some(50),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        while live.changed().await.is_ok() {}
+        let live_302 =
+            is_302_failure(&live.report().end) && &live.report().relay == relay.identity();
+        drop(live);
+        let mut profile = Box::pin(client.refresh(
             &relay,
             Filter {
                 authors: Some(vec![AUTHOR.into()]),
-                kinds: Some(vec![1]),
-                limit: Some(50),
+                kinds: Some(vec![0]),
+                limit: Some(1),
                 ..Default::default()
             },
-        )
-        .await
-        .unwrap();
-    while live.changed().await.is_ok() {}
-    let live_302 = is_302_failure(&live.report().end);
-    drop(live);
-    let mut profile = Box::pin(client.refresh(
-        &relay,
-        Filter {
-            authors: Some(vec![AUTHOR.into()]),
-            kinds: Some(vec![0]),
-            limit: Some(1),
-            ..Default::default()
-        },
-        Duration::from_millis(1000),
-    ));
-    let initially_pending = futures::poll!(profile.as_mut()).is_pending();
-    // Start was queued by that poll. This FIFO SDK command barrier confirms
-    // the read's admission acknowledgement before advancing virtual time.
-    client
-        .timeline(&Filter::default(), Capacity::new(1).unwrap())
-        .await
-        .unwrap();
-    let admitted_pending = futures::poll!(profile.as_mut()).is_pending();
-    tokio::time::advance(Duration::from_millis(999)).await;
-    let still_pending = futures::poll!(profile.as_mut()).is_pending();
-    let counts = (
-        peer.contacts.load(Ordering::SeqCst),
-        peer.writes.load(Ordering::SeqCst),
-    );
-    eprintln!(
-        "live-first: live302={live_302}, admitted_pending={admitted_pending}, at999ms pending={still_pending}, contacts/writes={counts:?}"
-    );
-    drop(profile);
+            Duration::from_millis(1000),
+        ));
+        let initially_pending = futures::poll!(profile.as_mut()).is_pending();
+        // Start was queued by that poll. This FIFO SDK command barrier confirms
+        // the read's admission acknowledgement before advancing virtual time.
+        client
+            .timeline(&Filter::default(), Capacity::new(1).unwrap())
+            .await?;
+        let admitted_pending = futures::poll!(profile.as_mut()).is_pending();
+        tokio::time::advance(Duration::from_millis(999)).await;
+        let still_pending = futures::poll!(profile.as_mut()).is_pending();
+        Ok::<_, applecider::sdk::ReadError>((
+            live_302,
+            initially_pending,
+            admitted_pending,
+            still_pending,
+        ))
+    })
+    .await;
     client.shutdown();
     let _ = owner.await.unwrap();
     pool.shutdown();
     network.await.unwrap().unwrap();
-    // Stop the peer before releasing the real-I/O clock guard.
-    let _ = peer.stop.send(());
-    let task = peer.task.await;
     guard.abort();
     let _ = guard.await;
-    let destination_contact = timeout(Duration::from_millis(20), peer.destination.accept())
-        .await
-        .is_ok();
-    task.unwrap().unwrap();
-    assert!(!destination_contact);
+    let counts = peer.finish().await;
+    let (live_302, initially_pending, admitted_pending, still_pending) = control.unwrap().unwrap();
+    eprintln!(
+        "live-first: live302={live_302}, admitted_pending={admitted_pending}, at999ms pending={still_pending}, final contacts/writes={counts:?}"
+    );
     assert!(live_302 && initially_pending && admitted_pending && still_pending);
     assert_eq!(counts, (1, 1), "no profile handshake during cooldown");
 }
