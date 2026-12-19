@@ -1,6 +1,7 @@
 # applecider-timeline
 
-Headless Rust client, E1 + E2a + E2b + E2c. Linux native CLI; Ghostty TUI deferred.
+Read-only Rust timeline client, E1 + E2a + E2b + E2c, plus first terminal slice.
+Linux native CLI; opt-in `--tui`. Selected threads and history UI deferred.
 SDK owns verification, storage, sorting, relay pool. Exact SDK rev pinned in
 Cargo.toml; Cargo.lock committed. No SDK internals used.
 
@@ -29,6 +30,46 @@ except --relay. Canonically duplicate relays rejected.
 Type `stop` then Enter, or close stdin. Other lines ignored; lines over 1024
 bytes fail. Silent stdin does not block stop/shutdown. Runtime cancels active
 reads, awaits SDK + pool drivers. Normal exit 0; final record `{"type":"stopped"}`.
+
+## Terminal feed
+
+Add `--tui` to Run command above. Requires terminal stdin/stdout. Same cache,
+author, relay and timeout flags; same verified ingestion and newest-50 ordering.
+Entire cache verifies before terminal setup. Cached note text reaches terminal
+before first network contact. Headless invocation and JSONL stay available
+without `--tui`.
+
+Raw alternate screen shows author prefix, Unix timestamp, note text, selected
+row, arrival count and latest source status. Default terminal colors, bold title,
+reverse-video selection. `j`/Down moves older; `k`/Up moves newer; `g` selects
+newest and clears arrival count. `q`, Ctrl-C or Ctrl-D quits without Enter.
+SIGINT, SIGTERM and SIGHUP also request shutdown. Resize redraws within 50 ms
+when output drains. Small terminals show size notice; quit stays available.
+
+Selection follows event ID during live updates. If selected event leaves newest
+50, selection returns to newest retained note. Arrival count tracks newly observed
+IDs since startup or `g`; skipped intermediate revisions need not count.
+Each note displays up to two wrapped text lines; longer content clipped.
+Full-note scrolling, profile presentation, selected threads and history interaction
+remain later slices. History, repair, secondary-author and reconnect options
+currently rejected with `--tui`, including explicit reconnect count zero.
+
+Untrusted controls, C0/C1, ESC, directional formatting and selected invisible
+formatting characters render as literal Unicode escapes. Surrounding text stays
+readable. Diagnostics use same escaping. UTF-8 text uses Unicode cell widths;
+complex emoji/grapheme layout may differ by terminal. Ghostty visual acceptance
+requires separate terminal trial.
+
+One coalesced SDK snapshot, one pending frame; no render queue or blocking I/O
+worker. SDK store limits below still apply. Rendering bounds: 240 columns,
+80 rows, first 4096 characters per visible note, 256 status characters. Larger
+terminals use upper-left bounded area. Intermediate frames may be skipped;
+a partially written frame finishes before replacement. Full output leaves feed
+and input polling active. Shutdown cancels reads, awaits both original drivers,
+then allows 200 ms for terminal restoration output. Saved termios restores even
+if output fails. Closed/fully blocked output can prevent restoration escapes from
+reaching terminal; failed restoration exits nonzero. TUI stderr writes remain
+nonblocking, so saturated stderr may omit diagnostic. No cache writes.
 
 ## Output
 
@@ -119,12 +160,12 @@ Cache bounded to 16 MiB, row to 256 KiB. One SDK store retains at most 65,536
 events; SDK evicts by insertion age. Feed shows newest 50 retained matches,
 not guaranteed complete history. Slow observation can skip intermediate revisions.
 Linux pipe output has bounded buffering and interruptible shutdown. See
-[output limits](docs/resilience.md#bounded-pipe-output). Non-pipe stdout and
+[output limits](docs/resilience.md#bounded-pipe-output). Headless non-pipe stdout and
 injected synchronous writers still require promptly draining writes.
 
-Reusable entry points: Config::parse, load_cache, run. Runtime accepts injected
-stop future + writer. Next slice can attach TUI input/rendering here. Profile
-reports expose refresh outcome; profile rendering remains deferred. Optional secondary view and bounded primary-live reconnect documented in
+Reusable entry points: Config::parse, load_cache, run, run_tui. Runtime accepts
+injected stop future + writer. TUI projects public SDK Timeline.events through
+same runtime. Profile reports expose refresh outcome; profile rendering deferred. Optional secondary view and bounded primary-live reconnect documented in
 [resilience contract](docs/resilience.md). No persistence updates or perf claims.
 
 ## Checks
@@ -134,6 +175,8 @@ cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked
+cargo test --locked --doc
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
 ```
 
 Native CI pins Rust + checkout action, grants contents read only. Tests use
@@ -147,6 +190,12 @@ live/profile progress, stop/EOF with outstanding history, exact pending bounds,
 CLI validation and connection retirement.
 
 Fixture: published [NIP-13 mined note](https://github.com/nostr-protocol/nips/blob/master/13.md#example-mined-note).
+
+Terminal regressions cover cache-before-network gate, live text after EOSE while
+profile pending, stable navigation/resize, signed hostile content sanitization,
+slow output cancellation and CLI refusal. SDK replay retains headless suite and
+runs terminal projection tests; external PTY/Ghostty trials remain separate.
+First slice does not finish issue #10.
 
 See [development and SDK replay](AGENTS.md#sdk-replay).
 
