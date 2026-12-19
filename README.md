@@ -241,6 +241,8 @@ See [development and SDK replay](AGENTS.md#sdk-replay).
 
 ## Measurement evidence
 
+[Live timeline costs at the delivered SDK pin](docs/live-cost-replay.md) covers release, verification and slow-reader observations.
+
 [Conditional 512-event SDK comparison and Rust-only warm-read pilot](docs/live-timeline-evidence.md).
 Raw sample arithmetic, tracked charts and limits; external SDK adapters, separate from CLI behavior.
 
