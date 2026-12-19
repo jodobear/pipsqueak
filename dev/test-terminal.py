@@ -420,5 +420,6 @@ class VerdictTests(unittest.TestCase):
 
 from terminal_regressions import BodyTransferTests, CaseCleanupTests, CompletionTests
 from terminal_late_tests import LateCallbackTests
+from terminal_ownership_tests import OwnershipTests
 
 if __name__ == '__main__': unittest.main(verbosity=2)

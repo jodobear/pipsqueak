@@ -148,9 +148,11 @@ class CaseCleanupTests(unittest.IsolatedAsyncioTestCase):
         tty = Terminal.__new__(Terminal)
         class Child:
             pid = 123
+            returncode = None
             def wait(self, **_): raise OSError('wait fault')
         tty.child = Child(); tty.master = 1001; tty.slave = 1002
-        with patch('terminal_pty.os.killpg'), patch('terminal_pty.os.close') as close:
+        tty._reaped = False; tty._ownership_lost = False; tty.exit_status = None
+        with patch('terminal_pty.os.waitid', return_value=None), patch('terminal_pty.os.killpg'), patch('terminal_pty.os.close') as close:
             with self.assertRaises(OSError): tty.close()
         self.assertEqual([1001,1002], [call.args[0] for call in close.call_args_list])
     async def test_first_fd_close_failure_still_closes_second(self):
@@ -252,6 +254,10 @@ class CompletionTests(unittest.IsolatedAsyncioTestCase):
             before = ['saved attrs']
             eof = False
             child = Child()
+            exit_status = None
+            def poll_exit(self):
+                self.exit_status = self.child.poll()
+                return self.exit_status
             def pump(self, _):
                 if __import__('select').select([read], [], [], 0)[0]:
                     screen.feed(os.read(read, 65536))

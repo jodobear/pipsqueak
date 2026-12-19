@@ -88,7 +88,7 @@ class Case:
             require(not self.relay.errors, 'relay validation: ' + (self.relay.errors[0] if self.relay.errors else ''))
             if predicate(): return
             require(time.monotonic() < deadline, label + ': deadline')
-            require(self.tty.child.poll() is None, label + ': unexpected process exit')
+            require(self.tty.poll_exit() is None, label + ': unexpected process exit')
             await asyncio.sleep(0.005)
 
     def ui(self):
@@ -106,20 +106,20 @@ class Case:
 
     async def finish(self, expected=0, quit_key=True):
         if quit_key:
-            require(self.tty.child.poll() is None, 'process exited before quit')
+            require(self.tty.poll_exit() is None, 'process exited before quit')
             self.tty.send(b'q')
         # Completion is expected here. Live-result wait() must still reject exit.
         deadline = time.monotonic() + 3
         while True:
             self.tty.pump(0)
             require(not self.relay.errors, 'relay validation: ' + (self.relay.errors[0] if self.relay.errors else ''))
-            if self.tty.child.poll() is not None: break
+            if self.tty.poll_exit() is not None: break
             require(time.monotonic() < deadline, 'bounded process exit: deadline')
             await asyncio.sleep(0.005)
         while __import__('select').select([self.tty.master], [], [], 0)[0]:
             self.tty.pump(0)
             if self.tty.eof: break
-        require(self.tty.child.returncode == expected, 'unexpected exit status')
+        require(self.tty.exit_status == expected, 'unexpected exit status')
         require(termios.tcgetattr(self.tty.slave) == self.tty.before, 'termios not restored')
         self.tty.screen.finish()
         deadline = time.monotonic() + 2
