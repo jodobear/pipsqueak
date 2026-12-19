@@ -1,7 +1,7 @@
 # applecider-timeline
 
-Read-only Rust timeline client, E1 + E2a + E2b + E2c, plus first terminal slice.
-Linux native CLI; opt-in `--tui`. Selected threads and history UI deferred.
+Read-only Rust timeline client, E1 + E2a + E2b + E2c, plus terminal feed and selected direct replies.
+Linux native CLI; opt-in `--tui`. History UI deferred.
 SDK owns verification, storage, sorting, relay pool. Exact SDK rev pinned in
 Cargo.toml; Cargo.lock committed. No SDK internals used.
 
@@ -42,7 +42,8 @@ without `--tui`.
 Raw alternate screen shows author prefix, Unix timestamp, note text, selected
 row, arrival count and latest source status. Default terminal colors, bold title,
 reverse-video selection. `j`/Down moves older; `k`/Up moves newer; `g` selects
-newest and clears arrival count. `q`, Ctrl-C or Ctrl-D quits without Enter.
+newest feed and clears arrival count. Enter opens selected root with direct replies;
+Escape returns to feed. `t`/`b` provide alternate open/close keys. `q`, Ctrl-C or Ctrl-D quits without Enter.
 SIGINT, SIGTERM and SIGHUP also request shutdown. Handlers register before raw
 mode entry. Resize redraws within 50 ms when output drains. Small terminals
 show size notice; quit stays available.
@@ -51,8 +52,15 @@ Selection follows event ID during live updates. If selected event leaves newest
 50, selection returns to newest retained note. Arrival count tracks newly observed
 IDs since startup or `g`; skipped intermediate revisions need not count.
 Each note displays up to two wrapped text lines; longer content clipped.
-Full-note scrolling, profile presentation, selected threads and history interaction
-remain later slices. History, repair, secondary-author and reconnect options
+Full-note scrolling, profile presentation and history interaction remain later
+slices. Thread shows selected root plus up to 49 marked direct replies, verified
+through same SDK store. Narrow kind-1 `#e` refresh uses configured sources only,
+with existing timeout. Signed relay hints grant no routing authority. Cross-author
+replies stay outside author-only feed. Feed arrivals continue while thread open;
+`Feed: N new` shows progress. Escape cancels unfinished reply refresh and retires
+observer callbacks; accepted historical rows stay retained. EOSE ends finite reply
+refresh, so later replies require reopening. Legacy/unmarked ancestry and nested
+thread expansion remain unsupported. History, repair, secondary-author and reconnect options
 currently rejected with `--tui`, including explicit reconnect count zero.
 
 Untrusted controls, C0/C1, ESC, directional formatting and selected invisible
