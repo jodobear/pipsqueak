@@ -220,13 +220,16 @@ impl Output for Queued {
         } else {
             None
         };
-        let budget = {
+        let (budget, replaced_index) = {
             let state = self.shared.state.borrow();
-            let replaced = key
-                .as_ref()
-                .and_then(|key| state.rows.iter().find(|(k, _)| k.as_ref() == Some(key)))
-                .map_or(0, |(_, row)| row.len());
-            BUFFER_BYTES - state.bytes + replaced
+            let index = key.as_ref().and_then(|key| {
+                state
+                    .rows
+                    .iter()
+                    .rposition(|(k, _)| k.as_ref() == Some(key))
+            });
+            let replaced = index.map_or(0, |index| state.rows[index].1.len());
+            (BUFFER_BYTES - state.bytes + replaced, index)
         };
         let rows = match records(value, budget) {
             Ok(rows) => rows,
@@ -240,9 +243,8 @@ impl Output for Queued {
         if let Some(error) = &state.error {
             return Err(error.clone().into());
         }
-        if let Some(key) = &key
-            && let Some(index) = state.rows.iter().position(|(k, _)| k.as_ref() == Some(key))
-        {
+        // Value encoding cannot reenter this queue; no await occurs before reuse.
+        if let Some(index) = replaced_index {
             let (_, old) = state.rows.remove(index).expect("located snapshot");
             state.bytes -= old.len();
         }
@@ -487,6 +489,75 @@ mod tests {
             .is_err()
         );
     }
+    #[test]
+    fn view_replacement_preserves_status_order_and_full_queue_budget() {
+        let snapshot =
+            |kind: &str, id: &str| serde_json::json!({"type":kind,"phase":"live","ids":[id]});
+        let shared = Shared::default();
+        let mut writer = queue(&shared);
+        let profile = serde_json::json!({"type":"profile","end":"eose"});
+        let live = serde_json::json!({"type":"live","end":"closed"});
+        send(&mut writer, snapshot("snapshot", "old"));
+        send(&mut writer, profile.clone());
+        send(&mut writer, snapshot("secondary-snapshot", "old"));
+        send(&mut writer, live.clone());
+        send(&mut writer, snapshot("snapshot", "new"));
+        send(&mut writer, snapshot("secondary-snapshot", "new"));
+        let expected = vec![
+            profile,
+            live,
+            snapshot("snapshot", "new"),
+            snapshot("secondary-snapshot", "new"),
+        ];
+        let state = shared.state.borrow();
+        let actual: Vec<Value> = state
+            .rows
+            .iter()
+            .map(|(_, row)| serde_json::from_slice(row).unwrap())
+            .collect();
+        assert_eq!(actual, expected);
+        assert_eq!(
+            state.bytes,
+            expected
+                .iter()
+                .map(|v| serde_json::to_vec(v).unwrap().len() + 1)
+                .sum::<usize>()
+        );
+        drop(state);
+
+        let shared = Shared::default();
+        let mut writer = queue(&shared);
+        send(&mut writer, snapshot("snapshot", "old"));
+        let overhead = serde_json::to_vec(&serde_json::json!({"type":"error","relay":""}))
+            .unwrap()
+            .len()
+            + 1;
+        while BUFFER_BYTES - shared.state.borrow().bytes >= PIPE_RECORD_BYTES {
+            send(
+                &mut writer,
+                serde_json::json!({"type":"error","relay":"x".repeat(PIPE_RECORD_BYTES - overhead)}),
+            );
+        }
+        let remaining = BUFFER_BYTES - shared.state.borrow().bytes;
+        send(
+            &mut writer,
+            serde_json::json!({"type":"error","relay":"x".repeat(remaining - overhead)}),
+        );
+        assert_eq!(shared.state.borrow().bytes, BUFFER_BYTES);
+        send(&mut writer, snapshot("snapshot", "new"));
+        let rows = shared.state.borrow().rows.len();
+        assert_eq!(shared.state.borrow().bytes, BUFFER_BYTES);
+        assert!(writer.emit(snapshot("secondary-snapshot", "new")).is_err());
+        let state = shared.state.borrow();
+        assert_eq!(state.rows.len(), rows);
+        assert_eq!(state.bytes, BUFFER_BYTES);
+        assert_eq!(state.rows.back().unwrap().0.as_deref(), Some("snapshot"));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&state.rows.back().unwrap().1).unwrap()["ids"],
+            serde_json::json!(["new"])
+        );
+    }
+
     #[test]
     fn debug_omission_counts_utf8_before_escaping_and_keeps_small_rows_exact() {
         for detail in ["x".repeat(8192), "é\n\"\\\u{0001}".repeat(400)] {
