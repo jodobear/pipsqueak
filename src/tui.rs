@@ -505,6 +505,7 @@ async fn interact(
     signals: &mut Signals,
 ) -> Result<()> {
     let mut keys = Keys::default();
+    let mut read_last = false;
     let mut bytes = [0; 256];
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -528,11 +529,15 @@ async fn interact(
                 let available = sender.as_ref().map_or(bytes.len(), |tx| {
                     tx.capacity().saturating_sub(1).min(bytes.len())
                 });
+                // A yield returns to the executor, but ready input can win the
+                // biased select again. Give other branches a turn after each read.
+                let read_first = !std::mem::take(&mut read_last);
                 tokio::select! {
                     biased;
-                    n = terminal.read(&mut bytes[..available]), if available > 0 => {
+                    n = terminal.read(&mut bytes[..available]), if read_first && available > 0 => {
                         let n = n?;
                         if n == 0 || keys.consume(&bytes[..n], &mut projection.view.borrow_mut()) { return Ok(()); }
+                        read_last = true;
                         tokio::task::yield_now().await;
                     }
                     _ = signals.interrupt.recv() => return Ok(()),
@@ -545,12 +550,15 @@ async fn interact(
                     }, if available == 0 => { result?; }
                     result = &mut write => { result?; break; }
                     _ = tick.tick() => {
-                        if sender.as_ref().is_none_or(|tx| tx.capacity() > 0) {
+                        // Let a buffered arrow continuation follow Escape before
+                        // treating it as a standalone key. Resize still runs.
+                        if read_first && sender.as_ref().is_none_or(|tx| tx.capacity() > 0) {
                             keys.escape(&mut projection.view.borrow_mut());
                         }
                         if pending.is_none() { break; }
                     },
                     _ = projection.changed.notified(), if pending.is_none() => break,
+                    () = std::future::ready(()), if !read_first => {},
                 }
             }
         }
@@ -653,6 +661,7 @@ mod tests {
         frames: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
         writes: tokio::sync::Semaphore,
         input: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>,
+        size: std::cell::Cell<(usize, usize)>,
     }
     impl TerminalIo for ScriptedTerminal {
         async fn write(&self, bytes: &[u8]) -> Result<()> {
@@ -666,7 +675,7 @@ mod tests {
             Ok(next.len())
         }
         fn size(&self) -> Result<(usize, usize)> {
-            Ok((100, 24))
+            Ok(self.size.get())
         }
     }
     #[test]
@@ -754,6 +763,7 @@ mod tests {
             frames,
             writes: tokio::sync::Semaphore::new(2),
             input: tokio::sync::Mutex::new(incoming),
+            size: (100, 24).into(),
         };
         if pending_escape {
             input.send(vec![b'b'; 255]).unwrap();
@@ -809,6 +819,148 @@ mod tests {
         panic!("quit did not follow restored command capacity");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn ready_terminal_input_preserves_cache_redraw_and_resize() {
+        for input_ready in [false, true] {
+            let mut projection = Projection::default();
+            projection.timeline(&page(&notes())).unwrap();
+            let (frames, mut emitted) = tokio::sync::mpsc::unbounded_channel();
+            let (input, receiver) = tokio::sync::mpsc::unbounded_channel();
+            let terminal = ScriptedTerminal {
+                frames,
+                writes: tokio::sync::Semaphore::new(4),
+                input: tokio::sync::Mutex::new(receiver),
+                size: (100, 24).into(),
+            };
+            if input_ready {
+                // Each poll reads at most one batch. Input stays ready throughout.
+                for _ in 0..64 {
+                    input.send(vec![b'x']).unwrap();
+                }
+            }
+            let mut signals = Signals::open().unwrap();
+            let ui = interact(&terminal, &projection, &mut signals);
+            tokio::pin!(ui);
+
+            for _ in 0..4 {
+                assert!(futures::poll!(ui.as_mut()).is_pending());
+            }
+            assert!(projection.view.borrow().cached, "input blocked cache paint");
+            assert_eq!(emitted.try_recv().unwrap(), b"\x1b[?1049h\x1b[?25l\x1b[?7l");
+            let cache = String::from_utf8(emitted.try_recv().unwrap()).unwrap();
+            assert!(cache.contains("> "));
+
+            projection
+                .clone()
+                .emit(json!({"type":"live","end":"eose"}))
+                .unwrap();
+            for _ in 0..4 {
+                assert!(futures::poll!(ui.as_mut()).is_pending());
+            }
+            let redraw =
+                String::from_utf8(emitted.try_recv().expect("input blocked redraw")).unwrap();
+            assert!(redraw.contains("live eose"));
+
+            terminal.size.set((100, 8));
+            tokio::time::advance(Duration::from_millis(50)).await;
+            for _ in 0..4 {
+                assert!(futures::poll!(ui.as_mut()).is_pending());
+            }
+            let resized =
+                String::from_utf8(emitted.try_recv().expect("input blocked resize")).unwrap();
+            assert!(resized.contains("\x1b[8;1H"));
+            assert!(!resized.contains("\x1b[9;1H"));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resize_tick_preserves_buffered_arrow_continuation() {
+        let mut projection = Projection::default();
+        projection.timeline(&page(&notes())).unwrap();
+        projection.view.borrow_mut().open_thread();
+        let (frames, _emitted) = tokio::sync::mpsc::unbounded_channel();
+        let (input, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let terminal = ScriptedTerminal {
+            frames,
+            writes: tokio::sync::Semaphore::new(8),
+            input: tokio::sync::Mutex::new(receiver),
+            size: (100, 24).into(),
+        };
+        let mut signals = Signals::open().unwrap();
+        let ui = interact(&terminal, &projection, &mut signals);
+        tokio::pin!(ui);
+
+        assert!(futures::poll!(ui.as_mut()).is_pending());
+        input.send(vec![27]).unwrap();
+        assert!(futures::poll!(ui.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_millis(50)).await;
+        input.send(b"[B".to_vec()).unwrap();
+        for _ in 0..4 {
+            assert!(futures::poll!(ui.as_mut()).is_pending());
+        }
+        assert!(
+            projection.view.borrow().thread.is_some(),
+            "ready arrow continuation was treated as standalone Escape"
+        );
+
+        input.send(vec![27]).unwrap();
+        for _ in 0..4 {
+            assert!(futures::poll!(ui.as_mut()).is_pending());
+        }
+        tokio::time::advance(Duration::from_millis(50)).await;
+        assert!(futures::poll!(ui.as_mut()).is_pending());
+        assert!(projection.view.borrow().thread.is_none());
+    }
+
+    #[tokio::test]
+    async fn ready_terminal_input_preserves_signal_shutdown() {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let projection = Projection::default();
+        let (frames, _emitted) = tokio::sync::mpsc::unbounded_channel();
+        let (input, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let terminal = ScriptedTerminal {
+            frames,
+            writes: tokio::sync::Semaphore::new(0),
+            input: tokio::sync::Mutex::new(receiver),
+            size: (100, 24).into(),
+        };
+        for _ in 0..64 {
+            input.send(vec![b'j']).unwrap();
+        }
+        // Both streams see the same broadcast. Use a signal unused by other tests.
+        let kind = SignalKind::user_defined1();
+        let mut signals = Signals {
+            interrupt: signal(kind).unwrap(),
+            ..Signals::open().unwrap()
+        };
+        let mut witness = signal(kind).unwrap();
+        assert!(
+            tokio::process::Command::new("/bin/kill")
+                .args(["-USR1", &std::process::id().to_string()])
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), witness.recv())
+                .await
+                .unwrap(),
+            Some(())
+        );
+
+        let ui = interact(&terminal, &projection, &mut signals);
+        tokio::pin!(ui);
+        for _ in 0..2 {
+            if let std::task::Poll::Ready(result) = futures::poll!(ui.as_mut()) {
+                result.unwrap();
+                return;
+            }
+        }
+        panic!("ready terminal input blocked a pending shutdown signal");
+    }
+
     async fn ui_first_cache_gate(empty: bool, quit_pending: bool, quit: u8) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let event: Event = serde_json::from_str(NOTE).unwrap();
@@ -834,6 +986,7 @@ mod tests {
             frames,
             writes: tokio::sync::Semaphore::new(0),
             input: tokio::sync::Mutex::new(receiver),
+            size: (100, 24).into(),
         };
         let mut signals = Signals::open().unwrap();
         let projection = Projection::default();
