@@ -1,7 +1,7 @@
 # Secondary view and live reconnect
 
 E2c extends E1/E2a/E2b. Same cache-first output, one verified SDK store, ordered
-newest-50 primary projection. SDK pin is `b9dc76288f42b118eef95df5af4643796bc4edff`.
+newest-50 primary projection. SDK pin is `ebe2537611fb8b756941edcdc61f6e154f3cc821`.
 
 ## CLI
 

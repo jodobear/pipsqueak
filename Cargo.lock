@@ -15,7 +15,7 @@ dependencies = [
 [[package]]
 name = "applecider"
 version = "0.1.0"
-source = "git+https://github.com/jodobear/rustic-applesauce?rev=b9dc76288f42b118eef95df5af4643796bc4edff#b9dc76288f42b118eef95df5af4643796bc4edff"
+source = "git+https://github.com/jodobear/rustic-applesauce?rev=ebe2537611fb8b756941edcdc61f6e154f3cc821#ebe2537611fb8b756941edcdc61f6e154f3cc821"
 dependencies = [
  "async-stream",
  "futures-util",
