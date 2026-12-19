@@ -30,24 +30,34 @@ full history interaction remain deferred.
 `dev/check-sdk SDK_CHECKOUT FULL_SDK_SHA` retains committed-snapshot, metadata,
 lock, headless and TUI-unit guards. It builds archived app against candidate SDK
 in its own target, then runs both PTY modes against that exact binary with fresh
-scratch outputs. Parent performs paired SDK replay after review.
+scratch outputs. Replay candidate SDK revisions after independent review; normal
+pushes and pull requests retain the app pin. See [SDK replay](../AGENTS.md#sdk-replay).
 
-Frozen suite adopted byte-for-byte from accepted v5, including Python 3.12/3.13
-test-only callback-signature correction. Input manifest SHA-256:
-`580c04daa9ae232063ccd3692fd83c8d47e1fe874cc740d07786ee25130469d7`.
-Fixture hashes live in `dev/fixtures/manifest.json`. Changed expectations require
-independent review; preserve failing inputs and logs before edits.
+Suite derives from independent v5 acceptance and fault controls. Queued-shutdown
+tests adapt to Python 3.12's connection count and Python 3.13's transport tracking.
+Expected process completion uses a bounded loop with one poll per iteration,
+followed by final PTY draining. Scripted exit-between-polls tests preserve final
+BIDI rejection, status, termios, mode, deadline and relay checks. Live-result
+waits still reject premature exit; quit requires a running child.
+
+Fixture bytes are sealed in the checked-in
+[fixture manifest](../dev/fixtures/manifest.json). Runner verifies declared SHA-256
+hashes before starting cases. These seals detect byte changes; the actual app's
+SDK ingestion path verifies signed cache and live events. Changed fixtures or
+expectations require independent review; preserve failing inputs and logs before
+edits.
 
 ## Ghostty capture
 
 ![Cached synthetic notes in Ghostty](ghostty-cache.png)
 
-Parent captured original PNG at app commit
+Original capture at app commit
 `bd2ff9fde3f4268ed1c52195f0ffb5c1b537a664`, Ghostty 1.3.1, private
 KWin/Xwayland session. Loopback relay unavailable; cached notes remained visible.
-App and Ghostty exited 0 after SIGINT to app. Capture supports cached rendering
-and signal exit only. Keyboard navigation, live delivery and native Wayland need
-separate evidence. No GUI replay performed during suite adoption.
+Associated trial recorded app and Ghostty exit 0 after SIGINT to app. Image
+shows cached rendering; trial exit records support signal shutdown. Ghostty
+keyboard navigation, live delivery and native Wayland require separate evidence.
+Automated PTY checks run without a GUI.
 
 Original PNG SHA-256:
 `216aa4ae15e49898491d178b64ddd97d5cb65d08e10b32aab0fee6456d7afb80`.
