@@ -230,19 +230,43 @@ fn private_checkpoint_parent(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-fn save_checkpoint(path: Option<&PathBuf>, store: &EventStore) -> Result<()> {
+async fn save_checkpoint(path: Option<PathBuf>, store: EventStore) -> Result<()> {
     if let Some(path) = path {
-        private_checkpoint_parent(path)?;
-        store.save_checkpoint(path, MAX_CACHE_BYTES as usize)?;
+        tokio::task::spawn_blocking(move || store.save_checkpoint(&path, MAX_CACHE_BYTES as usize))
+            .await??;
     }
     Ok(())
 }
 
-/// Validate every cache row before starting either driver. Import through SDK verification.
+/// Load verified JSONL or a bounded trusted checkpoint before starting either driver.
 pub fn load_cache(config: &Config) -> Result<EventStore> {
+    if let Some(path) = &config.checkpoint_out {
+        use std::os::unix::ffi::OsStrExt;
+        let last = path
+            .as_os_str()
+            .as_bytes()
+            .rsplit(|b| *b == b'/')
+            .next()
+            .unwrap_or_default();
+        if matches!(last, b"" | b"." | b"..") {
+            return Err(
+                "checkpoint output needs a fresh filename, not a directory spelling".into(),
+            );
+        }
+        private_checkpoint_parent(path)?;
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => return Err("checkpoint output must be a fresh path".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
     if let Some(path) = &config.checkpoint_in {
         private_checkpoint_parent(path)?;
-        return Ok(EventStore::load_checkpoint(path, MAX_CACHE_BYTES as usize)?);
+        let store = EventStore::load_checkpoint(path, MAX_CACHE_BYTES as usize)?;
+        if store.len() > STORE_EVENTS {
+            return Err("checkpoint exceeds 65536 retained events".into());
+        }
+        return Ok(store.with_event_capacity(Capacity::new(STORE_EVENTS)?));
     }
     let file = File::open(config.cache.as_ref().ok_or("--cache required")?)?;
     if file.metadata()?.len() > MAX_CACHE_BYTES {
@@ -354,15 +378,14 @@ pub async fn run_with_commands(
     stop: impl Future<Output = Result<()>>,
     close_secondary: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<()> {
-    run_inner(
-        config,
-        store,
-        &mut output::Sync(out),
-        stop,
-        close_secondary,
-        async { Ok(()) },
-    )
-    .await
+    let checkpoint = config.checkpoint_out.clone();
+    let mut writer = output::Sync(out);
+    let store = run_inner(config, store, &mut writer, stop, close_secondary, async {
+        Ok(())
+    })
+    .await?;
+    save_checkpoint(checkpoint, store).await?;
+    emit(&mut writer, json!({"type":"stopped"}))
 }
 
 async fn run_inner(
@@ -372,7 +395,7 @@ async fn run_inner(
     stop: impl Future<Output = Result<()>>,
     mut close_secondary: tokio::sync::oneshot::Receiver<()>,
     cache_ready: impl Future<Output = Result<()>>,
-) -> Result<()> {
+) -> Result<EventStore> {
     tokio::pin!(stop);
     let size = Capacity::new(50)?;
     let filter = config.filter(1, 50);
@@ -408,7 +431,7 @@ async fn run_inner(
     loop {
         tokio::select! {
             biased;
-            result = &mut stop => { result?; save_checkpoint(config.checkpoint_out.as_ref(), &store)?; return emit(out, json!({"type":"stopped"})); }
+            result = &mut stop => { result?; return Ok(store); }
             result = &mut cache_ready => { result?; break; }
             command = async { thread_commands.as_mut().unwrap().recv().await }, if thread_commands.is_some() => {
                 match command {
@@ -637,8 +660,7 @@ async fn run_inner(
     let store = stopped?;
     drained??;
     cleanup?;
-    save_checkpoint(config.checkpoint_out.as_ref(), &store)?;
-    emit(out, json!({"type":"stopped"}))
+    Ok(store)
 }
 
 async fn watch_live<E: Clone>(

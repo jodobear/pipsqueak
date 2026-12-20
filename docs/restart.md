@@ -18,8 +18,13 @@ SDK validates a regular input file and re-verifies retained signed events.
 Both input and serialized output are limited to 16 MiB. No automatic directories,
 generation rotation, overwrite, migration or background autosave.
 
-Startup restores capacity, revision, admission order, profile slots, sightings
-and hidden retention cutoffs before contacting relays. Invalid or oversized
+Startup restores revision, admission order, profile slots, sightings and hidden
+retention cutoffs before contacting relays. More than 65,536 retained rows is
+rejected. Caller capacity is always reset to 65,536, independent of the stored
+capacity. The SDK retains its bounded cutoff policy: an import containing more
+than 65,536 remembered cutoffs expires the oldest excess ranks. No claim of
+unbounded historical rank preservation. Normal Timeline generations already use
+this capacity. Invalid or oversized
 input fails before contact. Only current command-line authors, relays and
 options authorize demand. Restored sources and signed hints never add routes.
 A checkpoint is not consent, network permission, a replay cursor or proof of
@@ -29,15 +34,21 @@ current selectors still determine displayed rows and remote requests.
 Graceful stop, EOF or handled terminal signal retires secondary/thread readers,
 settles SDK and transport owners, then saves the recovered store before the
 headless `stopped` record. Stop before network admission saves the initial store.
-The TUI restores terminal state after runtime completion, including save failure.
+The TUI restores terminal state after owner teardown and before starting file work.
 Checkpoint save uses the SDK's synchronized staging file, fresh hard-link
-publication and directory sync. It may block on the trusted local filesystem;
-existing network/output cleanup and restoration deadlines do not expand.
+publication and directory sync. Save runs on a blocking worker so pipe draining
+and terminal restoration can progress. Filesystem completion has no wall-clock
+bound. Opt-in save can delay process completion; it does not extend the 100 ms
+pipe output-drain deadline. A save finishing after that deadline cannot emit a
+successful final pipe record. Output failure can race publication: a checkpoint
+may be intact even when the app exits nonzero without `stopped`. Inspect state
+and diagnostics separately. Opt-out runtime and output behavior remain unchanged.
 
 Save failure exits nonzero and emits no successful `stopped`. A `checkpoint
 published but finalization failed` error means the destination may already exist;
 inspect it before choosing a new generation. Never blindly retry or overwrite.
-A failed runtime does not save. No promise of persistence after abrupt kill,
+Owner/transport failure before recovered-state delivery skips save. Later output
+failure does not undo a published generation. No promise of persistence after abrupt kill,
 machine sleep, host-grant suspension, power loss before successful save, or
 arbitrary filesystem stalls. Existing generation remains untouched.
 

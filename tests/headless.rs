@@ -2135,6 +2135,15 @@ async fn cli_repeated_close_without_secondary_keeps_primary_silent_of_secondary(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blocked_stdout_stop_and_eof_retire_active_socket_before_drain() {
+    blocked_stdout_case(false).await;
+}
+
+#[tokio::test]
+async fn checkpoint_blocked_stdout_preserves_drain_error_and_cleanup() {
+    blocked_stdout_case(true).await;
+}
+
+async fn blocked_stdout_case(checkpoint: bool) {
     use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
     use std::io::Write;
     for stop in [true, false] {
@@ -2147,8 +2156,14 @@ async fn blocked_stdout_stop_and_eof_retire_active_socket_before_drain() {
             fcntl_setfl(&filler, flags | OFlags::NONBLOCK).unwrap();
         }
         let inherited = fcntl_getfl(&filler).unwrap();
+        let directory = CheckpointDir::new();
+        let path = directory.0.join("pressure");
+        let mut options = args(&cache, &[url], 30000);
+        if checkpoint {
+            options.extend(["--checkpoint-out".into(), path.to_str().unwrap().into()]);
+        }
         let mut child = Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
-            .args(args(&cache, &[url], 30000))
+            .args(options)
             .stdin(Stdio::piped())
             .stdout(Stdio::from(write))
             .stderr(Stdio::piped())
@@ -2242,6 +2257,17 @@ async fn blocked_stdout_stop_and_eof_retire_active_socket_before_drain() {
         })
         .await
         .expect("socket retired before drain");
+        if checkpoint {
+            eprintln!(
+                "checkpoint pressure stop={stop} published={}",
+                path.exists()
+            );
+            if path.exists() {
+                let store = applecider::store::EventStore::load_checkpoint(&path, 16 * 1024 * 1024)
+                    .unwrap();
+                assert!(store.is_empty());
+            }
+        }
         drop(filler);
         let mut tail = String::new();
         timeout(
@@ -3156,12 +3182,39 @@ async fn checkpoint_invalid_input_refuses_before_contact_and_save_failure_has_no
             .await
             .is_err()
     );
-    let original = std::fs::read(&saved).unwrap();
-    let mut options = args(&cache, &[url], 1000);
+    // Existing destinations are refused before any contact.
+    let mut options = args(&cache, std::slice::from_ref(&url), 1000);
     options.extend(["--checkpoint-out".into(), saved.to_str().unwrap().into()]);
+    let output = timeout(
+        Duration::from_secs(3),
+        Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+            .args(&options)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(
+        timeout(Duration::from_millis(50), socket.accept())
+            .await
+            .is_err()
+    );
+    // Atomic SDK no-clobber remains authoritative against a conflict AFTER admission.
+    let conflict = dir.0.join("late-conflict");
+    let peer = tokio::spawn(relay(socket, "eose", false));
+    let mut options = args(&cache, &[url], 1000);
+    options.extend(["--checkpoint-out".into(), conflict.to_str().unwrap().into()]);
     let mut app = App::start(&options);
-    assert_eq!(app.next().await["type"], "snapshot");
-    // EOF while connection admission is pending still retires it before save fails.
+    loop {
+        let row = app.next().await;
+        if row["type"] == "live" && row["end"] == "eose" {
+            break;
+        }
+    }
+    let original = b"external generation after admission";
+    std::fs::write(&conflict, original).unwrap();
     app.input.take();
     let mut stdout = Vec::new();
     timeout(
@@ -3183,7 +3236,11 @@ async fn checkpoint_invalid_input_refuses_before_contact_and_save_failure_has_no
             .windows(b"\"stopped\"".len())
             .any(|w| w == b"\"stopped\"")
     );
-    assert_eq!(std::fs::read(saved).unwrap(), original);
+    assert_eq!(std::fs::read(conflict).unwrap(), original);
+    timeout(Duration::from_secs(3), peer)
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[test]
@@ -3220,12 +3277,21 @@ fn checkpoint_loader_preserves_hidden_profile_rank_and_private_bounds() {
             .profile_changed
     );
     original.save_checkpoint(&path, 16 * 1024 * 1024).unwrap();
+    let mut image: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    image["capacity"] = json!(65537);
+    std::fs::write(&path, serde_json::to_vec(&image).unwrap()).unwrap();
     let cache = Cache::new("");
     let mut options = args(&cache, &["ws://127.0.0.1:12345".into()], 100);
     options[0] = "--checkpoint-in".into();
     options[1] = path.to_str().unwrap().into();
     let mut restored = load_cache(&Config::parse(options.clone()).unwrap()).unwrap();
     assert_eq!(restored.revision(), original.revision());
+    let reexport = dir.0.join("bounded");
+    restored
+        .save_checkpoint(&reexport, 16 * 1024 * 1024)
+        .unwrap();
+    let image: Value = serde_json::from_slice(&std::fs::read(reexport).unwrap()).unwrap();
+    assert_eq!(image["capacity"], 65536);
     assert_eq!(
         restored
             .profile(&bob.public_key().to_hex())
@@ -3292,4 +3358,44 @@ async fn checkpoint_stop_before_admission_saves_without_contact() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn checkpoint_output_preflight_refuses_existing_nonprivate_and_directory_spellings() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = CheckpointDir::new();
+    let cache = Cache::new(NOTE);
+    let existing = dir.0.join("existing");
+    std::fs::write(&existing, b"keep").unwrap();
+    let public = dir.0.join("public");
+    std::fs::create_dir(&public).unwrap();
+    std::fs::set_permissions(&public, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (socket, url) = listener().await;
+    for path in [
+        existing.to_string_lossy().into_owned(),
+        format!("{}/next/", dir.0.display()),
+        format!("{}/next/.", dir.0.display()),
+        public.join("fresh").to_string_lossy().into_owned(),
+    ] {
+        let mut options = args(&cache, std::slice::from_ref(&url), 1000);
+        options.extend(["--checkpoint-out".into(), path]);
+        let output = timeout(
+            Duration::from_secs(3),
+            Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+                .args(options)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(
+            timeout(Duration::from_millis(50), socket.accept())
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(std::fs::read(existing).unwrap(), b"keep");
 }
