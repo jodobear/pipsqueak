@@ -113,7 +113,9 @@ Stdout: flushed JSONL. First record always cache snapshot, before networking:
 {"type":"snapshot","phase":"cache","ids":[]}
 ```
 
-Changed feed IDs produce `snapshot` records with phase `live`. One selected
+Changed feed IDs produce `snapshot` records with phase `live`. Pipe delivery
+adds optional [output-gap metadata](docs/resilience.md#observable-pipe-coalescing)
+when a pending producer snapshot was replaced. One selected
 author, kind 1, newest 50 retained events; SDK orders descending timestamp,
 ascending ID for ties. IDs unique. Without secondary view, cache events from other authors verified,
 then excluded. No cache rewriting.

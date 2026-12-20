@@ -31,7 +31,7 @@ fn stdout_error(error: impl std::fmt::Display) -> String {
 
 #[derive(Default)]
 struct State {
-    rows: VecDeque<(Option<String>, Vec<u8>)>,
+    rows: VecDeque<(Option<String>, Vec<u8>, u64)>,
     bytes: usize,
     error: Option<String>,
     deadline: Option<Instant>,
@@ -210,7 +210,7 @@ struct Queued {
     shared: Shared,
 }
 impl Output for Queued {
-    fn emit(&mut self, value: Value) -> Result<()> {
+    fn emit(&mut self, mut value: Value) -> Result<()> {
         let key = if value["phase"] == "live"
             && matches!(
                 value["type"].as_str(),
@@ -220,17 +220,38 @@ impl Output for Queued {
         } else {
             None
         };
-        let (budget, replaced_index) = {
+        let (budget, replaced_index, prior_replacements) = {
             let state = self.shared.state.borrow();
             let index = key.as_ref().and_then(|key| {
                 state
                     .rows
                     .iter()
-                    .rposition(|(k, _)| k.as_ref() == Some(key))
+                    .rposition(|(k, _, _)| k.as_ref() == Some(key))
             });
             let replaced = index.map_or(0, |index| state.rows[index].1.len());
-            (BUFFER_BYTES - state.bytes + replaced, index)
+            (
+                BUFFER_BYTES - state.bytes + replaced,
+                index,
+                index.map(|i| state.rows[i].2),
+            )
         };
+        let replacements = match prior_replacements {
+            Some(prior) => match prior.checked_add(1) {
+                Some(count) => count,
+                None => {
+                    self.shared.fail("snapshot replacement count overflow");
+                    return Err("stdout: snapshot replacement count overflow".into());
+                }
+            },
+            None => 0,
+        };
+        if replacements > 0 {
+            value["output_gap"] = serde_json::json!({
+                "replaced_snapshots": replacements,
+                "recovery": "latest_view_only",
+                "coverage": "unresolved"
+            });
+        }
         let rows = match records(value, budget) {
             Ok(rows) => rows,
             Err(error) => {
@@ -239,25 +260,25 @@ impl Output for Queued {
             }
         };
         let bytes: usize = rows.iter().map(Vec::len).sum();
+        if bytes > budget {
+            self.shared
+                .fail("output queue exceeds 1048576 bytes; required status cannot be retained");
+            return Err("stdout: output queue full".into());
+        }
         let mut state = self.shared.state.borrow_mut();
         if let Some(error) = &state.error {
             return Err(error.clone().into());
         }
         // Value encoding cannot reenter this queue; no await occurs before reuse.
         if let Some(index) = replaced_index {
-            let (_, old) = state.rows.remove(index).expect("located snapshot");
+            let (_, old, _) = state.rows.remove(index).expect("located snapshot");
             state.bytes -= old.len();
         }
-        if state.bytes + bytes > BUFFER_BYTES {
-            drop(state);
-            self.shared
-                .fail("output queue exceeds 1048576 bytes; required status cannot be retained");
-            return Err("stdout: output queue full".into());
-        }
+        debug_assert!(state.bytes + bytes <= BUFFER_BYTES);
         state.bytes += bytes;
         state
             .rows
-            .extend(rows.into_iter().map(|row| (key.clone(), row)));
+            .extend(rows.into_iter().map(|row| (key.clone(), row, replacements)));
         self.shared.changed.notify_waiters();
         Ok(())
     }
@@ -475,6 +496,200 @@ mod tests {
         );
     }
     #[test]
+    fn output_gap_counts_pending_replacements_per_view_and_keeps_status_fifo() {
+        let shared = Shared::default();
+        let mut writer = queue(&shared);
+        let snapshot = |kind: &str, n: u64| serde_json::json!({"type":kind,"phase":"live","ids":[format!("{n:064x}")],"revision":n});
+        send(
+            &mut writer,
+            serde_json::json!({"type":"snapshot","phase":"cache","ids":[]}),
+        );
+        send(&mut writer, snapshot("snapshot", 1));
+        send(&mut writer, snapshot("secondary-snapshot", 1));
+        send(
+            &mut writer,
+            serde_json::json!({"type":"profile","end":"eose"}),
+        );
+        send(&mut writer, snapshot("snapshot", 2));
+        send(&mut writer, snapshot("snapshot", 3));
+        send(&mut writer, snapshot("secondary-snapshot", 2));
+        send(&mut writer, serde_json::json!({"type":"live","end":"eose"}));
+        let state = shared.state.borrow();
+        let rows: Vec<Value> = state
+            .rows
+            .iter()
+            .map(|(_, row, _)| serde_json::from_slice(row).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(
+            rows.iter()
+                .map(|v| v["type"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "snapshot",
+                "profile",
+                "snapshot",
+                "secondary-snapshot",
+                "live"
+            ]
+        );
+        assert!(
+            rows[0].get("output_gap").is_none()
+                && rows[1].get("output_gap").is_none()
+                && rows[4].get("output_gap").is_none()
+        );
+        for (row, count, id) in [(&rows[2], 2, 3), (&rows[3], 1, 2)] {
+            assert_eq!(
+                row["output_gap"],
+                serde_json::json!({"replaced_snapshots":count,"recovery":"latest_view_only","coverage":"unresolved"})
+            );
+            assert_eq!(row["ids"], serde_json::json!([format!("{id:064x}")]));
+        }
+        assert_eq!(
+            state.bytes,
+            state
+                .rows
+                .iter()
+                .map(|(_, row, _)| row.len())
+                .sum::<usize>()
+        );
+    }
+
+    #[tokio::test]
+    async fn output_gap_written_then_next_delivery_is_unmarked() {
+        let (mut reader, file) = pipe();
+        let shared = Shared::default();
+        let mut writer = queue(&shared);
+        for n in 0..3 {
+            send(
+                &mut writer,
+                serde_json::json!({"type":"snapshot","phase":"live","ids":[format!("{n:064x}")]}),
+            );
+        }
+        let write = async {
+            shared.cache_ready().await.unwrap(); // first marked row actually left queue
+            send(
+                &mut writer,
+                serde_json::json!({"type":"snapshot","phase":"live","ids":[format!("{:064x}",3)]}),
+            );
+            drop(writer);
+        };
+        let (result, ()) = tokio::join!(drain(file, shared.clone()), write);
+        result.unwrap();
+        let mut bytes = String::new();
+        reader.read_to_string(&mut bytes).unwrap();
+        let rows: Vec<Value> = bytes
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["output_gap"]["replaced_snapshots"], 2);
+        assert!(rows[1].get("output_gap").is_none());
+        assert_eq!(rows[1]["ids"], serde_json::json!([format!("{:064x}", 3)]));
+    }
+
+    #[test]
+    fn output_gap_maximum_count_and_fifty_ids_fit_and_overflow_fails_closed() {
+        let shared = Shared::default();
+        let mut writer = queue(&shared);
+        let ids: Vec<_> = (0..50).map(|n| format!("{n:064x}")).collect();
+        let value =
+            serde_json::json!({"type":"snapshot","phase":"live","ids":ids,"revision":u64::MAX});
+        send(&mut writer, value.clone());
+        shared.state.borrow_mut().rows.front_mut().unwrap().2 = u64::MAX - 1;
+        send(&mut writer, value.clone());
+        let state = shared.state.borrow();
+        let bytes = state.rows.front().unwrap().1.clone();
+        assert!(bytes.len() <= PIPE_RECORD_BYTES);
+        let row: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(row["ids"], value["ids"]);
+        assert_eq!(row["output_gap"]["replaced_snapshots"], u64::MAX);
+        let budget = state.bytes;
+        drop(state);
+        assert!(
+            writer
+                .emit(value)
+                .unwrap_err()
+                .to_string()
+                .contains("replacement count overflow")
+        );
+        let state = shared.state.borrow();
+        assert_eq!(state.bytes, budget);
+        assert_eq!(state.rows.front().unwrap().1, bytes);
+        assert!(
+            state
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("replacement count overflow")
+        );
+        drop(state);
+        assert!(writer.emit(serde_json::json!({"type":"stopped"})).is_err());
+    }
+
+    #[test]
+    fn output_gap_required_metadata_cannot_silently_exceed_full_queue() {
+        let shared = Shared::default();
+        let mut writer = queue(&shared);
+        let value = serde_json::json!({"type":"snapshot","phase":"live","ids":["old"]});
+        send(&mut writer, value.clone());
+        let overhead = serde_json::to_vec(&serde_json::json!({"type":"error","relay":""}))
+            .unwrap()
+            .len()
+            + 1;
+        while BUFFER_BYTES - shared.state.borrow().bytes >= PIPE_RECORD_BYTES {
+            send(
+                &mut writer,
+                serde_json::json!({"type":"error","relay":"x".repeat(PIPE_RECORD_BYTES-overhead)}),
+            );
+        }
+        let remaining = BUFFER_BYTES - shared.state.borrow().bytes;
+        send(
+            &mut writer,
+            serde_json::json!({"type":"error","relay":"x".repeat(remaining-overhead)}),
+        );
+        assert_eq!(shared.state.borrow().bytes, BUFFER_BYTES);
+        let old = shared.state.borrow().rows.front().unwrap().1.clone();
+        assert!(
+            writer.emit(value).is_err(),
+            "first marker needs real encoded bytes"
+        );
+        let state = shared.state.borrow();
+        assert_eq!(state.bytes, BUFFER_BYTES);
+        assert_eq!(state.rows.front().unwrap().1, old);
+        assert!(state.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn output_gap_blocked_shutdown_keeps_deadline_and_no_terminal() {
+        let (mut reader, file) = pipe();
+        let filled = fill(&file);
+        let shared = Shared::default();
+        let mut writer = queue(&shared);
+        for n in 0..3 {
+            send(
+                &mut writer,
+                serde_json::json!({"type":"snapshot","phase":"live","ids":[format!("{n:064x}")]}),
+            );
+        }
+        send(&mut writer, serde_json::json!({"type":"stopped"}));
+        drop(writer);
+        let error = drain(file, shared).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "stdout: shutdown drain timed out after 100 ms; required output incomplete"
+        );
+        let mut padding = vec![0; filled];
+        reader.read_exact(&mut padding).unwrap();
+        let mut tail = Vec::new();
+        reader.read_to_end(&mut tail).unwrap();
+        assert!(
+            tail.is_empty(),
+            "blocked marker cannot turn into partial or stopped output"
+        );
+    }
+
+    #[test]
     fn snapshots_coalesce_after_status_and_oversized_records_fail_before_enqueue() {
         let shared = Shared::default();
         let mut writer = queue(&shared);
@@ -496,7 +711,7 @@ mod tests {
             .borrow()
             .rows
             .iter()
-            .map(|(_, row)| serde_json::from_slice(row).unwrap())
+            .map(|(_, row, _)| serde_json::from_slice(row).unwrap())
             .collect();
         assert_eq!(rows[0]["type"], "profile");
         assert_eq!(rows[1]["ids"], serde_json::json!(["new"]));
@@ -522,17 +737,20 @@ mod tests {
         send(&mut writer, live.clone());
         send(&mut writer, snapshot("snapshot", "new"));
         send(&mut writer, snapshot("secondary-snapshot", "new"));
-        let expected = vec![
+        let mut expected = vec![
             profile,
             live,
             snapshot("snapshot", "new"),
             snapshot("secondary-snapshot", "new"),
         ];
+        for value in &mut expected[2..] {
+            value["output_gap"] = serde_json::json!({"replaced_snapshots":1,"recovery":"latest_view_only","coverage":"unresolved"});
+        }
         let state = shared.state.borrow();
         let actual: Vec<Value> = state
             .rows
             .iter()
-            .map(|(_, row)| serde_json::from_slice(row).unwrap())
+            .map(|(_, row, _)| serde_json::from_slice(row).unwrap())
             .collect();
         assert_eq!(actual, expected);
         assert_eq!(
@@ -547,6 +765,8 @@ mod tests {
         let shared = Shared::default();
         let mut writer = queue(&shared);
         send(&mut writer, snapshot("snapshot", "old"));
+        send(&mut writer, snapshot("snapshot", "old")); // marker already budgeted
+
         let overhead = serde_json::to_vec(&serde_json::json!({"type":"error","relay":""}))
             .unwrap()
             .len()
@@ -672,7 +892,7 @@ mod tests {
             state
                 .rows
                 .iter()
-                .all(|(_, row)| row.len() == PIPE_RECORD_BYTES && row.last() == Some(&b'\n'))
+                .all(|(_, row, _)| row.len() == PIPE_RECORD_BYTES && row.last() == Some(&b'\n'))
         );
     }
 
@@ -716,6 +936,10 @@ mod tests {
                 .collect();
             assert_eq!(rows.len(), 2);
             assert_eq!(rows[0]["ids"], serde_json::json!(["999"]));
+            assert_eq!(
+                rows[0]["output_gap"],
+                serde_json::json!({"replaced_snapshots":999,"recovery":"latest_view_only","coverage":"unresolved"})
+            );
             assert_eq!(rows[1]["type"], "stopped");
         };
         let (result, ()) = tokio::join!(drain, read);

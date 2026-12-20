@@ -803,14 +803,33 @@
     },
     "filter": {
       "type": "object"
+    },
+    "outputGap": {
+      "type": "object",
+      "required": [
+        "replaced_snapshots",
+        "recovery",
+        "coverage"
+      ],
+      "properties": {
+        "replaced_snapshots": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "recovery": {
+          "const": "latest_view_only"
+        },
+        "coverage": {
+          "const": "unresolved"
+        }
+      },
+      "additionalProperties": true
     }
   },
   "properties": {
-    "detail_omitted": {
-      "const": true
-    },
-    "detail_bytes": {
-      "$ref": "#/$defs/count"
+    "output_gap": {
+      "$ref": "#/$defs/outputGap"
     }
   },
   "dependentRequired": {
@@ -821,5 +840,24 @@
     "detail_bytes": [
       "detail_omitted"
     ]
+  },
+  "dependentSchemas": {
+    "output_gap": {
+      "required": [
+        "type",
+        "phase"
+      ],
+      "properties": {
+        "type": {
+          "enum": [
+            "snapshot",
+            "secondary-snapshot"
+          ]
+        },
+        "phase": {
+          "const": "live"
+        }
+      }
+    }
   }
 }
