@@ -166,13 +166,14 @@ trial establishes functional interaction and cleanup, not visual acceptance.
 ## Release display latency
 
 Two 12-process campaigns used unchanged app `ab1f5202c32acd2d452238b1ca9bef5c697ab26a`
-and its locked SDK pin. These measure signed-note offer to completed PTY-frame
-receipt, not physical display. [All 24 samples](tui-display/samples.csv) retain
-individual delays, stop times, idle CPU ticks and context switches.
+and its locked SDK pin. Only the corrected after-read campaign measures signed-note offer to completed
+PTY-frame receipt. Initial timestamps precede the final read. Neither measures
+physical display. [All 24 samples](tui-display/samples.csv) retain
+individual delays, q-to-observed-cleanup times, idle CPU ticks and context switches.
 
-| Campaign | Timestamp | Offer-to-frame min / median / max ms | Quit-to-exit range ms |
+| Campaign | Timestamp | Offer-to-observation min / median / max ms | q-to-observed-cleanup range ms |
 |---|---|---:|---:|
-| Initial | Before final read | 0.776 / 3.778 / 29.786 | 5.292–14.018 |
+| Initial | Just before final read | 0.776 / 3.778 / 29.786 | 5.292–14.018 |
 | Reversed repeat | After final read, before parsing | 0.649 / 2.666 / 7.877 | 5.296–7.052 |
 
 ![Signed-note offer to complete PTY-frame receipt](tui-display/latency.png)
@@ -180,7 +181,8 @@ individual delays, stop times, idle CPU ticks and context switches.
 `Projection` already wakes `interact` through `Notify`. The 50 ms tick checks
 resize and standalone Escape. These observations do not identify tick-bound
 live-note latency or justify a scheduling change. First-campaign timestamps
-preceded the read; keep their spread separately rather than combine distributions
+were sampled just before the final read and do not timestamp completed receipt.
+Keep their spread separately rather than combine distributions
 or infer an improvement. Shared-host scheduling and observer overhead remain.
 Neither campaign changes runtime, polling, output policy, limits or deadlines.
 
@@ -209,8 +211,12 @@ retirement, restored termios and terminal modes.
 Each run recorded 40 voluntary context switches across two seconds, consistent
 with existing 20 Hz resize checks. CPU used 0–1 ticks at 100 ticks/second;
 involuntary switches ranged 22–80. These are leader-thread `/proc` counters,
-not whole-process CPU/wakeup totals. Both campaigns ran without local builds;
-independent Python controls ran on CPUs 9–11 during part of collection.
+not whole-process CPU/wakeup totals. Concurrent SDK builds on other CPUs
+overlapped both campaigns; independent Python controls also ran on CPUs 9–11
+during part of collection. These were shared-host measurements, not quiet-host
+measurements. The q metric ends after observed process cleanup/finish, including
+the driver's 5 ms exit polling, termios checks and socket-readiness checks; it
+is not a kernel process-exit timestamp.
 
 Withholding EVENT failed the observer deadline and reaped its child. All 24
 positive frame hashes and raw signed metadata passed independent post-audit.
