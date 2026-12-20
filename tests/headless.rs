@@ -3399,3 +3399,29 @@ async fn checkpoint_output_preflight_refuses_existing_nonprivate_and_directory_s
     }
     assert_eq!(std::fs::read(existing).unwrap(), b"keep");
 }
+
+#[tokio::test]
+async fn checkpoint_save_rechecks_parent_after_startup_preflight() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = CheckpointDir::new();
+    let saved = dir.0.join("changed-parent");
+    let cache = Cache::new(NOTE);
+    let (socket, url) = listener().await;
+    let mut options = args(&cache, &[url], 1000);
+    options.extend(["--checkpoint-out".into(), saved.to_str().unwrap().into()]);
+    let config = Config::parse(options).unwrap();
+    let store = load_cache(&config).unwrap();
+    std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut output = Vec::new();
+    let error = applecider_timeline::run(config, store, &mut output, async { Ok(()) })
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("trusted private parent"));
+    assert!(!saved.exists());
+    assert!(!String::from_utf8(output).unwrap().contains("stopped"));
+    assert!(
+        timeout(Duration::from_millis(50), socket.accept())
+            .await
+            .is_err()
+    );
+}
