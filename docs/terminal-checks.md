@@ -128,6 +128,15 @@ real same-group descendants, using pidfds to observe descendant death safely.
 
 ## Ghostty capture
 
+`dev/check-hierarchy` also compares every visible row at 120×28 after explicit
+profile and live EOSE barriers, including blank rows, typed status and selected
+reverse style. Its 13×8 comparison fixes the signed root's wrapping, unresolved
+warning and selection separately. These comparisons supplement the existing
+thread, resize, stale-callback and cleanup assertions. They are not pixel tests.
+Run `python3 -B dev/test-layout.py` and `python3 -O -B dev/test-layout.py` for
+checker controls covering stale rows, reordered content, missing selection style,
+wrong dimensions and a lost narrow warning.
+
 ![Cached synthetic notes in Ghostty](ghostty-cache.png)
 
 Original capture at app commit

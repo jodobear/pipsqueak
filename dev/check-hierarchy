@@ -7,6 +7,7 @@ import struct
 from pathlib import Path
 from thread_acceptance import ThreadCase, load_bundle
 from terminal_vt import require
+from layout_oracle import narrow_root, verified_feed
 
 
 async def identity(command, out, bundle, cache):
@@ -23,6 +24,13 @@ async def identity(command, out, bundle, cache):
         require('by ' + root['pubkey'][:12] in metadata, 'author hierarchy missing')
         require('unix ' + str(root['created_at']) in metadata, 'time meaning missing')
         require(case.tty.screen.row_text(case.tty.screen.grid[-2]).startswith('Status: '), 'status footer missing')
+        # Two ordered remote outcomes establish the exact final status before
+        # comparing every visible row, including blank space and selection style.
+        await case.relay.deliver('profile', 'EOSE')
+        await case.wait(lambda: 'Status: profile eose' in case.tty.screen.text(), 'profile status barrier')
+        await case.relay.deliver('feed', 'EOSE')
+        await case.wait(lambda: 'Status: live eose' in case.tty.screen.text(), 'live status barrier')
+        verified_feed(case.tty.screen, root, case.relay.url)
         await case.relay.deliver('feed', 'EVENT', newest)
         await case.wait(lambda: newest['content'] in case.tty.screen.text(), 'new feed content')
         require(selected(root), 'arrival moved selected identity')
@@ -74,6 +82,8 @@ async def narrow(command, out, bundle, cache):
             prefix = 'coverage unresolved' if columns >= 20 else ('! unresolved' if columns >= 13 else '!')
             await case.wait(lambda: len(case.tty.raw) > previous and case.tty.screen.drawn_after_resize and any(line.startswith(prefix) for line in case.tty.screen.text().splitlines()), 'visible unresolved marker at ' + str(columns))
             require(any(line.startswith('>') for line in case.tty.screen.text().splitlines()), 'selected marker lost or confused with warning')
+            if columns == 13:
+                narrow_root(case.tty.screen, bundle['root'])
         case.tty.resize(1, 13)
         await case.wait(lambda: case.tty.screen.drawn_after_resize and case.tty.screen.text().startswith('! unresolved'), 'one-row warning priority')
         await case.finish()
