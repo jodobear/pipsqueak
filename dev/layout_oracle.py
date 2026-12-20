@@ -2,6 +2,19 @@
 from terminal_vt import require
 
 
+def last_row_ready(screen):
+    footer = 'j/k ↑/↓ move · Enter replies · Esc feed · g newest · q quit'
+    return screen.row_text(screen.grid[-1]).rstrip() == footer[:screen.cols - 1].rstrip()
+
+
+def status_ready(screen, status):
+    return last_row_ready(screen) and ('Status: ' + status) in screen.text()
+
+
+def warning_ready(screen, prefix):
+    return last_row_ready(screen) and any(line.startswith(prefix) for line in screen.text().splitlines())
+
+
 def feed_rows(event, relay):
     return [
         'Applecider / verified feed',

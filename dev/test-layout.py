@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Challenge the complete-row checker without launching an application."""
 import unittest
-from layout_oracle import narrow_root, verified_feed
+from layout_oracle import narrow_root, verified_feed, status_ready, warning_ready
 from terminal_vt import Cell, Failure, Screen
 
 
@@ -45,7 +45,10 @@ class LayoutTests(unittest.TestCase):
         with self.assertRaises(Failure): self.check(screen)
 
     def test_wrong_dimensions(self):
-        with self.assertRaises(Failure): self.check(Screen(8, 13))
+        screen = self.screen()
+        screen.cols = 121
+        for row in screen.grid: row.append(Cell())
+        with self.assertRaises(Failure): self.check(screen)
 
     def narrow(self):
         screen = Screen(8, 13)
@@ -66,6 +69,35 @@ class LayoutTests(unittest.TestCase):
         screen = self.narrow()
         screen.grid[5][0] = Cell('>')
         with self.assertRaises(Failure): self.check_narrow(screen)
+
+    def test_narrow_missing_reverse_style(self):
+        screen = self.narrow()
+        screen.grid[2][0] = Cell('>')
+        with self.assertRaises(Failure): self.check_narrow(screen)
+
+    def split_frame(self, source, marker, ready, check):
+        raw = b'\x1b[H\x1b[2J'
+        for index, row in enumerate(source.grid):
+            style = '\x1b[7m' if index == 2 else ''
+            raw += (f'\x1b[{index + 1};1H' + style + source.row_text(row).rstrip() + '\x1b[0m').encode()
+        split = raw.index(marker) + len(marker)
+        screen = Screen(source.rows, source.cols)
+        screen.feed(raw[:split])
+        self.assertFalse(ready(screen), 'prefix must not admit a partial frame')
+        footer = raw.rindex(f'\x1b[{source.rows};1H'.encode())
+        screen.feed(raw[split:footer + 8])
+        self.assertFalse(ready(screen), 'partial final row must still wait')
+        screen.feed(raw[footer + 8:])
+        self.assertTrue(ready(screen))
+        check(screen)
+
+    def test_split_after_live_status_waits_for_final_row(self):
+        self.split_frame(self.screen(), b'Status: live eose',
+                         lambda s: status_ready(s, 'live eose'), self.check)
+
+    def test_split_after_narrow_warning_waits_for_final_row(self):
+        self.split_frame(self.narrow(), b'! unresolved',
+                         lambda s: warning_ready(s, '! unresolved'), self.check_narrow)
 
 
 if __name__ == '__main__':

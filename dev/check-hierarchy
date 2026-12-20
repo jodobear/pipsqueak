@@ -7,7 +7,7 @@ import struct
 from pathlib import Path
 from thread_acceptance import ThreadCase, load_bundle
 from terminal_vt import require
-from layout_oracle import narrow_root, verified_feed
+from layout_oracle import narrow_root, verified_feed, status_ready, warning_ready
 
 
 async def identity(command, out, bundle, cache):
@@ -24,18 +24,20 @@ async def identity(command, out, bundle, cache):
         require('by ' + root['pubkey'][:12] in metadata, 'author hierarchy missing')
         require('unix ' + str(root['created_at']) in metadata, 'time meaning missing')
         require(case.tty.screen.row_text(case.tty.screen.grid[-2]).startswith('Status: '), 'status footer missing')
-        # Two ordered remote outcomes establish the exact final status before
-        # comparing every visible row, including blank space and selection style.
-        await case.relay.deliver('profile', 'EOSE')
-        await case.wait(lambda: 'Status: profile eose' in case.tty.screen.text(), 'profile status barrier')
-        await case.relay.deliver('feed', 'EOSE')
-        await case.wait(lambda: 'Status: live eose' in case.tty.screen.text(), 'live status barrier')
-        verified_feed(case.tty.screen, root, case.relay.url)
         await case.relay.deliver('feed', 'EVENT', newest)
         await case.wait(lambda: newest['content'] in case.tty.screen.text(), 'new feed content')
         require(selected(root), 'arrival moved selected identity')
         case.tty.send(b'g')
         await case.wait(lambda: selected(newest), 'explicit newest identity')
+        await case.finish()
+    # Separate process preserves the original pre-EOSE arrival witness above.
+    async with ThreadCase(command, out.with_name(out.name + '-layout'), cache, bundle) as case:
+        await case.ready([root['content']])
+        await case.relay.deliver('profile', 'EOSE')
+        await case.wait(lambda: status_ready(case.tty.screen, 'profile eose'), 'complete profile frame')
+        await case.relay.deliver('feed', 'EOSE')
+        await case.wait(lambda: status_ready(case.tty.screen, 'live eose'), 'complete live frame')
+        verified_feed(case.tty.screen, root, case.relay.url)
         await case.finish()
 
 
@@ -80,7 +82,7 @@ async def narrow(command, out, bundle, cache):
             previous = len(case.tty.raw)
             case.tty.resize(8, columns)
             prefix = 'coverage unresolved' if columns >= 20 else ('! unresolved' if columns >= 13 else '!')
-            await case.wait(lambda: len(case.tty.raw) > previous and case.tty.screen.drawn_after_resize and any(line.startswith(prefix) for line in case.tty.screen.text().splitlines()), 'visible unresolved marker at ' + str(columns))
+            await case.wait(lambda: len(case.tty.raw) > previous and case.tty.screen.drawn_after_resize and warning_ready(case.tty.screen, prefix), 'complete unresolved frame at ' + str(columns))
             require(any(line.startswith('>') for line in case.tty.screen.text().splitlines()), 'selected marker lost or confused with warning')
             if columns == 13:
                 narrow_root(case.tty.screen, bundle['root'])
