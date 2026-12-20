@@ -82,3 +82,35 @@ reader-sample gap over 100 ms; the controller rejected and reaped it. A later
 when the global peak changed. Final acceptance uses a fresh campaign, separate
 stall evidence, and the in-pause backlog receipt. No raw campaign was rerun for
 this documentation change.
+
+## Post-resume visibility
+
+A separate per-ID analysis of the same final campaign measures first eligible
+ID visibility from relay offer to parsed adapter snapshot. No new campaign or
+build. Across five dense FIFO trials, all 383 eligible IDs per run appeared.
+The 80–81 pre-resume offers still unseen at resume completed visibility within
+8.978–14.501 ms after resume. This is pending-ID recovery, not the final scheduled
+foreground snapshot, which arrived 2,006.793–2,012.373 ms after resume as offers
+continued.
+
+| Dense pair | Baseline omitted | Baseline observed pending max ms | FIFO omitted | FIFO pending max ms |
+|---|---:|---:|---:|---:|
+| 512 / 1 | 15 | 3.164 | 0 | 12.248 |
+| 512 / 2 | 15 | 2.525 | 0 | 14.501 |
+| 8,192 / 1 | 15 | 4.057 | 0 | 8.989 |
+| 8,192 / 2 | 13 | 2.394 | 0 | 9.012 |
+| 65,536 / 1 | 15 | 2.311 | 0 | 8.978 |
+
+Pending means offered before resume and unseen at resume. Debt is observed time
+minus resume for those IDs. Baseline's shorter observed-only times exclude its
+13–15 missing IDs per run and cannot establish complete recovery. All 73 omitted
+IDs were offered during blackout. No snapshots were read during measured
+1,000.135–1,000.857 ms blackouts. Dense FIFO still had 68–80 IDs later than 200 ms;
+all original cutoff and timing exclusions remain. Earlier rejected pilots above
+remain rejected. No release ratios or product CLI/physical-display claims.
+
+Sparse trials had 48 eligible IDs, zero omissions and ten late IDs per run;
+pending-ID maxima were 4.774–12.995 ms. One prompt-reader FIFO control exposed
+all 383 IDs with zero late/omitted, p95 0.611 ms; one control cannot establish a
+comparative latency promise. These clocks do not separate transport, verification,
+store commit, SDK observation, enqueue, pipe write or parsing costs.
