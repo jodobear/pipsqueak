@@ -39,7 +39,9 @@ const STORE_EVENTS: usize = 65_536;
 #[derive(Debug)]
 pub struct Config {
     tui: bool,
-    cache: PathBuf,
+    cache: Option<PathBuf>,
+    checkpoint_in: Option<PathBuf>,
+    checkpoint_out: Option<PathBuf>,
     author: String,
     relays: Vec<String>,
     timeout: Duration,
@@ -54,6 +56,7 @@ impl Config {
         let mut tui = false;
         let (mut cache, mut author, mut timeout) = (None, None, None);
         let (mut secondary, mut reconnect_attempts) = (None, None);
+        let (mut checkpoint_in, mut checkpoint_out) = (None, None);
         let mut relays = Vec::new();
         let mut history_options = std::collections::BTreeMap::new();
         let mut seen = HashSet::new();
@@ -70,6 +73,12 @@ impl Config {
                 .ok_or_else(|| format!("missing value for {flag}"))?;
             match flag.as_str() {
                 "--cache" if cache.is_none() => cache = Some(PathBuf::from(value)),
+                "--checkpoint-in" if checkpoint_in.is_none() => {
+                    checkpoint_in = Some(PathBuf::from(value))
+                }
+                "--checkpoint-out" if checkpoint_out.is_none() => {
+                    checkpoint_out = Some(PathBuf::from(value))
+                }
                 "--author" if author.is_none() => author = Some(value),
                 "--timeout-ms" if timeout.is_none() => {
                     let ms: u64 = value.parse()?;
@@ -124,12 +133,17 @@ impl Config {
         if tui && (history.is_some() || secondary.is_some()) {
             return Err("--tui currently excludes history and secondary-author options".into());
         }
+        if cache.is_some() == checkpoint_in.is_some() {
+            return Err("exactly one of --cache or --checkpoint-in required".into());
+        }
         Ok(Self {
             tui,
             secondary,
             reconnect_attempts: reconnect_attempts.unwrap_or(0),
             history,
-            cache: cache.ok_or("--cache required")?,
+            cache,
+            checkpoint_in,
+            checkpoint_out,
             author,
             relays,
             timeout: timeout.ok_or("--timeout-ms required")?,
@@ -201,9 +215,36 @@ fn now() -> u64 {
         .as_secs()
 }
 
+// Checkpoint metadata is trusted state, unlike untrusted signed cache rows.
+// Callers must own and trust the entire path, including its ancestors.
+fn private_checkpoint_parent(path: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let absolute = std::path::absolute(path)?;
+    let parent = absolute
+        .parent()
+        .ok_or("checkpoint needs a parent directory")?;
+    let metadata = std::fs::metadata(parent)?;
+    if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
+        return Err("checkpoint requires a trusted private parent directory".into());
+    }
+    Ok(())
+}
+
+fn save_checkpoint(path: Option<&PathBuf>, store: &EventStore) -> Result<()> {
+    if let Some(path) = path {
+        private_checkpoint_parent(path)?;
+        store.save_checkpoint(path, MAX_CACHE_BYTES as usize)?;
+    }
+    Ok(())
+}
+
 /// Validate every cache row before starting either driver. Import through SDK verification.
 pub fn load_cache(config: &Config) -> Result<EventStore> {
-    let file = File::open(&config.cache)?;
+    if let Some(path) = &config.checkpoint_in {
+        private_checkpoint_parent(path)?;
+        return Ok(EventStore::load_checkpoint(path, MAX_CACHE_BYTES as usize)?);
+    }
+    let file = File::open(config.cache.as_ref().ok_or("--cache required")?)?;
     if file.metadata()?.len() > MAX_CACHE_BYTES {
         return Err("cache exceeds 16 MiB".into());
     }
@@ -367,7 +408,7 @@ async fn run_inner(
     loop {
         tokio::select! {
             biased;
-            result = &mut stop => { result?; return emit(out, json!({"type":"stopped"})); }
+            result = &mut stop => { result?; save_checkpoint(config.checkpoint_out.as_ref(), &store)?; return emit(out, json!({"type":"stopped"})); }
             result = &mut cache_ready => { result?; break; }
             command = async { thread_commands.as_mut().unwrap().recv().await }, if thread_commands.is_some() => {
                 match command {
@@ -593,9 +634,10 @@ async fn run_inner(
     outcome?;
     history_stopped?;
     history_cleanup?;
-    stopped?;
+    let store = stopped?;
     drained??;
     cleanup?;
+    save_checkpoint(config.checkpoint_out.as_ref(), &store)?;
     emit(out, json!({"type":"stopped"}))
 }
 
