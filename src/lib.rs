@@ -232,13 +232,21 @@ fn private_checkpoint_parent(path: &std::path::Path) -> Result<()> {
 
 async fn save_checkpoint(path: Option<PathBuf>, store: EventStore) -> Result<()> {
     if let Some(path) = path {
-        tokio::task::spawn_blocking(move || store.save_checkpoint(&path, MAX_CACHE_BYTES as usize))
-            .await??;
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            private_checkpoint_parent(&path)?;
+            store.save_checkpoint(&path, MAX_CACHE_BYTES as usize)?;
+            Ok(())
+        })
+        .await??;
     }
     Ok(())
 }
 
 /// Load verified JSONL or a bounded trusted checkpoint before starting either driver.
+/// Also validates checkpoint destinations. With checkpoint options, callers must
+/// use `Config::parse`, then `load_cache(&config)`, then a `run*` entry point.
+/// Supplying an unrelated store bypasses startup validation and is unsupported
+/// for checkpoint configurations. Save rechecks the private parent as well.
 pub fn load_cache(config: &Config) -> Result<EventStore> {
     if let Some(path) = &config.checkpoint_out {
         use std::os::unix::ffi::OsStrExt;

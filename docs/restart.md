@@ -8,6 +8,12 @@ applecider-timeline --checkpoint-in state-1 --checkpoint-out state-2 \
   --author AUTHOR_HEX --relay ws://127.0.0.1:8080 --timeout-ms 2000
 ```
 
+Public Rust call order is `Config::parse`, then `load_cache(&config)`, then
+`run`, `run_with_commands`, `run_stdout` or `run_tui` with that config/store.
+`load_cache` owns startup bounds and destination preflight. Checkpoint configs
+with an independently injected store bypass that validation and are unsupported.
+Save rechecks the private parent; SDK publication remains authoritative.
+
 Use `--cache notes.jsonl --checkpoint-out state-1` for the first generation.
 Add `--tui` for terminal use. Each output must be a fresh filename. Provision
 its parent directory privately, mode 0700, and trust its owner and every path
