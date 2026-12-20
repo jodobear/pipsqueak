@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.100"
 
 [dependencies]
-applecider = { git = "https://github.com/jodobear/rustic-applesauce", rev = "14ffd5a2914819bee6f6ebe7f2ca06b2b2379b2c" }
+applecider = { git = "https://github.com/jodobear/rustic-applesauce", rev = "689a23e22bfd87169c2205d9ea8a6159b9493c8e" }
 futures = "0.3"
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "io-util", "signal"] }
