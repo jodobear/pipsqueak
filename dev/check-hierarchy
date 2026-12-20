@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Independent actual-PTY identity, direct-thread and narrow-warning acceptance."""
+import argparse
+import asyncio
+import json
+import struct
+from pathlib import Path
+from thread_acceptance import ThreadCase, load_bundle
+from terminal_vt import require
+
+
+async def identity(command, out, bundle, cache):
+    root, newest = bundle['root'], bundle['unrelated']
+    async with ThreadCase(command, out, cache, bundle) as case:
+        await case.ready([root['content']])
+        def selected(event):
+            return 'selected ' + event['id'][:12] in case.tty.screen.row_text(case.tty.screen.grid[1])
+        require(selected(root), 'selected event identity missing')
+        text = case.tty.screen.text()
+        row, _ = case.tty.screen.token(root['content'])
+        require(row > 1, 'content lacks metadata/header separation')
+        metadata = case.tty.screen.row_text(case.tty.screen.grid[row - 1])
+        require('by ' + root['pubkey'][:12] in metadata, 'author hierarchy missing')
+        require('unix ' + str(root['created_at']) in metadata, 'time meaning missing')
+        require(case.tty.screen.row_text(case.tty.screen.grid[-2]).startswith('Status: '), 'status footer missing')
+        await case.relay.deliver('feed', 'EVENT', newest)
+        await case.wait(lambda: newest['content'] in case.tty.screen.text(), 'new feed content')
+        require(selected(root), 'arrival moved selected identity')
+        case.tty.send(b'g')
+        await case.wait(lambda: selected(newest), 'explicit newest identity')
+        await case.finish()
+
+
+async def thread(command, out, bundle, cache):
+    root, reply = bundle['root'], bundle['reply']
+    async with ThreadCase(command, out, cache, bundle) as case:
+        await case.ready([root['content']])
+        case.tty.send(b'\r')
+        await case.wait(lambda: case.relay.by_role(root['id']), 'root demand')
+        await case.relay.deliver(root['id'], 'EVENT', reply)
+        await case.wait(lambda: reply['content'] in case.tty.screen.text(), 'reply content')
+        text = case.tty.screen.text()
+        header = case.tty.screen.row_text(case.tty.screen.grid[0])
+        require('depth 1' in header and 'root ' + root['id'][:12] in header, 'direct root/depth context missing')
+        require('selected ' + root['id'][:12] in case.tty.screen.row_text(case.tty.screen.grid[1]), 'reply arrival moved root selection')
+        for key, event in [(b'j', reply), (b'k', root), (b'\x1b[B', reply), (b'\x1b[A', root), (b'j', reply)]:
+            case.tty.send(key)
+            await case.wait(lambda: 'selected ' + event['id'][:12] in case.tty.screen.row_text(case.tty.screen.grid[1]), 'thread navigation without remote update')
+        root_row, _ = case.tty.screen.token(root['content'])
+        reply_row, _ = case.tty.screen.token(reply['content'])
+        require('root depth 0' in case.tty.screen.row_text(case.tty.screen.grid[root_row - 1]), 'root hierarchy missing')
+        require('reply depth 1' in case.tty.screen.row_text(case.tty.screen.grid[reply_row - 1]), 'reply hierarchy missing')
+        require(case.tty.screen.row_text(case.tty.screen.grid[reply_row]).startswith('    '), 'reply content indentation missing')
+        count = len(case.relay.requests)
+        ident = case.relay.by_role(root['id'])[1]
+        # Close receipt supplies an input-consumption barrier after Enter on reply.
+        case.tty.send(b'\rb')
+        await case.wait(lambda: ident in case.relay.closes and 'verified feed' in case.tty.screen.text(), 'close after reply Enter')
+        require(len(case.relay.requests) == count, 'reply Enter broadened demand')
+        case.primary_open()
+        await case.relay.deliver('feed', 'EVENT', bundle['unrelated'])
+        await case.wait(lambda: bundle['unrelated']['content'] in case.tty.screen.text(), 'feed after close')
+        await case.finish()
+
+
+async def narrow(command, out, bundle, cache):
+    async with ThreadCase(command, out, cache, bundle) as case:
+        await case.ready([bundle['root']['content']])
+        await case.relay.by_role('feed')[0].frame(struct.pack('!H', 1012), opcode=8)
+        await case.wait(lambda: 'coverage unresolved' in case.tty.screen.text() and 'budget exhausted' in case.tty.screen.text(), 'unresolved outcome')
+        for columns in [13, 8, 2, 20]:
+            previous = len(case.tty.raw)
+            case.tty.resize(8, columns)
+            prefix = 'coverage unresolved' if columns >= 20 else ('! unresolved' if columns >= 13 else '!')
+            await case.wait(lambda: len(case.tty.raw) > previous and case.tty.screen.drawn_after_resize and any(line.startswith(prefix) for line in case.tty.screen.text().splitlines()), 'visible unresolved marker at ' + str(columns))
+            require(any(line.startswith('>') for line in case.tty.screen.text().splitlines()), 'selected marker lost or confused with warning')
+        case.tty.resize(1, 13)
+        await case.wait(lambda: case.tty.screen.drawn_after_resize and case.tty.screen.text().startswith('! unresolved'), 'one-row warning priority')
+        await case.finish()
+
+
+async def run(args):
+    command = args.command[1:] if args.command[:1] == ['--'] else args.command
+    require(bool(command), 'missing explicit command')
+    args.out.mkdir(parents=True, exist_ok=False)
+    bundle = load_bundle()
+    cache = args.out / 'cache.jsonl'
+    cache.write_text(json.dumps(bundle['root']) + '\n')
+    results = []
+    for name, case in [('identity', identity), ('thread-context', thread), ('narrow-warning', narrow)]:
+        try:
+            await case(command, args.out / name, bundle, cache)
+            results.append({'case': name, 'passed': True})
+        except Exception as error:
+            results.append({'case': name, 'passed': False, 'reason': str(error)})
+        (args.out / 'results.json').write_text(json.dumps(results, indent=2) + '\n')
+    print(json.dumps(results))
+    return 0 if all(row['passed'] for row in results) else 1
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('command', nargs=argparse.REMAINDER)
+    raise SystemExit(asyncio.run(run(parser.parse_args())))

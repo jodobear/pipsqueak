@@ -225,3 +225,24 @@ passed; Python terminal controls passed 94 cases in both interpreter modes.
 An earlier sandbox-only attempt could not create loopback sockets and is excluded.
 Existing stalled-frame/stop/restoration controls remain unchanged. No stalled
 reader timing or general user-latency promise follows from these draining cases.
+
+## Hierarchy and narrow coverage
+
+`python3 -B dev/check-hierarchy --out NEW_DIRECTORY -- BINARY` adds three real
+PTY cases using the existing sealed signed fixtures. Selected ID preview stays
+in the summary through live insertion and follows explicit newest navigation.
+Author/time metadata immediately precedes signed content; source status stays
+in the footer. Direct-thread title retains root identity and maximum depth 1; root metadata
+labels depth 0 and indented replies depth 1. Enter on
+a reply followed by close must not create broader demand. j/k and both arrow
+directions must repaint thread selection without remote updates. Feed progress
+continues after return. Existing thread/callback/sanitization checks remain.
+
+After actual disconnect, widths 20, 13, 8 and 2 preserve unresolved coverage.
+The full warning remains where it fits, compact `! unresolved` becomes `!` at
+very small widths, and selected `>` remains distinct. A one-row case prioritizes
+the unresolved warning. One-column display remains insufficient for the marker
+under the reserved last-column margin; quit still works. Deterministic frame
+checks also replace the feed while a thread is open, so its root breadcrumb
+cannot accidentally follow the new feed selection. These checks run in native
+CI and committed SDK replay alongside all previous cases.
