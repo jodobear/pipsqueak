@@ -39,15 +39,24 @@ Entire cache verifies before terminal setup. Cached note text reaches terminal
 before first network contact. Headless invocation and JSONL stay available
 without `--tui`.
 
-Raw alternate screen shows author prefix, Unix timestamp, note text, selected
-row, arrival count and latest source status. Default terminal colors, bold title,
+Raw alternate screen separates `by` author prefix and `unix` timestamp metadata
+from note content. The summary identifies the selected event with a 12-character
+ID preview; `Status:` labels the source-status footer. Arrival counts stay visible. Default terminal colors, bold title,
 reverse-video selection. `j`/Down moves older; `k`/Up moves newer; `g` selects
 newest feed and clears arrival count. Enter opens selected root with direct replies;
-Escape returns to feed. `t`/`b` provide alternate open/close keys. `q`, Ctrl-C or Ctrl-D quits without Enter.
+The thread title retains the opened root ID preview and maximum depth 1. Root
+metadata labels depth 0, direct replies depth 1 with indented content. Enter within
+this direct-only view does not recursively open another level. Escape returns
+to feed. `t`/`b` provide alternate open/close keys. `q`, Ctrl-C or Ctrl-D quits without Enter.
 SIGINT, SIGTERM and SIGHUP also request shutdown. Handlers register before raw
 mode entry. Resize redraws within 50 ms when output drains. Small terminals
-show size notice; quit stays available.
+show size notice; quit stays available. Unresolved coverage keeps its full
+warning where it fits. Below 20 columns, `! unresolved` contracts to a distinct
+`!` warning marker, separate from selected `>`. A one-row terminal prioritizes
+the warning. At least two columns are needed for that marker with the reserved
+last-column margin; one-column terminals still accept quit.
 
+Thread navigation repaints without waiting for relay activity.
 Selection follows event ID during live updates. If selected event leaves newest
 50, selection returns to newest retained note. Arrival count tracks newly observed
 IDs since startup or `g`; skipped intermediate revisions need not count.

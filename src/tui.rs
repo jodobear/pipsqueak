@@ -47,6 +47,7 @@ pub fn terminal_text(text: &str, limit: usize) -> String {
 struct View {
     page: Option<Timeline>,
     selected: Option<String>,
+    root_id: Option<String>,
     status: String,
     updates: usize,
     generation: u64,
@@ -88,6 +89,7 @@ impl View {
         self.thread_generation += 1;
         self.generation += 1;
         self.thread = Some(Box::new(View {
+            root_id: Some(root.as_event().id.clone()),
             status: "Loading direct replies…".into(),
             ..Default::default()
         }));
@@ -361,7 +363,11 @@ fn frame(view: &View, columns: usize, rows: usize) -> Vec<u8> {
     let mut lines: Vec<(bool, String)> = vec![(
         false,
         if feed.thread.is_some() {
-            format!("Applecider / direct replies · Feed: {} new", feed.updates)
+            format!(
+                "Applecider / direct replies · max depth 1 · root {} · Feed: {} new",
+                view.root_id.as_deref().map_or("unknown", |id| &id[..12]),
+                feed.updates
+            )
         } else {
             "Applecider / verified feed".into()
         },
@@ -371,11 +377,18 @@ fn frame(view: &View, columns: usize, rows: usize) -> Vec<u8> {
     lines.push((
         false,
         format!(
-            "{} notes  ·  {} new  ·  {}/{}",
+            "{} notes  ·  {} new  ·  {}/{}{}",
             count,
             view.updates,
             if count == 0 { 0 } else { view.index() + 1 },
-            count
+            count,
+            view.page
+                .as_ref()
+                .and_then(|page| page.events.get(view.index()))
+                .map_or_else(String::new, |event| format!(
+                    " · selected {}",
+                    &event.as_event().id[..12]
+                ))
         ),
     ));
     let body_rows = rows.saturating_sub(footer + 2);
@@ -386,20 +399,29 @@ fn frame(view: &View, columns: usize, rows: usize) -> Vec<u8> {
         for (index, event) in page.events.iter().enumerate().skip(start).take(slots) {
             let event = event.as_event();
             let selected = index == view.index();
+            let reply = view.root_id.as_ref().is_some_and(|root| root != &event.id);
+            let role = view.root_id.as_ref().map_or("", |_| {
+                if reply {
+                    " · reply depth 1"
+                } else {
+                    " · root depth 0"
+                }
+            });
             lines.push((
                 selected,
                 format!(
-                    "{} {}  ·  {}",
+                    "{} by {}  ·  unix {}{}",
                     if selected { ">" } else { " " },
                     &event.pubkey[..12],
-                    event.created_at
+                    event.created_at,
+                    role
                 ),
             ));
             let content = terminal_text(&event.content, 4096);
             let mut chars = content.chars().peekable();
             for _ in 0..2 {
-                let mut line = String::from("  ");
-                let mut width = 2;
+                let mut line = String::from(if reply { "    " } else { "  " });
+                let mut width = if reply { 4 } else { 2 };
                 while let Some(ch) = chars.peek() {
                     let next = ch.width().unwrap_or(0);
                     if width + next > columns.saturating_sub(1) {
@@ -423,14 +445,21 @@ fn frame(view: &View, columns: usize, rows: usize) -> Vec<u8> {
         lines.push((false, String::new()));
     }
     if !feed.continuity.is_empty() {
-        lines.push((false, feed.continuity.clone()));
+        lines.push((
+            false,
+            if columns >= 20 {
+                feed.continuity.clone()
+            } else {
+                "! unresolved".into()
+            },
+        ));
     }
     lines.push((
         false,
         if columns < 35 || rows < 7 {
             "Small terminal · q quit".into()
         } else {
-            view.status.clone()
+            format!("Status: {}", view.status)
         },
     ));
     lines.push((
@@ -490,28 +519,34 @@ impl Keys {
                 view.updates = 0;
                 continue;
             }
-            let view = match view.thread {
+            let in_thread = view.thread.is_some();
+            let active = match view.thread {
                 Some(ref mut thread) => thread.as_mut(),
                 None => &mut *view,
             };
+            let generation = active.generation;
             match (self.0, byte) {
                 (0, 27) => self.0 = 1,
                 (1, b'[' | b'O') => self.0 = 2,
                 (2, b'A') => {
-                    view.move_by(-1);
+                    active.move_by(-1);
                     self.0 = 0;
                 }
                 (2, b'B') => {
-                    view.move_by(1);
+                    active.move_by(1);
                     self.0 = 0;
                 }
-                (0, b'j') => view.move_by(1),
-                (0, b'k') => view.move_by(-1),
+                (0, b'j') => active.move_by(1),
+                (0, b'k') => active.move_by(-1),
                 (0, b'g') => {
-                    view.move_by(isize::MIN);
-                    view.updates = 0;
+                    active.move_by(isize::MIN);
+                    active.updates = 0;
                 }
                 _ => self.0 = 0,
+            }
+            if in_thread && active.generation != generation {
+                // The renderer tracks the outer view even while displaying a child.
+                view.generation += 1;
             }
         }
         false
@@ -837,6 +872,62 @@ mod tests {
             }
         }
         panic!("quit did not follow restored command capacity");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reply_navigation_redraws_without_network_updates() {
+        let projection = Projection::default();
+        let notes = notes();
+        {
+            let mut view = projection.view.borrow_mut();
+            view.timeline(&page(&notes[..3]));
+            view.open_thread();
+            view.thread.as_mut().unwrap().timeline(&page(&notes[..3]));
+        }
+        let expected = projection
+            .view
+            .borrow()
+            .thread
+            .as_ref()
+            .unwrap()
+            .page
+            .as_ref()
+            .unwrap()
+            .events[1]
+            .as_event()
+            .id
+            .clone();
+        let (frames, mut emitted) = tokio::sync::mpsc::unbounded_channel();
+        let (input, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let terminal = ScriptedTerminal {
+            frames,
+            writes: tokio::sync::Semaphore::new(4),
+            input: tokio::sync::Mutex::new(receiver),
+            size: (120, 28).into(),
+        };
+        let mut signals = Signals::open().unwrap();
+        let ui = interact(&terminal, &projection, &mut signals);
+        tokio::pin!(ui);
+        for _ in 0..4 {
+            assert!(futures::poll!(ui.as_mut()).is_pending());
+        }
+        assert!(emitted.try_recv().is_ok()); // modes
+        assert!(emitted.try_recv().is_ok()); // initial view
+        input.send(vec![b'j']).unwrap();
+        for _ in 0..4 {
+            assert!(futures::poll!(ui.as_mut()).is_pending());
+        }
+        tokio::time::advance(Duration::from_millis(50)).await;
+        for _ in 0..4 {
+            assert!(futures::poll!(ui.as_mut()).is_pending());
+        }
+        let frame = String::from_utf8(
+            emitted
+                .try_recv()
+                .expect("reply navigation did not paint without SDK activity"),
+        )
+        .unwrap();
+        assert!(frame.contains(&format!("selected {}", &expected[..12])));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1246,6 +1337,55 @@ mod tests {
             assert!(keys.consume(stop, &mut view));
         }
     }
+    #[test]
+    fn selected_identity_and_thread_root_survive_feed_replacement() {
+        let notes = notes();
+        let mut view = View::default();
+        view.timeline(&page(&notes[..3]));
+        let root = view.selected.clone().unwrap();
+        let feed = String::from_utf8(frame(&view, 120, 28)).unwrap();
+        assert!(feed.contains(&format!("selected {}", &root[..12])));
+        assert!(feed.contains("by ") && feed.contains("unix ") && feed.contains("Status: "));
+        view.open_thread();
+        assert_eq!(view.thread.as_ref().unwrap().root_id.as_ref(), Some(&root));
+        view.timeline(&page(&notes[3..]));
+        assert_ne!(view.selected.as_ref(), Some(&root));
+        let thread = String::from_utf8(frame(&view, 120, 28)).unwrap();
+        assert!(thread.contains(&format!("depth 1 · root {}", &root[..12])));
+        let generation = view.thread_generation;
+        view.open_thread();
+        assert_eq!(
+            view.thread_generation, generation,
+            "direct-only depth must not expand"
+        );
+    }
+
+    #[test]
+    fn narrow_coverage_warning_is_distinct_from_selection_and_has_priority() {
+        let mut view = View::default();
+        view.timeline(&page(&notes()));
+        view.continuity =
+            "coverage unresolved · budget exhausted · last source ws://127.0.0.1:1".into();
+        for (columns, warning) in [
+            (20, "coverage unresolved"),
+            (13, "! unresolved"),
+            (8, "! unres"),
+            (2, "!"),
+        ] {
+            let text = String::from_utf8(frame(&view, columns, 8)).unwrap();
+            assert!(
+                text.contains(&format!("\x1b[6;1H{warning}\x1b[0m")),
+                "{columns}: {text:?}"
+            );
+            assert!(
+                text.contains("\x1b[3;1H\x1b[7m>"),
+                "selected marker remains distinct"
+            );
+        }
+        let text = String::from_utf8(frame(&view, 13, 1)).unwrap();
+        assert!(text.starts_with("\x1b[H\x1b[2J\x1b[1;1H\x1b[1m! unresolved"));
+    }
+
     #[test]
     fn untrusted_text_and_diagnostics_escape_controls_preserve_surroundings() {
         let attack =
