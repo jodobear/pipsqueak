@@ -1228,7 +1228,7 @@ mod tests {
     }
     #[tokio::test]
     async fn early_thread_waits_for_cache_then_redraws_without_more_input() {
-        for key in [b't', b'\r', b'\n'] {
+        for key in *b"t\r\n" {
             cache_gate(false, false, b'q', Some(key)).await;
         }
     }
