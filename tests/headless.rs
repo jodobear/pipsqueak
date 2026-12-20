@@ -2384,9 +2384,41 @@ async fn cli_oversized_status_keeps_healthy_sibling_and_stops() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pipe_pressure_recovers_exact_latest_fifty_for_both_views() {
+    pipe_pressure_case(false).await;
+}
+
+#[tokio::test]
+async fn output_gap_pipe_recovery_keeps_latest_views_then_delivers_unmarked_update() {
+    pipe_pressure_case(true).await;
+}
+
+fn check_output_gap(record: &Value) {
+    if let Some(gap) = record.get("output_gap") {
+        assert_eq!(record["phase"], "live");
+        assert!(matches!(
+            record["type"].as_str(),
+            Some("snapshot" | "secondary-snapshot")
+        ));
+        assert!(
+            gap["replaced_snapshots"]
+                .as_u64()
+                .is_some_and(|count| count > 0)
+        );
+        assert_eq!(gap["recovery"], "latest_view_only");
+        assert_eq!(gap["coverage"], "unresolved");
+    }
+}
+
+async fn pipe_pressure_case(recovery: bool) {
     use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
     use std::io::Write;
-    let (primary, primary_rows) = signed_notes(120);
+    let (primary, mut primary_rows) = signed_notes(if recovery { 121 } else { 120 });
+    let followup = if recovery {
+        primary_rows.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        Some(primary_rows.remove(0)) // smallest tie ID changes the bounded page after recovery
+    } else {
+        None
+    };
     let (secondary, secondary_rows) = signed_notes(120);
     let mut expected = Vec::new();
     for rows in [&primary_rows, &secondary_rows] {
@@ -2440,6 +2472,7 @@ async fn pipe_pressure_recovers_exact_latest_fifty_for_both_views() {
         }
     }
     let mut requests = 0;
+    let mut primary_subscription = None;
     while requests < 3 {
         let message = timeout(Duration::from_secs(2), ws.next())
             .await
@@ -2458,6 +2491,7 @@ async fn pipe_pressure_recovers_exact_latest_fifty_for_both_views() {
             let rows = if request[2]["authors"] == json!([secondary]) {
                 &secondary_rows
             } else {
+                primary_subscription = Some(request[1].clone());
                 &primary_rows
             };
             for note in rows {
@@ -2478,13 +2512,46 @@ async fn pipe_pressure_recovers_exact_latest_fifty_for_both_views() {
     assert!(app.child.try_wait().unwrap().is_none());
     drop(filler);
     let mut seen = [false; 2];
+    let mut markers = Vec::new();
     while !seen.iter().all(|s| *s) {
         let record = app.next().await;
+        check_output_gap(&record);
+        if let Some(gap) = record.get("output_gap") {
+            markers.push(gap.clone());
+        }
         for (i, kind) in ["snapshot", "secondary-snapshot"].iter().enumerate() {
             if record["type"] == *kind && record["ids"] == expected[i] {
                 seen[i] = true;
             }
         }
+    }
+    if let Some(note) = followup {
+        let mut latest: Vec<String> = primary_rows
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().into())
+            .collect();
+        latest.push(note["id"].as_str().unwrap().into());
+        latest.sort();
+        latest.truncate(50);
+        ws.send(Message::Text(
+            json!(["EVENT", primary_subscription.unwrap(), note])
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        loop {
+            let record = app.next().await;
+            check_output_gap(&record);
+            if record["type"] == "snapshot" && record["ids"] == json!(latest) {
+                assert!(
+                    record.get("output_gap").is_none(),
+                    "already-written view has no pending predecessor"
+                );
+                break;
+            }
+        }
+        eprintln!("actual pipe recovery markers observed: {markers:?}; next snapshot unmarked");
     }
     app.try_finish_with_exit_timeout(true, Duration::from_secs(1))
         .await

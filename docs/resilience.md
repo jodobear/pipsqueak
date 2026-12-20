@@ -202,6 +202,56 @@ be interrupted while their synchronous write/flush call blocks. New run_stdout
 entry point owns the CLI pipe path; it adds no public SDK API or SDK pin change.
 
 
+## Observable pipe coalescing
+
+A live `snapshot` or `secondary-snapshot` whose pending predecessor was replaced
+includes optional `output_gap` metadata. No new record type or required consumer
+field. Cache snapshots, status records and synchronous non-pipe output retain
+their existing shape. Existing readers may ignore unknown fields.
+
+```json
+{"type":"snapshot","phase":"live","ids":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"revision":12,"output_gap":{"replaced_snapshots":2,"recovery":"latest_view_only","coverage":"unresolved"}}
+```
+
+`replaced_snapshots` counts producer snapshots removed from that view's pending
+output queue before this record. It carries the prior unwritten marker count
+plus one for each replacement. Primary and secondary counters are independent.
+The count is a positive unsigned 64-bit integer; overflow poisons output and
+fails visibly rather than wrapping or silently saturating. The marker describes
+one pending episode. After the marked row actually writes, a later row that
+replaces no pending predecessor is unmarked.
+
+This is not a count of lost IDs, skipped SDK revisions, duplicate inputs or relay
+interruptions. The SDK can coalesce intermediate states before a producer
+snapshot exists. Unmarked output does not establish complete observation, even
+when the reader was draining. Latest-view delivery intentionally differs from
+an every-event audit stream. A marker is evidence of known queue replacements,
+not a promise to enumerate every source of missing intermediate visibility.
+
+To recover a current bounded view:
+
+1. Resume reading and parse complete JSONL records, retaining status order.
+2. On a marked snapshot, acknowledge that intermediate producer snapshots were
+   replaced. Replace the corresponding local view with its delivered ordered
+   `ids`, at that record's revision. This is at most 50 retained IDs.
+3. Continue processing later snapshots, including unmarked ones. Keep gap history
+   separately if needed; an unmarked row does not undo earlier omissions or prove
+   network/history coverage.
+
+For every-event audit needs, consume ordered inserts with explicit lag handling
+and separately authorized reconciliation. Even bounded history queries may never
+recover every missing ID. This latest-view output does not supply that audit
+evidence stream. No automatic repair, replay, route or contact is added. The same
+relay-policy continuity limits still apply.
+
+Marker bytes count against the 4,096-byte atomic record and 1 MiB serialized
+queue limits. A first marker or a longer count can need more bytes than its
+predecessor; insufficient budget fails visibly before removing that old row.
+Metadata is never silently omitted. Equal-encoded-size replacements remain
+admissible at a full queue. Status FIFO, whole-record writes and the 100 ms
+shutdown drain deadline remain unchanged. A blocked reader can still prevent
+required terminal output and cause nonzero exit.
+
 ## Observed CLI reader pauses
 
 Actual CLI baseline `d2b0b0eadd32123d35ede3ba7121b8c6f68c2209`, SDK
