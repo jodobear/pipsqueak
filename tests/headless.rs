@@ -2135,6 +2135,15 @@ async fn cli_repeated_close_without_secondary_keeps_primary_silent_of_secondary(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blocked_stdout_stop_and_eof_retire_active_socket_before_drain() {
+    blocked_stdout_case(false).await;
+}
+
+#[tokio::test]
+async fn checkpoint_blocked_stdout_preserves_drain_error_and_cleanup() {
+    blocked_stdout_case(true).await;
+}
+
+async fn blocked_stdout_case(checkpoint: bool) {
     use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
     use std::io::Write;
     for stop in [true, false] {
@@ -2147,8 +2156,14 @@ async fn blocked_stdout_stop_and_eof_retire_active_socket_before_drain() {
             fcntl_setfl(&filler, flags | OFlags::NONBLOCK).unwrap();
         }
         let inherited = fcntl_getfl(&filler).unwrap();
+        let directory = CheckpointDir::new();
+        let path = directory.0.join("pressure");
+        let mut options = args(&cache, &[url], 30000);
+        if checkpoint {
+            options.extend(["--checkpoint-out".into(), path.to_str().unwrap().into()]);
+        }
         let mut child = Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
-            .args(args(&cache, &[url], 30000))
+            .args(options)
             .stdin(Stdio::piped())
             .stdout(Stdio::from(write))
             .stderr(Stdio::piped())
@@ -2242,6 +2257,17 @@ async fn blocked_stdout_stop_and_eof_retire_active_socket_before_drain() {
         })
         .await
         .expect("socket retired before drain");
+        if checkpoint {
+            eprintln!(
+                "checkpoint pressure stop={stop} published={}",
+                path.exists()
+            );
+            if path.exists() {
+                let store = applecider::store::EventStore::load_checkpoint(&path, 16 * 1024 * 1024)
+                    .unwrap();
+                assert!(store.is_empty());
+            }
+        }
         drop(filler);
         let mut tail = String::new();
         timeout(
@@ -3059,4 +3085,343 @@ async fn tui_signal_during_stalled_startup_exits_and_restores_termios() {
         termios::tcflow(&slave, termios::Action::OOn).unwrap();
         drop(master);
     }
+}
+
+struct CheckpointDir(PathBuf);
+impl CheckpointDir {
+    fn new() -> Self {
+        use std::os::unix::fs::DirBuilderExt;
+        let p = std::env::temp_dir().join(format!(
+            "timeline-restart-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::DirBuilder::new().mode(0o700).create(&p).unwrap();
+        Self(p)
+    }
+}
+impl Drop for CheckpointDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn checkpoint_two_process_live_restore_keeps_sources_and_fresh_scope() {
+    let directory = CheckpointDir::new();
+    let saved = directory.0.join("saved");
+    let cache = Cache::new("");
+    let (first, old_url) = listener().await;
+    let peer = tokio::spawn(relay(first, "eose", true));
+    let mut options = args(&cache, std::slice::from_ref(&old_url), 1000);
+    options.extend(["--checkpoint-out".into(), saved.to_str().unwrap().into()]);
+    let mut app = App::start(&options);
+    loop {
+        let r = app.next().await;
+        if r["type"] == "snapshot" && r["ids"] == json!([ID]) {
+            break;
+        }
+    }
+    app.finish(true).await;
+    timeout(Duration::from_secs(3), peer)
+        .await
+        .unwrap()
+        .unwrap();
+    let image: Value = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+    assert_eq!(
+        image["rows"][0]["seen_on"],
+        json!([url::Url::parse(&old_url).unwrap().to_string()])
+    );
+    let (second, new_url) = listener().await;
+    let peer = tokio::spawn(relay(second, "eose", false));
+    let mut options = args(&cache, &[new_url], 1000);
+    options[0] = "--checkpoint-in".into();
+    options[1] = saved.to_str().unwrap().into();
+    let mut app = App::start(&options);
+    assert_eq!(
+        app.next().await,
+        json!({"type":"snapshot","phase":"cache","ids":[ID]})
+    );
+    // Await current demand rather than treating restored rows as permission to skip it.
+    loop {
+        let r = app.next().await;
+        if r["type"] == "live" && r["end"] == "eose" {
+            break;
+        }
+    }
+    app.finish(false).await;
+    timeout(Duration::from_secs(3), peer)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn checkpoint_invalid_input_refuses_before_contact_and_save_failure_has_no_stopped() {
+    let dir = CheckpointDir::new();
+    let saved = dir.0.join("saved");
+    std::fs::write(&saved, b"{truncated").unwrap();
+    let cache = Cache::new(NOTE);
+    let (socket, url) = listener().await;
+    let mut options = args(&cache, std::slice::from_ref(&url), 1000);
+    options[0] = "--checkpoint-in".into();
+    options[1] = saved.to_str().unwrap().into();
+    let output = timeout(
+        Duration::from_secs(3),
+        Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+            .args(&options)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(
+        timeout(Duration::from_millis(50), socket.accept())
+            .await
+            .is_err()
+    );
+    // Existing destinations are refused before any contact.
+    let mut options = args(&cache, std::slice::from_ref(&url), 1000);
+    options.extend(["--checkpoint-out".into(), saved.to_str().unwrap().into()]);
+    let output = timeout(
+        Duration::from_secs(3),
+        Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+            .args(&options)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(
+        timeout(Duration::from_millis(50), socket.accept())
+            .await
+            .is_err()
+    );
+    // Atomic SDK no-clobber remains authoritative against a conflict AFTER admission.
+    let conflict = dir.0.join("late-conflict");
+    let peer = tokio::spawn(relay(socket, "eose", false));
+    let mut options = args(&cache, &[url], 1000);
+    options.extend(["--checkpoint-out".into(), conflict.to_str().unwrap().into()]);
+    let mut app = App::start(&options);
+    loop {
+        let row = app.next().await;
+        if row["type"] == "live" && row["end"] == "eose" {
+            break;
+        }
+    }
+    let original = b"external generation after admission";
+    std::fs::write(&conflict, original).unwrap();
+    app.input.take();
+    let mut stdout = Vec::new();
+    timeout(
+        Duration::from_secs(3),
+        app.output.reader.read_to_end(&mut stdout),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        !timeout(Duration::from_secs(3), app.child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        !stdout
+            .windows(b"\"stopped\"".len())
+            .any(|w| w == b"\"stopped\"")
+    );
+    assert_eq!(std::fs::read(conflict).unwrap(), original);
+    timeout(Duration::from_secs(3), peer)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn checkpoint_loader_preserves_hidden_profile_rank_and_private_bounds() {
+    use applecider::{
+        event::{Event, VerifiedEvent},
+        store::EventStore,
+        streams::Capacity,
+    };
+    use nostr::prelude::*;
+    let alice = Keys::generate();
+    let bob = Keys::generate();
+    let profile = |keys: &Keys, stamp| {
+        let v = serde_json::to_value(
+            EventBuilder::new(Kind::Metadata, "{\"name\":\"restart\"}")
+                .custom_created_at(Timestamp::from_secs(stamp))
+                .finalize(keys)
+                .unwrap(),
+        )
+        .unwrap();
+        VerifiedEvent::try_from(serde_json::from_value::<Event>(v).unwrap()).unwrap()
+    };
+    let dir = CheckpointDir::new();
+    let path = dir.0.join("rank");
+    let mut original = EventStore::new().with_event_capacity(Capacity::new(1).unwrap());
+    assert!(
+        original
+            .insert(profile(&alice, 42), None, 100)
+            .profile_changed
+    );
+    assert!(
+        original
+            .insert(profile(&bob, 50), None, 100)
+            .profile_changed
+    );
+    original.save_checkpoint(&path, 16 * 1024 * 1024).unwrap();
+    let mut image: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    image["capacity"] = json!(65537);
+    std::fs::write(&path, serde_json::to_vec(&image).unwrap()).unwrap();
+    let cache = Cache::new("");
+    let mut options = args(&cache, &["ws://127.0.0.1:12345".into()], 100);
+    options[0] = "--checkpoint-in".into();
+    options[1] = path.to_str().unwrap().into();
+    let mut restored = load_cache(&Config::parse(options.clone()).unwrap()).unwrap();
+    assert_eq!(restored.revision(), original.revision());
+    let reexport = dir.0.join("bounded");
+    restored
+        .save_checkpoint(&reexport, 16 * 1024 * 1024)
+        .unwrap();
+    let image: Value = serde_json::from_slice(&std::fs::read(reexport).unwrap()).unwrap();
+    assert_eq!(image["capacity"], 65536);
+    assert_eq!(
+        restored
+            .profile(&bob.public_key().to_hex())
+            .unwrap()
+            .current()
+            .unwrap()
+            .as_event()
+            .created_at,
+        50
+    );
+    assert!(
+        restored
+            .profile(&alice.public_key().to_hex())
+            .and_then(|p| p.current())
+            .is_none()
+    );
+    assert!(
+        !restored
+            .insert(profile(&alice, 41), None, 100)
+            .profile_changed
+    );
+    // Retaining just rows and rebuilding current slots would incorrectly accept rank 41.
+    assert!(
+        restored
+            .profile(&alice.public_key().to_hex())
+            .and_then(|p| p.current())
+            .is_none()
+    );
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_len(16 * 1024 * 1024 + 1).unwrap();
+    assert!(load_cache(&Config::parse(options.clone()).unwrap()).is_err());
+    options.extend(["--cache".into(), cache.0.to_str().unwrap().into()]);
+    assert!(Config::parse(options).is_err());
+}
+
+#[tokio::test]
+async fn checkpoint_stop_before_admission_saves_without_contact() {
+    let dir = CheckpointDir::new();
+    let saved = dir.0.join("initial");
+    let cache = Cache::new(NOTE);
+    let (socket, url) = listener().await;
+    let mut options = args(&cache, &[url], 1000);
+    options.extend(["--checkpoint-out".into(), saved.to_str().unwrap().into()]);
+    let config = Config::parse(options).unwrap();
+    let store = load_cache(&config).unwrap();
+    let mut output = Vec::new();
+    applecider_timeline::run(config, store, &mut output, async { Ok(()) })
+        .await
+        .unwrap();
+    let records: Vec<Value> = output
+        .split(|b| *b == b'\n')
+        .filter(|r| !r.is_empty())
+        .map(|r| serde_json::from_slice(r).unwrap())
+        .collect();
+    assert_eq!(records.last().unwrap()["type"], "stopped");
+    assert!(
+        applecider::store::EventStore::load_checkpoint(&saved, 16 * 1024 * 1024)
+            .unwrap()
+            .get(ID)
+            .is_some()
+    );
+    assert!(
+        timeout(Duration::from_millis(50), socket.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn checkpoint_output_preflight_refuses_existing_nonprivate_and_directory_spellings() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = CheckpointDir::new();
+    let cache = Cache::new(NOTE);
+    let existing = dir.0.join("existing");
+    std::fs::write(&existing, b"keep").unwrap();
+    let public = dir.0.join("public");
+    std::fs::create_dir(&public).unwrap();
+    std::fs::set_permissions(&public, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (socket, url) = listener().await;
+    for path in [
+        existing.to_string_lossy().into_owned(),
+        format!("{}/next/", dir.0.display()),
+        format!("{}/next/.", dir.0.display()),
+        public.join("fresh").to_string_lossy().into_owned(),
+    ] {
+        let mut options = args(&cache, std::slice::from_ref(&url), 1000);
+        options.extend(["--checkpoint-out".into(), path]);
+        let output = timeout(
+            Duration::from_secs(3),
+            Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+                .args(options)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(
+            timeout(Duration::from_millis(50), socket.accept())
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(std::fs::read(existing).unwrap(), b"keep");
+}
+
+#[tokio::test]
+async fn checkpoint_save_rechecks_parent_after_startup_preflight() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = CheckpointDir::new();
+    let saved = dir.0.join("changed-parent");
+    let cache = Cache::new(NOTE);
+    let (socket, url) = listener().await;
+    let mut options = args(&cache, &[url], 1000);
+    options.extend(["--checkpoint-out".into(), saved.to_str().unwrap().into()]);
+    let config = Config::parse(options).unwrap();
+    let store = load_cache(&config).unwrap();
+    std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut output = Vec::new();
+    let error = applecider_timeline::run(config, store, &mut output, async { Ok(()) })
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("trusted private parent"));
+    assert!(!saved.exists());
+    assert!(!String::from_utf8(output).unwrap().contains("stopped"));
+    assert!(
+        timeout(Duration::from_millis(50), socket.accept())
+            .await
+            .is_err()
+    );
 }

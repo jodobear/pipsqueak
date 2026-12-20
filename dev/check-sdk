@@ -64,3 +64,5 @@ python3 -B dev/check-terminal --out "$work/terminal-arrows" --arrows -- "$binary
 python3 -B dev/check-thread --out "$work/thread" -- "$binary"
 
 python3 -B dev/check-reconnect --out "$work/reconnect" -- "$binary"
+
+python3 -B dev/check-restart --out "$work/restart" -- "$binary"

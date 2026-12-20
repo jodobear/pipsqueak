@@ -611,6 +611,7 @@ pub async fn run_tui(config: Config, store: EventStore) -> Result<()> {
     let (stop_tx, stop_rx) = oneshot::channel();
     let (_, close_rx) = oneshot::channel();
     let mut output = projection.clone();
+    let checkpoint = config.checkpoint_out.clone();
     let runtime = crate::run_inner(
         config,
         store,
@@ -634,9 +635,9 @@ pub async fn run_tui(config: Config, store: EventStore) -> Result<()> {
     };
     // SDK and pool owners have settled before restoring terminal state.
     let restored = terminal.restore().await;
-    runtime?;
+    let store = runtime?;
     restored?;
-    Ok(())
+    crate::save_checkpoint(checkpoint, store).await
 }
 
 #[cfg(test)]

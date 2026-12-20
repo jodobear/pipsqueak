@@ -353,6 +353,7 @@ pub async fn run_stdout(
         .map_err(stdout_error)?;
     let shared = Shared::default();
     let output = shared.clone();
+    let checkpoint = config.checkpoint_out.clone();
     let runtime = async {
         let mut writer = Queued {
             shared: shared.clone(),
@@ -363,7 +364,7 @@ pub async fn run_stdout(
             shared.stopping();
             result
         };
-        crate::run_inner(
+        let store = crate::run_inner(
             config,
             store,
             &mut writer,
@@ -371,7 +372,25 @@ pub async fn run_stdout(
             close_secondary,
             shared.cache_ready(),
         )
-        .await
+        .await?;
+        let checkpoint_requested = checkpoint.is_some();
+        crate::save_checkpoint(checkpoint, store).await?;
+        // File work may finish after the pipe deadline even when it was empty.
+        // Never turn a late checkpoint completion into successful required output.
+        if checkpoint_requested
+            && shared
+                .state
+                .borrow()
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(format!(
+                "stdout: shutdown drain timed out after {} ms; required output incomplete",
+                DRAIN_TIME.as_millis()
+            )
+            .into());
+        }
+        crate::emit(&mut writer, serde_json::json!({"type":"stopped"}))
     };
     let driver = async {
         let result = drain(file, output.clone()).await;

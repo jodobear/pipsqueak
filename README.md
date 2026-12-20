@@ -191,7 +191,7 @@ injected synchronous writers still require promptly draining writes.
 Reusable entry points: Config::parse, load_cache, run, run_tui. Runtime accepts
 injected stop future + writer. TUI projects public SDK Timeline.events through
 same runtime. Profile reports expose refresh outcome; profile rendering deferred. Optional secondary view and bounded primary-live reconnect documented in
-[resilience contract](docs/resilience.md). No persistence updates or perf claims.
+[resilience contract](docs/resilience.md). Opt-in [restart checkpoints](docs/restart.md) preserve local state. No perf claims.
 
 ## Checks
 

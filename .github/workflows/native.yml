@@ -60,6 +60,7 @@ jobs:
           python3 -B dev/check-terminal --out "$work/arrows" --arrows -- "$binary"
           python3 -B dev/check-thread --out "$work/thread" -- "$binary"
           python3 -B dev/check-reconnect --out "$work/reconnect" -- "$binary"
+          python3 -B dev/check-restart --out "$work/restart" -- "$binary"
       - name: Validate candidate revision
         if: inputs.sdk_sha != ''
         env:
