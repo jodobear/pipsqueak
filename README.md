@@ -248,3 +248,5 @@ Raw sample arithmetic, tracked charts and limits; external SDK adapters, separat
 
 [Output-pause recovery and work evidence](docs/timeline-recovery.md) covers separate
 SDK adapter diagnostics and narrow historical E1 cached-page observations.
+
+Release policy, candidate workflow and publication setup: [Releases](docs/RELEASING.md).
