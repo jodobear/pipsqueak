@@ -128,6 +128,20 @@ real same-group descendants, using pidfds to observe descendant death safely.
 
 ## Ghostty capture
 
+`dev/check-hierarchy` also compares every visible row at 120×28 after explicit
+profile and live EOSE barriers, including blank rows, typed status and selected
+reverse style. Its 13×8 comparison fixes the signed root's wrapping, unresolved
+warning and selection separately. These comparisons supplement the existing
+thread, resize, stale-callback and cleanup assertions. They are not pixel tests.
+The status or warning and complete final help row must appear in the same wait
+before comparison. A partial PTY read is not a complete frame. The original
+identity-arrival case keeps both remote requests pending; a separate process
+checks the post-EOSE layout.
+Run `python3 -B dev/test-layout.py` and `python3 -O -B dev/test-layout.py` for
+checker controls covering stale rows, reordered content, missing selection style,
+wrong dimensions with otherwise valid content, a lost narrow warning and splits
+immediately after status/warning text or within the final row.
+
 ![Cached synthetic notes in Ghostty](ghostty-cache.png)
 
 Original capture at app commit

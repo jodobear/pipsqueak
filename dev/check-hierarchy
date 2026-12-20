@@ -7,6 +7,7 @@ import struct
 from pathlib import Path
 from thread_acceptance import ThreadCase, load_bundle
 from terminal_vt import require
+from layout_oracle import narrow_root, verified_feed, status_ready, warning_ready
 
 
 async def identity(command, out, bundle, cache):
@@ -28,6 +29,15 @@ async def identity(command, out, bundle, cache):
         require(selected(root), 'arrival moved selected identity')
         case.tty.send(b'g')
         await case.wait(lambda: selected(newest), 'explicit newest identity')
+        await case.finish()
+    # Separate process preserves the original pre-EOSE arrival witness above.
+    async with ThreadCase(command, out.with_name(out.name + '-layout'), cache, bundle) as case:
+        await case.ready([root['content']])
+        await case.relay.deliver('profile', 'EOSE')
+        await case.wait(lambda: status_ready(case.tty.screen, 'profile eose'), 'complete profile frame')
+        await case.relay.deliver('feed', 'EOSE')
+        await case.wait(lambda: status_ready(case.tty.screen, 'live eose'), 'complete live frame')
+        verified_feed(case.tty.screen, root, case.relay.url)
         await case.finish()
 
 
@@ -72,8 +82,10 @@ async def narrow(command, out, bundle, cache):
             previous = len(case.tty.raw)
             case.tty.resize(8, columns)
             prefix = 'coverage unresolved' if columns >= 20 else ('! unresolved' if columns >= 13 else '!')
-            await case.wait(lambda: len(case.tty.raw) > previous and case.tty.screen.drawn_after_resize and any(line.startswith(prefix) for line in case.tty.screen.text().splitlines()), 'visible unresolved marker at ' + str(columns))
+            await case.wait(lambda: len(case.tty.raw) > previous and case.tty.screen.drawn_after_resize and warning_ready(case.tty.screen, prefix), 'complete unresolved frame at ' + str(columns))
             require(any(line.startswith('>') for line in case.tty.screen.text().splitlines()), 'selected marker lost or confused with warning')
+            if columns == 13:
+                narrow_root(case.tty.screen, bundle['root'])
         case.tty.resize(1, 13)
         await case.wait(lambda: case.tty.screen.drawn_after_resize and case.tty.screen.text().startswith('! unresolved'), 'one-row warning priority')
         await case.finish()
