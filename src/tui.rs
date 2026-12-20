@@ -358,11 +358,14 @@ fn clipped(text: &str, columns: usize) -> String {
         .collect()
 }
 fn frame(view: &View, columns: usize, rows: usize) -> Vec<u8> {
-    let feed = view;
-    let view = feed.thread.as_deref().unwrap_or(feed);
+    render(view, view.thread.as_deref(), columns, rows)
+}
+
+fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Vec<u8> {
+    let view = thread.unwrap_or(feed);
     let mut lines: Vec<(bool, String)> = vec![(
         false,
-        if feed.thread.is_some() {
+        if thread.is_some() {
             format!(
                 "Applecider / direct replies · max depth 1 · root {} · Feed: {} new",
                 view.root_id.as_deref().map_or("unknown", |id| &id[..12]),
@@ -625,8 +628,15 @@ async fn interact(
             let generation = projection.view.borrow().generation;
             if projection.view.borrow().page.is_some() && rendered != Some((size, generation)) {
                 let view = projection.view.borrow();
-                pending = Some((frame(&view, size.0, size.1), !view.cached));
-                rendered = Some((size, generation));
+                if !view.cached && view.thread.is_some() {
+                    // Early input may select a thread before terminal entry completes.
+                    // Paint the feed first, then redraw the selection without another key.
+                    pending = Some((render(&view, None, size.0, size.1), true));
+                    rendered = None;
+                } else {
+                    pending = Some((frame(&view, size.0, size.1), !view.cached));
+                    rendered = Some((size, generation));
+                }
             }
         }
     }
@@ -912,7 +922,10 @@ mod tests {
             assert!(futures::poll!(ui.as_mut()).is_pending());
         }
         assert!(emitted.try_recv().is_ok()); // modes
-        assert!(emitted.try_recv().is_ok()); // initial view
+        let feed = String::from_utf8(emitted.try_recv().unwrap()).unwrap();
+        assert!(feed.contains("verified feed"));
+        let replies = String::from_utf8(emitted.try_recv().unwrap()).unwrap();
+        assert!(replies.contains("direct replies"));
         input.send(vec![b'j']).unwrap();
         for _ in 0..4 {
             assert!(futures::poll!(ui.as_mut()).is_pending());
@@ -1072,7 +1085,7 @@ mod tests {
         panic!("ready terminal input blocked a pending shutdown signal");
     }
 
-    async fn ui_first_cache_gate(empty: bool, quit_pending: bool, quit: u8) {
+    async fn cache_gate(empty: bool, quit_pending: bool, quit: u8, early: Option<u8>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let event: Event = serde_json::from_str(NOTE).unwrap();
         let config = Config::parse([
@@ -1123,18 +1136,28 @@ mod tests {
             let _ = stop_tx.send(result);
         };
         tokio::pin!(runtime, ui);
-        // Force UI first, finish only terminal entry, keep SDK future entirely unpolled.
+        // Exercise both orderings while terminal entry is still blocked.
+        if early.is_some() {
+            assert!(futures::poll!(runtime.as_mut()).is_pending());
+        }
         assert!(futures::poll!(ui.as_mut()).is_pending());
         assert_eq!(emitted.try_recv().unwrap(), b"\x1b[?1049h\x1b[?25l\x1b[?7l");
+        if let Some(key) = early {
+            input.send(vec![key]).unwrap();
+            assert!(futures::poll!(ui.as_mut()).is_pending());
+            assert!(projection.view.borrow().thread.is_some());
+        }
         terminal.writes.add_permits(1);
         assert!(futures::poll!(ui.as_mut()).is_pending());
-        assert!(
-            emitted.try_recv().is_err(),
-            "UI painted placeholder before verified cache projection"
-        );
-        assert!(!projection.view.borrow().cached);
-        assert!(futures::poll!(runtime.as_mut()).is_pending());
-        assert!(futures::poll!(ui.as_mut()).is_pending());
+        if early.is_none() {
+            assert!(
+                emitted.try_recv().is_err(),
+                "UI painted placeholder before verified cache projection"
+            );
+            assert!(!projection.view.borrow().cached);
+            assert!(futures::poll!(runtime.as_mut()).is_pending());
+            assert!(futures::poll!(ui.as_mut()).is_pending());
+        }
         let actual = String::from_utf8(emitted.try_recv().unwrap()).unwrap();
         if empty {
             assert!(actual.contains("No cached notes"));
@@ -1146,7 +1169,7 @@ mod tests {
             !projection.view.borrow().cached,
             "gate opened before actual cache frame completed"
         );
-        if !empty && !quit_pending {
+        if !empty && !quit_pending && early.is_none() {
             input.send(b"tbt".to_vec()).unwrap();
             assert!(futures::poll!(ui.as_mut()).is_pending());
         }
@@ -1159,6 +1182,10 @@ mod tests {
             terminal.writes.add_permits(1);
             assert!(futures::poll!(ui.as_mut()).is_pending());
             assert!(projection.view.borrow().cached);
+            if early.is_some() {
+                let next = String::from_utf8(emitted.try_recv().unwrap()).unwrap();
+                assert!(next.contains("direct replies"));
+            }
             tokio::time::timeout(Duration::from_secs(1),async {
                 tokio::select! {
                     ()=async {
@@ -1196,14 +1223,20 @@ mod tests {
     #[tokio::test]
     async fn ui_first_waits_for_actual_populated_or_empty_cache_frame_then_releases_network() {
         for empty in [false, true] {
-            ui_first_cache_gate(empty, false, b'q').await;
+            cache_gate(empty, false, b'q', None).await;
+        }
+    }
+    #[tokio::test]
+    async fn early_thread_waits_for_cache_then_redraws_without_more_input() {
+        for key in *b"t\r\n" {
+            cache_gate(false, false, b'q', Some(key)).await;
         }
     }
     #[tokio::test]
     async fn ui_first_quit_retires_runtime_with_actual_cache_frame_stalled() {
         for empty in [false, true] {
             for quit in [b'q', 3, 4] {
-                ui_first_cache_gate(empty, true, quit).await;
+                cache_gate(empty, true, quit, None).await;
             }
         }
     }
