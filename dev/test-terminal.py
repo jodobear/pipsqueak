@@ -1,4 +1,4 @@
-"""Independent driver tests. Inert processes and owned ephemeral loopback only."""
+"""Independent driver tests. Inert processes and private Unix sockets or owned loopback."""
 import asyncio
 import hashlib
 import importlib.machinery
@@ -11,6 +11,7 @@ import sys
 import tempfile
 import shutil
 import unittest
+from unittest.mock import patch
 sys.dont_write_bytecode = True
 from terminal_vt import Failure, Screen
 from terminal_pty import Terminal
@@ -24,12 +25,29 @@ loader.exec_module(check)
 
 
 class ProcessTests(unittest.IsolatedAsyncioTestCase):
+    unix_peer = False
+
     async def run_in_temp(self, command_builder, cases, arrows=False):
         # Every run owns its temp dir. No pre-existing checkout evidence dir needed.
-        with tempfile.TemporaryDirectory(prefix='i1-terminal-v3-') as name:
+        # Keep pathname sockets short even with a deep runner temp directory.
+        with tempfile.TemporaryDirectory(prefix='i1-terminal-v3-', dir='/tmp' if self.unix_peer else None) as name:
             directory = Path(name)
-            command = command_builder(directory)
-            result = await check.run(command, directory / 'run', cases, arrows)
+            command = [sys.executable, '-B']
+            peer = command_builder(directory)
+            if self.unix_peer:
+                socket_path = str(directory / 'relay.sock')
+
+                class UnixRelay(Relay):
+                    async def start(self):
+                        self.server = await asyncio.start_unix_server(self.connected, socket_path)
+                        self.url = 'ws://127.0.0.1:0'  # Sentinel for the inert peer adapter.
+                        return self
+
+                command.extend([str(ROOT / 'terminal_unix_peer.py'), socket_path])
+                with patch.object(check, 'Relay', UnixRelay):
+                    result = await check.run(command + peer, directory / 'run', cases, arrows)
+            else:
+                result = await check.run(command + peer, directory / 'run', cases, arrows)
             for path in directory.rglob('process.json'):
                 process = json.loads(path.read_text())
                 self.assertTrue(process['reaped'])
@@ -38,14 +56,14 @@ class ProcessTests(unittest.IsolatedAsyncioTestCase):
         return result
 
     async def run_case(self, mode='good', cases=('navigation', 'hostile', 'invalid', 'live'), arrows=False):
-        return await self.run_in_temp(lambda _: [sys.executable, '-B', str(ROOT / 'terminal_inert_peer.py'), mode], cases, arrows)
+        return await self.run_in_temp(lambda _: [str(ROOT / 'terminal_inert_peer.py'), mode], cases, arrows)
 
     async def run_parent(self, name, case):
         def prepare(directory):
             shutil.copyfile(ROOT / 'controls' / name, directory / 'peer.py')
             (directory / 'fixtures').mkdir()
             shutil.copyfile(ROOT / 'fixtures/bundle.json', directory / 'fixtures/bundle.json')
-            return [sys.executable, '-B', str(directory / 'peer.py'), 'good']
+            return [str(directory / 'peer.py'), 'good']
         return (await self.run_in_temp(prepare, (case,)))[0]
 
     async def test_good_all_cases(self):
@@ -422,4 +440,8 @@ from terminal_regressions import BodyTransferTests, CaseCleanupTests, Completion
 from terminal_late_tests import LateCallbackTests
 from terminal_ownership_tests import OwnershipTests
 
-if __name__ == '__main__': unittest.main(verbosity=2)
+if __name__ == '__main__':
+    if sys.argv[1:2] == ['--unix-peer']:
+        ProcessTests.unix_peer = True
+        del sys.argv[1]
+    unittest.main(verbosity=2)

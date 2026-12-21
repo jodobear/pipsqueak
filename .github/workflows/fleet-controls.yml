@@ -45,7 +45,7 @@ jobs:
           export PYTHONDONTWRITEBYTECODE=1
           python3 -B dev/test-layout.py
           python3 -O -B dev/test-layout.py
-          python3 -B dev/test-terminal.py
-          python3 -O -B dev/test-terminal.py
+          python3 -B dev/test-terminal.py --unix-peer
+          python3 -O -B dev/test-terminal.py --unix-peer
           python3 -B dev/test-release.py ReleaseTests PublishTests PreparationTests
           git diff --exit-code
