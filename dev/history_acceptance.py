@@ -7,6 +7,7 @@ from pathlib import Path
 import struct
 import time
 import sys
+import copy
 from history_checks import close_peers, controls, postdrain
 import thread_acceptance as ta
 from terminal_vt import require
@@ -15,14 +16,45 @@ from layout_oracle import warning_ready, status_ready
 original_role = ta.request_role
 
 def role(message, bundle):
+    require(type(message) is list and len(message) == 3 and message[0] == 'REQ', 'one filter per history REQ')
     query = message[2]
+    require(type(query) is dict, 'history filter must be object')
     if 'since' in query:
         root = bundle['root']
+        require(all(type(query.get(key)) is int for key in ('limit', 'since', 'until'))
+                and type(query.get('kinds')) is list
+                and len(query['kinds']) == 1 and type(query['kinds'][0]) is int, 'history integer types changed')
         require(set(query) == {'authors', 'kinds', 'limit', 'since', 'until'}, 'history selector broadened')
         require(query['authors'] == [bundle['author']] and query['kinds'] == [1] and query['limit'] == 1, 'history scope changed')
         require(root['created_at'] - 5 <= query['since'] <= query['until'] <= root['created_at'] + 5, 'history bounds changed')
         return 'history'
     return original_role(message, bundle)
+
+
+def role_controls():
+    bundle = ta.load_bundle()
+    t = bundle['root']['created_at']
+    query = dict(authors=[bundle['author']], kinds=[1], limit=1, since=t-5, until=t+5)
+    valid = ['REQ', 'history-control', query]
+    require(role(valid, bundle) == 'history', 'valid history rejected')
+    mutations = []
+    changed = copy.deepcopy(valid)
+    changed.append({})
+    mutations.append(changed)
+    for field in ('kinds', 'limit', 'since', 'until'):
+        for scalar in (True, '1', float(query[field][0] if field == 'kinds' else query[field])):
+            changed = copy.deepcopy(valid)
+            changed[2][field] = [scalar] if field == 'kinds' else scalar
+            mutations.append(changed)
+    for field, value in [('authors', ['0' * 64]), ('kinds', [0]), ('limit', 2),
+                         ('since', t-6), ('until', t+6), ('since', t+6), ('extra', 1)]:
+        changed = copy.deepcopy(valid)
+        changed[2][field] = value
+        mutations.append(changed)
+    for changed in mutations:
+        try: role(changed, bundle)
+        except ta.Failure: pass
+        else: require(False, 'history classifier accepted altered scope/type')
 
 
 async def retired(peer, budget=2):
@@ -47,6 +79,7 @@ async def retirement_controls():
 async def combined(command, out):
     await retirement_controls()
     await controls()
+    role_controls()
     out.mkdir(parents=True, exist_ok=False)
     bundle = ta.load_bundle()
     root = bundle['root']

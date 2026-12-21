@@ -78,7 +78,8 @@ def check(peers, terminal, bundle):
             if 'since' in row[2]: history.append(row[2])
         expected = [dict(authors=[bundle['author']], kinds=[1], limit=1, since=a, until=b)
                     for a, b in bounds]
-        require(history == expected, 'incorrect final history scope')
+        require(json.dumps(history, sort_keys=True, allow_nan=False) ==
+                json.dumps(expected, sort_keys=True, allow_nan=False), 'incorrect final history scope')
     bad = [b'I2_STALE_CLOSED_MUST_NOT_RENDER', b'I2_INVALID_REPLY_MUST_NOT_RENDER',
            bundle['thread']['events']['late']['content'].encode()]
     bad += [b'X6_PROFILE_' + word + b'_MUST_NOT_RENDER' for word in (b'STALE', b'INVALID', b'LATE')]
@@ -110,6 +111,17 @@ def postdrain(out, bundle):
             if extra: row.append({})
             else: row[2]['until'] += 1
             reject(changed, terminal, 'extra final filter' if extra else 'incorrect final history scope')
+    for index in range(2):
+        for field in ('kinds', 'limit', 'since', 'until'):
+            for scalar in (True, '1', 1.0):
+                changed = copy.deepcopy(peers)
+                row = next(row for direction, row in changed[index]['events']
+                           if direction == 'in' and row[0] == 'REQ' and 'since' in row[2])
+                value = row[2][field]
+                if isinstance(scalar, float):
+                    scalar = float(value[0] if field == 'kinds' else value)
+                row[2][field] = [scalar] if field == 'kinds' else scalar
+                reject(changed, terminal, 'incorrect final history scope')
     bad = [b'I2_STALE_CLOSED_MUST_NOT_RENDER', b'I2_INVALID_REPLY_MUST_NOT_RENDER',
            bundle['thread']['events']['late']['content'].encode()]
     bad += [b'X6_PROFILE_' + word + b'_MUST_NOT_RENDER' for word in (b'STALE', b'INVALID', b'LATE')]
