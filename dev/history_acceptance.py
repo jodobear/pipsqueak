@@ -6,6 +6,9 @@ import hashlib
 from pathlib import Path
 import struct
 import time
+import sys
+import copy
+from history_checks import close_peers, controls, postdrain
 import thread_acceptance as ta
 from terminal_vt import require
 from layout_oracle import warning_ready, status_ready
@@ -13,14 +16,45 @@ from layout_oracle import warning_ready, status_ready
 original_role = ta.request_role
 
 def role(message, bundle):
+    require(type(message) is list and len(message) == 3 and message[0] == 'REQ', 'one filter per history REQ')
     query = message[2]
+    require(type(query) is dict, 'history filter must be object')
     if 'since' in query:
         root = bundle['root']
+        require(all(type(query.get(key)) is int for key in ('limit', 'since', 'until'))
+                and type(query.get('kinds')) is list
+                and len(query['kinds']) == 1 and type(query['kinds'][0]) is int, 'history integer types changed')
         require(set(query) == {'authors', 'kinds', 'limit', 'since', 'until'}, 'history selector broadened')
         require(query['authors'] == [bundle['author']] and query['kinds'] == [1] and query['limit'] == 1, 'history scope changed')
         require(root['created_at'] - 5 <= query['since'] <= query['until'] <= root['created_at'] + 5, 'history bounds changed')
         return 'history'
     return original_role(message, bundle)
+
+
+def role_controls():
+    bundle = ta.load_bundle()
+    t = bundle['root']['created_at']
+    query = dict(authors=[bundle['author']], kinds=[1], limit=1, since=t-5, until=t+5)
+    valid = ['REQ', 'history-control', query]
+    require(role(valid, bundle) == 'history', 'valid history rejected')
+    mutations = []
+    changed = copy.deepcopy(valid)
+    changed.append({})
+    mutations.append(changed)
+    for field in ('kinds', 'limit', 'since', 'until'):
+        for scalar in (True, '1', float(query[field][0] if field == 'kinds' else query[field])):
+            changed = copy.deepcopy(valid)
+            changed[2][field] = [scalar] if field == 'kinds' else scalar
+            mutations.append(changed)
+    for field, value in [('authors', ['0' * 64]), ('kinds', [0]), ('limit', 2),
+                         ('since', t-6), ('until', t+6), ('since', t+6), ('extra', 1)]:
+        changed = copy.deepcopy(valid)
+        changed[2][field] = value
+        mutations.append(changed)
+    for changed in mutations:
+        try: role(changed, bundle)
+        except ta.Failure: pass
+        else: require(False, 'history classifier accepted altered scope/type')
 
 
 async def retired(peer, budget=2):
@@ -44,6 +78,8 @@ async def retirement_controls():
 
 async def combined(command, out):
     await retirement_controls()
+    await controls()
+    role_controls()
     out.mkdir(parents=True, exist_ok=False)
     bundle = ta.load_bundle()
     root = bundle['root']
@@ -159,8 +195,8 @@ async def combined(command, out):
         require(not sibling.errors, 'sibling protocol error')
     finally:
         ta.request_role = original_role
-        await sibling.close()
-        (out / 'sibling.json').write_text(json.dumps({'events': sibling.events, 'contacts': sibling.contacts, 'errors': sibling.errors, 'active': len(sibling.active), 'tasks': len(sibling.tasks)}, indent=2) + '\n')
+        await close_peers([(sibling, out / 'sibling.json')], sys.exception())
+    postdrain(out, bundle)
 
 
 async def read_budget(command, out, count):
@@ -228,11 +264,8 @@ async def read_budget(command, out, count):
                 'history_requests': 1, 'active_before_cleanup': [len(peer.active) for peer in peers]}) + '\n')
     finally:
         ta.request_role = previous_role
-        for index, peer in enumerate(siblings):
-            await peer.close()
-            (out / ('source-' + str(index) + '.json')).write_text(json.dumps({
-                'events': peer.events, 'errors': peer.errors, 'contacts': peer.contacts,
-                'active': len(peer.active), 'tasks': len(peer.tasks)}, indent=2) + '\n')
+        await close_peers([(peer, out / ('source-' + str(index) + '.json'))
+                           for index, peer in enumerate(siblings)], sys.exception())
 
 
 async def run(command, out):
