@@ -42,7 +42,7 @@ async def retirement_controls():
     require(False, 'retirement checker accepted active sibling')
 
 
-async def run(command, out):
+async def combined(command, out):
     await retirement_controls()
     out.mkdir(parents=True, exist_ok=False)
     bundle = ta.load_bundle()
@@ -161,3 +161,81 @@ async def run(command, out):
         ta.request_role = original_role
         await sibling.close()
         (out / 'sibling.json').write_text(json.dumps({'events': sibling.events, 'contacts': sibling.contacts, 'errors': sibling.errors, 'active': len(sibling.active), 'tasks': len(sibling.tasks)}, indent=2) + '\n')
+
+
+async def read_budget(command, out, count):
+    """Every explicit source admits replies while all other read roles stay pending."""
+    out.mkdir(parents=True, exist_ok=False)
+    bundle = ta.load_bundle()
+    root = bundle['root']
+    cache = out / 'cache.jsonl'
+    cache.write_text(json.dumps(root) + '\n')
+    siblings = []
+    previous_role = ta.request_role
+    ta.request_role = role
+    try:
+        options = []
+        for _ in range(count - 1):
+            peer = ta.ThreadRelay(bundle)
+            siblings.append(peer)
+            await peer.start()
+            peer.gate.set()
+            options += ['--relay', peer.url]
+        options += ['--history-since', str(root['created_at'] - 5),
+                    '--history-until', str(root['created_at'] + 5),
+                    '--history-page-size', '1', '--history-requests', '4',
+                    '--history-deadline-ms', '15000']
+        async with ta.ThreadCase(command + options, out / 'pty', cache, bundle) as case:
+            peers = [*siblings, case.relay]
+            await case.ready([root['content']])
+            await case.wait(lambda: all(peer.ready() for peer in peers), 'all feed and profile requests')
+            await case.wait(lambda: siblings[0].by_role('history'), 'pending history page')
+            def pending():
+                for peer in peers:
+                    for kind in ('feed', 'profile'):
+                        require(peer.by_role(kind)[1] not in peer.closes, kind + ' retired early')
+                histories = [(peer, msg[1]) for peer in peers for _, msg in peer.requests
+                             if peer.roles[msg[1]] == 'history']
+                require(len(histories) == 1, 'expected one serial history request')
+                require(histories[0][1] not in histories[0][0].closes, 'history retired early')
+            pending()
+            case.tty.send(b'\r')
+            await case.wait(lambda: all(peer.by_role(root['id']) for peer in peers),
+                            'root reply request on every source')
+            pending()
+            for peer in peers:
+                requests = [msg for _, msg in peer.requests if peer.roles[msg[1]] == root['id']]
+                require(len(requests) == 1 and len(requests[0]) == 3,
+                        'expected one exact root request per source')
+                require(requests[0][2] == {'kinds': [1], '#e': [root['id']], 'limit': 50},
+                        'root reply selector changed')
+            await peers[-1].deliver(root['id'], 'EVENT', bundle['reply'])
+            await case.wait(lambda: bundle['reply']['content'] in case.tty.screen.text(), 'reply under full demand')
+            case.tty.send(b'b')
+            await case.wait(lambda: all(peer.by_role(root['id'])[1] in peer.closes for peer in peers)
+                            and 'verified feed' in case.tty.screen.text(), 'all thread demands closed')
+            pending()
+            await siblings[0].deliver('feed', 'EVENT', bundle['unrelated'])
+            await case.wait(lambda: bundle['unrelated']['content'] in case.tty.screen.text(),
+                            'sibling feed progresses with history pending after thread close')
+            pending()
+            await case.finish()
+            for peer in peers:
+                await retired(peer)
+                require(not peer.errors and peer.contacts == 1, 'source error or unexpected reconnect')
+            require(case.sentinel.contacts == 0, 'unauthorized hint contact')
+            (out / 'result.json').write_text(json.dumps({'peers': count, 'reply_requests': count,
+                'history_requests': 1, 'active_before_cleanup': [len(peer.active) for peer in peers]}) + '\n')
+    finally:
+        ta.request_role = previous_role
+        for index, peer in enumerate(siblings):
+            await peer.close()
+            (out / ('source-' + str(index) + '.json')).write_text(json.dumps({
+                'events': peer.events, 'errors': peer.errors, 'contacts': peer.contacts,
+                'active': len(peer.active), 'tasks': len(peer.tasks)}, indent=2) + '\n')
+
+
+async def run(command, out):
+    await combined(command, out)
+    for count in (6, 8):
+        await read_budget(command, out / ('read-budget-' + str(count)), count)
