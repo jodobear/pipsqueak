@@ -43,6 +43,13 @@ pub fn terminal_text(text: &str, limit: usize) -> String {
     safe
 }
 
+#[derive(PartialEq, Eq)]
+struct ProfileLabel {
+    author: String,
+    name: Option<String>,
+    unreadable: bool,
+}
+
 #[derive(Default)]
 struct View {
     page: Option<Timeline>,
@@ -54,6 +61,8 @@ struct View {
     cached: bool,
     continuity: String,
     history: String,
+    history_gaps: usize,
+    profile: Option<ProfileLabel>,
     thread: Option<Box<View>>,
     thread_generation: u64,
     commands: Option<tokio::sync::mpsc::Sender<crate::thread::Command>>,
@@ -158,6 +167,31 @@ struct Projection {
     commands: Rc<RefCell<Option<tokio::sync::mpsc::Receiver<crate::thread::Command>>>>,
 }
 impl Output for Projection {
+    fn profile(&mut self, profile: &applecider::store::ProfileView) -> Result<()> {
+        let mut view = self.view.borrow_mut();
+        let next = profile.current.as_ref().map(|event| {
+            let event = event.as_event();
+            let content = applecider::profile::ProfileContent::parse(&event.content);
+            ProfileLabel {
+                author: event.pubkey.clone(),
+                name: content
+                    .as_ref()
+                    .ok()
+                    .and_then(|content| content.display_name().or_else(|| content.name()))
+                    .filter(|name| !name.trim().is_empty())
+                    .map(|name| terminal_text(name, 64)),
+                unreadable: content.is_err(),
+            }
+        });
+        if view.profile == next {
+            return Ok(());
+        }
+        view.profile = next;
+        view.generation += 1;
+        self.changed.notify_one();
+        Ok(())
+    }
+
     fn thread_commands(&mut self) -> Option<tokio::sync::mpsc::Receiver<crate::thread::Command>> {
         self.commands.borrow_mut().take()
     }
@@ -191,17 +225,16 @@ impl Output for Projection {
         let kind = value["type"].as_str().unwrap_or("update");
         if kind != "snapshot" && kind != "stopped" {
             let mut view = self.view.borrow_mut();
-            if kind.starts_with("history-") {
-                view.history = match kind {
-                    "history-request" => "pending".into(),
-                    "history-gap" => "gap unresolved".into(),
-                    "history-end" => format!(
-                        "{} · {} unresolved gaps",
-                        value["end"].as_str().unwrap_or("unknown"),
-                        value["unresolved_repairs"].as_array().map_or(0, Vec::len)
-                    ),
-                    _ => view.history.clone(),
-                };
+            match kind {
+                "history-request" => view.history = "pending".into(),
+                "history-gap" => {
+                    view.history_gaps = view.history_gaps.saturating_add(1);
+                }
+                "history-end" => {
+                    view.history = value["end"].as_str().unwrap_or("unknown").into();
+                    view.history_gaps = value["unresolved_repairs"].as_array().map_or(0, Vec::len);
+                }
+                _ => {}
             }
             if matches!(kind, "live-retry" | "live-exhausted") {
                 let summary = if kind == "live-retry" {
@@ -388,13 +421,26 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             "Applecider / verified feed".into()
         },
     )];
-    let continuity = if feed.history.is_empty() {
+    let continuity = if feed.history.is_empty() && feed.history_gaps == 0 {
         feed.continuity.clone()
     } else {
-        format!(
-            "coverage unresolved · history {} · {}",
-            feed.history, feed.continuity
-        )
+        let mut parts = Vec::new();
+        let detail = feed
+            .continuity
+            .strip_prefix("coverage unresolved · ")
+            .unwrap_or(&feed.continuity);
+        let (retry, source) = detail.split_once(" · last source ").unwrap_or((detail, ""));
+        if !retry.is_empty() {
+            parts.push(retry.to_owned());
+        }
+        parts.push(format!(
+            "history {} · {} unresolved gaps",
+            feed.history, feed.history_gaps
+        ));
+        if !source.is_empty() {
+            parts.push(format!("last source {source}"));
+        }
+        format!("coverage unresolved · {}", parts.join(" · "))
     };
     let footer = if continuity.is_empty() { 2 } else { 3 };
     let count = view.page.as_ref().map_or(0, |p| p.events.len());
@@ -431,14 +477,30 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
                     " · root depth 0"
                 }
             });
+            let profile = feed
+                .profile
+                .as_ref()
+                .filter(|profile| profile.author == event.pubkey)
+                .map(|profile| {
+                    if profile.unreadable {
+                        " · profile metadata unreadable".to_owned()
+                    } else {
+                        profile
+                            .name
+                            .as_ref()
+                            .map_or_else(String::new, |name| format!(" · {name}"))
+                    }
+                })
+                .unwrap_or_default();
             lines.push((
                 selected,
                 format!(
-                    "{} by {}  ·  unix {}{}",
+                    "{} by {}  ·  unix {}{}{}",
                     if selected { ">" } else { " " },
                     &event.pubkey[..12],
                     event.created_at,
-                    role
+                    role,
+                    profile
                 ),
             ));
             let content = terminal_text(&event.content, 4096);
@@ -1445,6 +1507,8 @@ mod tests {
         let mut projection = Projection::default();
         projection.timeline(&page(&notes())).unwrap();
         projection.emit(json!({"type":"history-gap"})).unwrap();
+        projection.emit(json!({"type":"history-request"})).unwrap();
+        projection.emit(json!({"type":"history-request"})).unwrap();
         projection
             .emit(json!({"type":"profile","end":"eose"}))
             .unwrap();
@@ -1453,7 +1517,14 @@ mod tests {
             .emit(json!({"type":"live-retry","relay":"ws://127.0.0.1:1","attempt":1,"limit":1}))
             .unwrap();
         let text = String::from_utf8(frame(&projection.view.borrow(), 240, 28)).unwrap();
-        assert!(text.contains("history gap unresolved"));
+        assert!(text.contains("1 unresolved gaps"));
+        assert_eq!(text.matches("coverage unresolved").count(), 1);
+        for columns in [80, 120] {
+            let normal = String::from_utf8(frame(&projection.view.borrow(), columns, 28)).unwrap();
+            assert!(normal.contains("reconnect used 1/1"));
+            assert!(normal.contains("1 unresolved gaps"));
+        }
+
         assert!(text.contains("reconnect used 1/1"));
         projection.view.borrow_mut().close_thread();
         projection.emit(json!({"type":"history-end","end":"interrupted","unresolved_repairs":[{"resolved":false}]})).unwrap();
@@ -1464,6 +1535,56 @@ mod tests {
         assert!(text.contains("history interrupted · 1 unresolved gaps"));
         let narrow = String::from_utf8(frame(&projection.view.borrow(), 13, 8)).unwrap();
         assert!(narrow.contains("! unresolved"));
+    }
+
+    #[tokio::test]
+    async fn verified_profile_projection_replaces_names_and_clears_unreadable_current() {
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../dev/fixtures/x6-profiles.json")).unwrap();
+        let bundle: Value =
+            serde_json::from_str(include_str!("../dev/fixtures/bundle.json")).unwrap();
+        let author = fixtures["first"]["pubkey"].as_str().unwrap();
+        let verified = |value: &Value| {
+            VerifiedEvent::try_from(serde_json::from_value::<Event>(value.clone()).unwrap())
+                .unwrap()
+        };
+        let mut store = EventStore::new();
+        let mut watch = store.watch_profile(author).unwrap();
+        let mut projection = Projection::default();
+        projection
+            .timeline(&page(&[verified(&bundle["root"])]))
+            .unwrap();
+        projection.profile(&watch.next().await.unwrap()).unwrap();
+        for name in ["first", "newer"] {
+            store.insert(verified(&fixtures[name]), None, u64::MAX);
+            projection.profile(&watch.next().await.unwrap()).unwrap();
+        }
+        let current = fixtures["newer"]["id"].as_str().unwrap();
+        store.insert(verified(&fixtures["stale"]), None, u64::MAX);
+        assert_eq!(
+            store
+                .profile(author)
+                .unwrap()
+                .current()
+                .unwrap()
+                .as_event()
+                .id,
+            current
+        );
+        assert!(
+            VerifiedEvent::try_from(
+                serde_json::from_value::<Event>(fixtures["invalid"].clone()).unwrap()
+            )
+            .is_err()
+        );
+        let text = String::from_utf8(frame(&projection.view.borrow(), 120, 28)).unwrap();
+        assert!(text.contains(r"X6_PROFILE_NEW\u{1b}[2J"));
+        assert!(!text.contains("X6_PROFILE_STALE"));
+        store.insert(verified(&fixtures["unreadable"]), None, u64::MAX);
+        projection.profile(&watch.next().await.unwrap()).unwrap();
+        let text = String::from_utf8(frame(&projection.view.borrow(), 120, 28)).unwrap();
+        assert!(text.contains("profile metadata unreadable"));
+        assert!(!text.contains("X6_PROFILE_NEW"));
     }
 
     #[test]

@@ -280,3 +280,12 @@ checks terminal restoration and owned socket/process cleanup. History footer
 stays unresolved across later profile, thread and reconnect updates. This does
 not establish complete history or provide automatic continuation after restart.
 Ghostty evidence remains separate from PTY acceptance.
+
+The combined case also delivers signed first/newer profiles through the existing
+finite refreshes. It requires the new escaped name, rejects stale and invalid
+metadata, clears unreadable current data and rejects a signed late profile on a
+retired subscription. Author prefix and selected event ID stay independent of
+name claims. Exact reply selection is observed before close. Post-reconnect
+progress uses an event absent from earlier frames. Raw relay logs retain stale
+injections, and both peers must retire before forced fixture cleanup. An active
+fake sibling must fail the bounded retirement checker.

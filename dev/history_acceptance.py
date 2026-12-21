@@ -2,10 +2,13 @@
 """Actual PTY history/live/thread/reconnect workflow on explicitly granted peers."""
 import asyncio
 import json
+import hashlib
+from pathlib import Path
 import struct
+import time
 import thread_acceptance as ta
 from terminal_vt import require
-from layout_oracle import warning_ready
+from layout_oracle import warning_ready, status_ready
 
 original_role = ta.request_role
 
@@ -20,16 +23,41 @@ def role(message, bundle):
     return original_role(message, bundle)
 
 
+async def retired(peer, budget=2):
+    async with asyncio.timeout(budget):
+        while peer.active:
+            await asyncio.sleep(.005)
+
+
+async def retirement_controls():
+    class Peer:
+        active = set()
+    peer = Peer()
+    await retired(peer, .01)
+    peer.active = {object()}
+    try:
+        await retired(peer, .01)
+    except TimeoutError:
+        return
+    require(False, 'retirement checker accepted active sibling')
+
+
 async def run(command, out):
-    ta.request_role = role
+    await retirement_controls()
     out.mkdir(parents=True, exist_ok=False)
     bundle = ta.load_bundle()
     root = bundle['root']
+    fixture = Path(__file__).resolve().parent / 'fixtures/x6-profiles.json'
+    manifest = json.loads(fixture.with_name('x6-profiles-manifest.json').read_text())
+    require(hashlib.sha256(fixture.read_bytes()).hexdigest() == manifest['sha256'], 'profile fixture hash')
+    profiles = json.loads(fixture.read_text())
+    require(all(event['pubkey'] == bundle['author'] for event in profiles.values()), 'profile author differs')
     cache = out / 'cache.jsonl'
     cache.write_text(json.dumps(root) + '\n')
     sibling = ta.ThreadRelay(bundle)
     await sibling.start()
     sibling.gate.set()
+    ta.request_role = role
     try:
         options = ['--relay', sibling.url, '--reconnect-attempts', '1', '--history-since', str(root['created_at'] - 5), '--history-until', str(root['created_at'] + 5), '--history-page-size', '1', '--history-requests', '4', '--history-deadline-ms', '15000']
         # Case supplies its relay last, so the explicitly supplied sibling is primary.
@@ -41,7 +69,14 @@ async def run(command, out):
             case.command += ['--repair-relay', case.relay.url]
         case.relay.start = start_repair
         async with case:
+            case.forbidden += ('X6_PROFILE_STALE_MUST_NOT_RENDER', 'X6_PROFILE_INVALID_MUST_NOT_RENDER', 'X6_PROFILE_LATE_MUST_NOT_RENDER')
             await case.ready([root['content']])
+            row, _ = case.tty.screen.token(root['content'])
+            metadata = case.tty.screen.row_text(case.tty.screen.grid[row-1])
+            require(root['pubkey'][:12] in metadata and str(root['created_at']) in metadata, 'cached identity/time missing')
+            await case.wait(sibling.ready, 'second source admission before profile')
+            await sibling.deliver('profile', 'EVENT', profiles['first'])
+            await case.wait(lambda: 'X6_PROFILE_FIRST' in case.tty.screen.text(), 'first signed profile')
             await case.wait(sibling.ready, 'second source admission')
             await case.wait(lambda: sibling.by_role('history'), 'primary history request')
             first_history = sibling.by_role('history')[1]
@@ -52,12 +87,18 @@ async def run(command, out):
             await sibling.deliver('history', 'EOSE')
             await case.wait(lambda: case.relay.by_role('history'), 'repair request')
             repair = case.relay.by_role('history')[1]
+            await case.wait(lambda: 'history pending' in case.tty.screen.text() and '1 unresolved gaps' in case.tty.screen.text(), 'gap remains visible during repair')
+            require(case.tty.screen.text().count('coverage unresolved') == 1, 'duplicate coverage warning')
+            await case.relay.deliver('profile', 'EVENT', profiles['newer'])
+            await case.wait(lambda: r'X6_PROFILE_NEW\u{1b}[2J' in case.tty.screen.text(), 'verified newer escaped profile')
+            await sibling.deliver('profile', 'EVENT', profiles['stale'])
             # Repair is outstanding here. Only now release fresh live sibling data.
             await case.relay.deliver('feed', 'EVENT', bundle['unrelated'])
             await case.wait(lambda: bundle['unrelated']['content'] in case.tty.screen.text(), 'live progress during pending repair')
             require('selected ' + root['id'][:12] in case.tty.screen.text(), 'history/live moved selection')
-            await case.relay.deliver('profile', 'EOSE')
             await sibling.deliver('profile', 'EOSE')
+            await case.wait(lambda: sibling.by_role('profile')[1] in sibling.closes and status_ready(case.tty.screen, 'profile eose'), 'stale profile processed')
+            require(r'X6_PROFILE_NEW\u{1b}[2J' in case.tty.screen.text(), 'stale profile replaced current')
             await case.wait(lambda: 'coverage unresolved' in case.tty.screen.text(), 'persistent history warning')
             case.tty.resize(8, 13)
             await case.wait(lambda: case.tty.screen.drawn_after_resize and warning_ready(case.tty.screen, '! unresolved'), 'complete narrow history warning')
@@ -70,23 +111,51 @@ async def run(command, out):
             await case.relay.deliver(root['id'], 'EVENT', bundle['reply'])
             await case.wait(lambda: bundle['reply']['content'] in case.tty.screen.text(), 'actual reply while repair pending')
             require(repair not in case.relay.closes, 'repair retired with thread open')
-            case.tty.send(b'jb')
+            await case.wait(lambda: status_ready(case.tty.screen, 'Loading direct replies') and r'X6_PROFILE_NEW\u{1b}[2J' in case.tty.screen.text(), 'readable profile in complete thread frame')
+            await case.relay.deliver('profile', 'EVENT', profiles['invalid'])
+            await case.relay.deliver('profile', 'EVENT', profiles['unreadable'])
+            await case.wait(lambda: 'profile metadata unreadable' in case.tty.screen.text() and status_ready(case.tty.screen, 'Loading direct replies'), 'complete unreadable profile frame while thread open')
+            require('X6_PROFILE_NEW' not in case.tty.screen.text(), 'unreadable current retained old name')
+            old_profile = case.relay.by_role('profile')[1]
+            await case.relay.deliver('profile', 'EOSE')
+            await case.wait(lambda: old_profile in case.relay.closes, 'finite profile retired')
+            case.tty.send(b'j')
+            await case.wait(lambda: 'selected ' + bundle['reply']['id'][:12] in case.tty.screen.text(), 'exact reply selection before close')
+            case.tty.send(b'b')
             await case.wait(lambda: old_thread in case.relay.closes and 'verified feed' in case.tty.screen.text(), 'thread close preserves feed')
             require(repair not in case.relay.closes, 'thread close canceled repair')
             ws, _ = case.relay.by_role('feed')
-            await ws.send(['EVENT', old_thread, bundle['thread']['events']['late']])
+            stale = ['EVENT', old_thread, bundle['thread']['events']['late']]
+            case.relay.events.append(('out', stale))
+            await ws.send(stale)
             # A fresh legitimate frame provides a barrier after the stale callback.
             await case.relay.deliver('feed', 'EVENT', bundle['after'])
             await case.wait(lambda: bundle['after']['content'] in case.tty.screen.text(), 'feed survives stale thread frame')
             old_ws, old_feed = sibling.by_role('feed')
             await old_ws.frame(struct.pack('!H', 1012), opcode=8)
             await case.wait(lambda: sibling.by_role('feed')[1] != old_feed, 'primary source reconnect')
-            await sibling.deliver('feed', 'EVENT', bundle['after'])
+            require(bundle['unicode']['content'] not in case.tty.screen.text(), 'post-reconnect control was already visible')
+            retired_profile = ['EVENT', old_profile, profiles['late']]
+            case.relay.events.append(('out', retired_profile))
+            await case.relay.by_role('feed')[0].send(retired_profile)
+            await sibling.deliver('feed', 'EVENT', bundle['unicode'])
+            await case.wait(lambda: bundle['unicode']['content'] in case.tty.screen.text(), 'distinct post-reconnect progress')
             await sibling.deliver('feed', 'EOSE')
-            await case.wait(lambda: 'reconnect used 1/1' in case.tty.screen.text(), 'reconnect and history remain visible')
+            await case.wait(lambda: status_ready(case.tty.screen, 'live eose'), 'complete post-reconnect outcome frame')
+            require('reconnect used 1/1' in case.tty.screen.text() and '1 unresolved gaps' in case.tty.screen.text(), 'reconnect or history warning clipped')
+            visible = sorted([bundle[name] for name in ('root', 'reply', 'unrelated', 'after', 'unicode')], key=lambda event: (-event['created_at'], event['id']))
+            require(ta.i1.metadata_witness(case.tty.screen, visible) is not None, 'final signed note metadata incomplete')
+            rows = [case.tty.screen.token(event['content'])[0] for event in visible]
+            require(rows == sorted(rows) and len(set(rows)) == len(rows), 'final visible note order differs')
+            (out / 'oracle.json').write_text(json.dumps({'selected_before_close': bundle['reply']['id'], 'selected_after_close': root['id'], 'visible_final_ids': [event['id'] for event in visible], 'profile_ids': {name:event['id'] for name,event in profiles.items()}, 'post_reconnect_id': bundle['unicode']['id'], 'visible_rows': rows}, indent=2) + '\n')
             require('selected ' + root['id'][:12] in case.tty.screen.text(), 'selection lost across reconnect')
             require(sibling.contacts == 2 and case.relay.contacts == 1, 'unexpected source contact')
+            for peer in (sibling, case.relay):
+                require(list(peer.roles.values()).count('profile') == 1, 'profile demand retried or broadened')
             await case.finish()
+            await retired(sibling)
+            require(not sibling.active, 'sibling socket survived before forced cleanup')
+            (out / 'retirement.json').write_text(json.dumps({'monotonic_ns': time.monotonic_ns(), 'phase': 'before fixture cleanup', 'primary_active': len(sibling.active), 'repair_active': len(case.relay.active)}) + '\n')
         require(not sibling.errors, 'sibling protocol error')
     finally:
         ta.request_role = original_role

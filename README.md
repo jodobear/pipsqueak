@@ -61,8 +61,16 @@ Selection follows event ID during live updates. If selected event leaves newest
 50, selection returns to newest retained note. Arrival count tracks newly observed
 IDs since startup or `g`; skipped intermediate revisions need not count.
 Each note displays up to two wrapped text lines; longer content clipped.
-Full-note scrolling, profile presentation and history interaction remain later
-slices. Thread shows selected root plus up to 49 marked direct replies, verified
+Primary-author metadata includes the current signed profile's `display_name`,
+falling back to `name`, alongside the unchanged public-key prefix and timestamp.
+Names are untrusted claims, escaped with the same terminal rules as note text;
+they grant no routing authority. Stale or invalid profiles cannot replace the
+current name. A signed current profile with unreadable JSON clears the old name
+and shows `profile metadata unreadable`. This local watch uses the existing
+finite profile refreshes; it creates no additional relay request or kind-0 follow.
+Other authors still display their public-key prefix.
+Full-note scrolling and interactive history controls remain later slices.
+Bounded startup history uses the explicit history flags below. Thread shows selected root plus up to 49 marked direct replies, verified
 through same SDK store. Narrow kind-1 `#e` refresh uses configured sources only,
 with existing timeout. Signed relay hints grant no routing authority. Cross-author
 replies stay outside author-only feed. Feed arrivals continue while thread open;
@@ -201,7 +209,7 @@ injected synchronous writers still require promptly draining writes.
 
 Reusable entry points: Config::parse, load_cache, run, run_tui. Runtime accepts
 injected stop future + writer. TUI projects public SDK Timeline.events through
-same runtime. Profile reports expose refresh outcome; profile rendering deferred. Optional secondary view and bounded primary-live reconnect documented in
+same runtime. Profile reports expose refresh outcome; TUI metadata watches the current primary-author profile locally. Optional secondary view and bounded primary-live reconnect documented in
 [resilience contract](docs/resilience.md). Opt-in [restart checkpoints](docs/restart.md) preserve local state. No perf claims.
 
 ## Checks

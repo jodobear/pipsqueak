@@ -1,0 +1,12 @@
+{
+  "sha256": "1fe44c306d0ca6e1459730fceff01755d823a91e203280b41b5e364b7a5485cb",
+  "author": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+  "expected": {
+    "first": "X6_PROFILE_FIRST",
+    "newer": "X6_PROFILE_NEW\\u{1b}[2J",
+    "stale_forbidden": "X6_PROFILE_STALE_MUST_NOT_RENDER",
+    "invalid_forbidden": "X6_PROFILE_INVALID_MUST_NOT_RENDER",
+    "unreadable": "profile metadata unreadable",
+    "late_forbidden": "X6_PROFILE_LATE_MUST_NOT_RENDER"
+  }
+}
