@@ -456,7 +456,10 @@ async fn run_inner(
         .iter()
         .map(|url| pool.relay(url))
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let (client, owner) = WebSocketClient::open(store, Capacity::new(MAX_RELAYS * 2 + 2)?, now);
+    // Each relay may hold a feed, a profile refresh and a thread refresh.
+    // History reads one page at a time. Secondary feeds cannot overlap the TUI.
+    let reads = Capacity::new(MAX_RELAYS * 3 + 1)?;
+    let (client, owner) = WebSocketClient::open(store, reads, now);
     let owner = tokio::spawn(owner);
     let network = tokio::spawn(network);
     let (thread_tx, mut thread_rx) = tokio::sync::mpsc::unbounded_channel();

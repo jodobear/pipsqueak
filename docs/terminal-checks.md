@@ -281,6 +281,14 @@ stays unresolved across later profile, thread and reconnect updates. This does
 not establish complete history or provide automatic continuation after restart.
 Ghostty evidence remains separate from PTY acceptance.
 
+The same gate also opens six and eight explicitly granted sources. It holds every
+feed and profile refresh plus one serial history page pending, then requires one
+exact root-specific reply request on every source. Closing the thread must retire
+all reply requests while history and primary reads remain active; a sibling feed
+must still advance. Quit checks terminal restoration, zero hint contacts and all
+source sockets retired before fixture cleanup. These cases protect availability
+at the maximum read overlap, not throughput or complete reply coverage.
+
 The combined case also delivers signed first/newer profiles through the existing
 finite refreshes. It requires the new escaped name, rejects stale and invalid
 metadata, clears unreadable current data and rejects a signed late profile on a
