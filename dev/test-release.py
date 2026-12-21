@@ -150,7 +150,6 @@ class PreparationTests(unittest.TestCase):
         raise AssertionError(args)
 
     def test_successful_preparation_artifacts_and_checksums(self):
-        self.assertEqual(self.package, tomllib.loads((Path(spec.origin).resolve().parent.parent / 'Cargo.toml').read_text())['package']['name'])
         output = self.root / 'out'
         release.prepare('0.1.0', output)
         identity = json.loads((output / 'release.json').read_text())
@@ -192,7 +191,7 @@ class PreparationTests(unittest.TestCase):
         copied = self.root / 'rustic-applesauce-renamed' / 'dev'
         copied.mkdir(parents=True)
         shutil.copyfile(spec.origin, copied / 'release.py')
-        shutil.copyfile(__file__, copied / 'test-release.py')
+        shutil.copyfile(Path(spec.origin).with_name('test-release.py'), copied / 'test-release.py')
         (copied.parent / 'Cargo.toml').write_text(
             '[package]\nname="applecider-timeline"\nversion="0.1.0"\n')
         result = subprocess.run(
@@ -201,6 +200,8 @@ class PreparationTests(unittest.TestCase):
             text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn('Ran 1 test', result.stdout)
+        identities = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
+        self.assertEqual([item['package'] for item in identities], ['applecider-timeline'])
 
     def test_preflight_validates_without_compiler_or_output(self):
         manifest, notes = release.validate('0.1.0')
