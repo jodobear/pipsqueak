@@ -8,10 +8,12 @@ import struct
 from pathlib import Path
 import thread_acceptance as ta
 from terminal_vt import require
+from scroll_checks import controls, reverse_selected, final_capture
 from layout_oracle import full_note_ready, last_row_ready
 
 async def run(command, out):
     out.mkdir(parents=True, exist_ok=False)
+    (out / 'controls.json').write_text(json.dumps({'rejected': controls()}) + '\n')
     root = Path(__file__).resolve().parent / 'fixtures/scroll-note.json'
     digest = json.loads(root.with_name('scroll-manifest.json').read_text())['sha256']
     require(hashlib.sha256(root.read_bytes()).hexdigest() == digest, 'scroll fixture hash')
@@ -29,11 +31,13 @@ async def run(command, out):
         case.tty.send(b'v')
         await case.wait(lambda: full_note_ready(case.tty.screen), 'enter full-note view')
         require(selected in case.tty.screen.text(), 'full view changed selected ID')
+        reverse_selected(case.tty.screen)
         case.tty.send(b'J' * 512)
         await case.wait(lambda: full_note_ready(case.tty.screen) and 'SCROLL_END' in case.tty.screen.text(), 'scroll beyond summary and 4096-character cap')
         await case.relay.deliver('feed', 'EVENT', bundle['unrelated'])
         await case.wait(lambda: full_note_ready(case.tty.screen) and '2 notes  ·  1 new' in case.tty.screen.text(), 'feed progress while full note open')
         require(selected in case.tty.screen.text() and 'SCROLL_END' in case.tty.screen.text(), 'arrival moved selection or scroll')
+        reverse_selected(case.tty.screen)
         case.tty.send(b'K' * 512)
         await case.wait(lambda: full_note_ready(case.tty.screen) and 'SCROLL_START' in case.tty.screen.text(), 'scroll to start')
         case.tty.send(b'J' * 512)
@@ -42,14 +46,21 @@ async def run(command, out):
         await case.wait(lambda: full_note_ready(case.tty.screen) and 'coverage unresolved' in case.tty.screen.text(), 'unresolved while full note open')
         case.tty.resize(8, 13)
         await case.wait(lambda: case.tty.screen.drawn_after_resize and full_note_ready(case.tty.screen) and any(line.startswith('! unresolved') for line in case.tty.screen.text().splitlines()), 'narrow full-note warning')
-        require(any(line.startswith('>') for line in case.tty.screen.text().splitlines()), 'narrow selection missing')
+        reverse_selected(case.tty.screen)
         case.tty.resize(28, 120)
         await case.wait(lambda: case.tty.screen.drawn_after_resize and full_note_ready(case.tty.screen) and 'SCROLL_END' in case.tty.screen.text(), 'restored scroll position')
         case.tty.send(b'b')
         await case.wait(lambda: last_row_ready(case.tty.screen) and 'Full note' not in case.tty.screen.text() and bundle['unrelated']['content'] in case.tty.screen.text(), 'return to live feed')
         require(selected in case.tty.screen.text(), 'return lost selected note')
+        reverse_selected(case.tty.screen)
         require(len(case.relay.requests) == requests, 'scrolling created remote demand')
         await case.finish()
+    peer = json.loads((out / 'pty/relay.json').read_text())
+    peer.update(tasks=len(case.relay.tasks), retiring=len(case.relay.retiring))
+    sentinel = json.loads((out / 'pty/sentinel.json').read_text())
+    sentinel['errors'] = list(case.sentinel.errors)
+    final_capture(peer, sentinel, bundle['author'], bytes(case.tty.raw), case.forbidden)
+    (out / 'final.json').write_text(json.dumps({'peer': peer, 'sentinel': sentinel}, indent=2) + '\n')
     (out / 'result.json').write_text(json.dumps({'case': 'full-note-scroll', 'passed': True}) + '\n')
 
 if __name__ == '__main__':

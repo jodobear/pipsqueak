@@ -313,3 +313,10 @@ scroll bounds, stable ID/offset through feed progress, narrow unresolved warning
 resize, return and terminal/socket cleanup. Repeat with Python `-O`. The native
 `full_note_scroll_is_bounded_unicode_safe_and_selection_stable` test checks tiny
 widths, saturation, sanitization and content beyond 4096 characters.
+
+Full-note acceptance also requires an independently reverse-styled selected row
+and final 1/0 source/hint contacts after teardown, exactly one feed and one profile
+filter, no late peer errors and zero remaining work. Eighteen altered final/style
+controls run before launching the child. The native cache-bound test reconstructs
+control-heavy and combining text at narrow widths and checks frame-byte bounds,
+cache reuse, ordered scroll saturation, clamped selection and quit before layout.

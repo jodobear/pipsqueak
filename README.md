@@ -49,7 +49,8 @@ metadata labels depth 0, direct replies depth 1 with indented content. Enter wit
 this direct-only view does not recursively open another level. Escape returns
 to feed. `t`/`b` provide alternate open/close keys. `q`, Ctrl-C or Ctrl-D quits without Enter.
 SIGINT, SIGTERM and SIGHUP also request shutdown. Handlers register before raw
-mode entry. Resize redraws within 50 ms when output drains. Small terminals
+mode entry. Resize uses the existing 50 ms poll when output drains; full-note reflow adds
+work proportional to the accepted note size. Small terminals
 show size notice; quit stays available. Unresolved coverage keeps its full
 warning where it fits. Below 20 columns, `! unresolved` contracts to a distinct
 `!` warning marker, separate from selected `>`. A one-row terminal prioritizes
@@ -108,7 +109,11 @@ retain generation checks; updates keep their existing runtime scheduling.
 
 One coalesced SDK snapshot, one pending frame; no render queue or blocking I/O
 worker. SDK store limits below still apply. Rendering bounds: 240 columns,
-80 rows, first 4096 characters per visible note, 256 status characters. Larger
+80 rows, first 4096 characters per summary, 256 status characters. Full-note
+view caches the accepted selected text and a sparse row index; it rebuilds on
+selected ID or width changes. Initial formatting/reflow scales with note size.
+Zero-width runs soft-wrap after a bounded scalar count per row, so frame bytes
+depend on viewport size rather than note length. No accepted text is discarded. Larger
 terminals use upper-left bounded area. Intermediate frames may be skipped;
 a partially written frame finishes before replacement. Full output leaves feed
 and input polling active. Shutdown cancels reads, awaits both original drivers,

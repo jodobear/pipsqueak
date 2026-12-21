@@ -57,6 +57,10 @@ struct View {
     root_id: Option<String>,
     full_note: bool,
     note_offset: usize,
+    note_layout: RefCell<Option<CachedNote>>,
+    pending_scroll: Vec<isize>,
+    #[cfg(test)]
+    note_builds: std::cell::Cell<usize>,
     status: String,
     updates: usize,
     generation: u64,
@@ -138,23 +142,52 @@ impl View {
             self.leave_note()
         }
     }
-    fn scroll_note(&mut self, delta: isize, columns: usize) {
+    fn with_note<R>(&self, columns: usize, f: impl FnOnce(&NoteLayout) -> R) -> Option<R> {
+        let event = self.page.as_ref()?.events.get(self.index())?.as_event();
+        let indent = self.content_indent(&event.id);
+        let mut cached = self.note_layout.borrow_mut();
+        if cached.as_ref().is_none_or(|note| {
+            note.id != event.id || note.columns != columns || note.indent != indent
+        }) {
+            *cached = Some(CachedNote {
+                id: event.id.clone(),
+                columns,
+                indent,
+                layout: NoteLayout::new(&event.content, columns.saturating_sub(indent + 1).max(1)),
+            });
+            #[cfg(test)]
+            self.note_builds.set(self.note_builds.get() + 1);
+        }
+        Some(f(&cached.as_ref().expect("initialized note").layout))
+    }
+    fn content_indent(&self, id: &str) -> usize {
+        if self.root_id.as_ref().is_some_and(|root| root != id) {
+            4
+        } else {
+            2
+        }
+    }
+    fn apply_scroll(&mut self, columns: usize) {
         if !self.full_note {
+            self.pending_scroll.clear();
             return;
         }
-        let count = self
-            .page
-            .as_ref()
-            .and_then(|p| p.events.get(self.index()))
-            .map_or(1, |event| {
-                note_window(&event.as_event().content, columns, 0, 0).1
-            });
-        self.note_offset = self
-            .note_offset
-            .min(count.saturating_sub(1))
-            .saturating_add_signed(delta)
-            .min(count.saturating_sub(1));
-        self.generation += 1;
+        let max = self
+            .with_note(columns, |layout| layout.lines.saturating_sub(1))
+            .unwrap_or(0);
+        let old = self.note_offset;
+        self.note_offset = self.note_offset.min(max);
+        for delta in self.pending_scroll.drain(..) {
+            self.note_offset = self.note_offset.saturating_add_signed(delta).min(max);
+        }
+        if self.note_offset != old {
+            self.generation += 1;
+        }
+    }
+    #[cfg(test)]
+    fn scroll_note(&mut self, delta: isize, columns: usize) {
+        self.pending_scroll.push(delta);
+        self.apply_scroll(columns);
     }
     fn leave_note(&mut self) -> bool {
         if !self.full_note {
@@ -162,6 +195,7 @@ impl View {
         }
         self.full_note = false;
         self.note_offset = 0;
+        self.pending_scroll.clear();
         self.generation += 1;
         true
     }
@@ -171,8 +205,12 @@ impl View {
                 .index()
                 .saturating_add_signed(delta)
                 .min(page.events.len().saturating_sub(1));
-            self.note_offset = 0;
-            self.selected = page.events.get(i).map(|e| e.as_event().id.clone());
+            let selected = page.events.get(i).map(|e| e.as_event().id.clone());
+            if selected != self.selected {
+                self.note_offset = 0;
+                self.pending_scroll.clear();
+            }
+            self.selected = selected;
             self.generation += 1;
         }
     }
@@ -196,6 +234,8 @@ impl View {
             .any(|e| Some(&e.as_event().id) == self.selected.as_ref())
         {
             self.note_offset = 0;
+            self.pending_scroll.clear();
+            self.note_layout.get_mut().take();
             self.selected = page.events.first().map(|e| e.as_event().id.clone());
         }
         self.generation += 1;
@@ -450,44 +490,84 @@ fn clipped(text: &str, columns: usize) -> String {
         })
         .collect()
 }
-// All accepted content is available; only viewport rows are presented.
-// Every loop consumes a scalar even when a wide glyph cannot fit a tiny window.
-fn note_window(content: &str, columns: usize, offset: usize, rows: usize) -> (Vec<String>, usize) {
-    let text = terminal_text(content, usize::MAX);
-    let width = columns.saturating_sub(1).max(1);
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    let mut count: usize = 0;
-    let mut used = 0;
-    let mut finish = |line: &mut String| {
-        if count >= offset && lines.len() < rows {
-            lines.push(std::mem::take(line));
-        } else {
-            line.clear();
-        }
-        count += 1;
-    };
-    for ch in text.chars() {
-        let n = ch.width().unwrap_or(0);
-        if used + n > width && !line.is_empty() {
-            finish(&mut line);
-            used = 0;
-        }
-        if n > width {
-            line.push('?');
-            used += 1;
-        } else {
-            line.push(ch);
-            used += n;
-        }
-    }
-    finish(&mut line);
-    (lines, count)
+// One sanitized selected note and a sparse row index per view, never a render queue.
+struct CachedNote {
+    id: String,
+    columns: usize,
+    indent: usize,
+    layout: NoteLayout,
 }
-
+struct NoteLayout {
+    text: String,
+    width: usize,
+    checkpoints: Vec<usize>,
+    lines: usize,
+}
+impl NoteLayout {
+    const STRIDE: usize = 128;
+    fn new(content: &str, width: usize) -> Self {
+        let mut layout = Self {
+            text: terminal_text(content, usize::MAX),
+            width: width.max(1),
+            checkpoints: Vec::new(),
+            lines: 0,
+        };
+        let mut position = 0;
+        loop {
+            if layout.lines.is_multiple_of(Self::STRIDE) {
+                layout.checkpoints.push(position);
+            }
+            layout.lines += 1;
+            position = layout.row_end(position);
+            if position >= layout.text.len() {
+                break;
+            }
+        }
+        layout
+    }
+    fn row_end(&self, start: usize) -> usize {
+        let mut used = 0;
+        // Zero-width runs also consume a bounded row budget, without dropping text.
+        let limit = self.width.min(4096);
+        for (count, (offset, ch)) in self.text[start..].char_indices().enumerate() {
+            let next = ch.width().unwrap_or(0);
+            if count > 0 && (used + next > self.width || count >= limit) {
+                return start + offset;
+            }
+            used += next.min(self.width);
+        }
+        self.text.len()
+    }
+    fn window(&self, offset: usize, rows: usize) -> Vec<String> {
+        let offset = offset.min(self.lines.saturating_sub(1));
+        let checkpoint = offset / Self::STRIDE;
+        let mut position = self.checkpoints[checkpoint];
+        for _ in checkpoint * Self::STRIDE..offset {
+            position = self.row_end(position);
+        }
+        let mut result = Vec::new();
+        for _ in offset..offset.saturating_add(rows).min(self.lines) {
+            let end = self.row_end(position);
+            result.push(
+                self.text[position..end]
+                    .chars()
+                    .map(|ch| {
+                        if ch.width().unwrap_or(0) > self.width {
+                            '?'
+                        } else {
+                            ch
+                        }
+                    })
+                    .collect(),
+            );
+            position = end;
+        }
+        result
+    }
+}
 #[cfg(test)]
 fn note_lines(content: &str, columns: usize) -> Vec<String> {
-    note_window(content, columns, 0, usize::MAX).0
+    NoteLayout::new(content, columns.saturating_sub(3).max(1)).window(0, usize::MAX)
 }
 
 fn frame(view: &View, columns: usize, rows: usize) -> Vec<u8> {
@@ -595,12 +675,14 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
                 ),
             ));
             if view.full_note {
-                let count = note_window(&event.content, columns, 0, 0).1;
-                let offset = view.note_offset.min(count.saturating_sub(1));
-                let (wrapped, _) =
-                    note_window(&event.content, columns, offset, body_rows.saturating_sub(1));
+                let wrapped = view
+                    .with_note(columns, |layout| {
+                        layout.window(view.note_offset, body_rows.saturating_sub(1))
+                    })
+                    .unwrap_or_default();
+                let indent = " ".repeat(view.content_indent(&event.id));
                 for line in wrapped {
-                    lines.push((false, line));
+                    lines.push((false, format!("{indent}{line}")));
                 }
                 continue;
             }
@@ -694,6 +776,14 @@ impl Keys {
         self.consume_sized(bytes, view, 80)
     }
     fn consume_sized(&mut self, bytes: &[u8], view: &mut View, columns: usize) -> bool {
+        for bytes in bytes.chunks(256) {
+            if self.consume_batch(bytes, view, columns) {
+                return true;
+            }
+        }
+        false
+    }
+    fn consume_batch(&mut self, bytes: &[u8], view: &mut View, columns: usize) -> bool {
         for &byte in bytes {
             // Stop keys work even after incomplete/unknown escape sequences.
             if matches!(byte, b'q' | 3 | 4) {
@@ -715,6 +805,8 @@ impl Keys {
             if self.0 == 0 && byte == b'g' {
                 view.close_thread();
                 view.move_by(isize::MIN);
+                view.note_offset = 0;
+                view.pending_scroll.clear();
                 view.updates = 0;
                 continue;
             }
@@ -738,10 +830,11 @@ impl Keys {
                 (0, b'v') => {
                     active.full_note = !active.full_note;
                     active.note_offset = 0;
+                    active.pending_scroll.clear();
                     active.generation += 1;
                 }
-                (0, b'J') => active.scroll_note(1, columns),
-                (0, b'K') => active.scroll_note(-1, columns),
+                (0, b'J') if active.full_note => active.pending_scroll.push(1),
+                (0, b'K') if active.full_note => active.pending_scroll.push(-1),
                 (0, b'j') => active.move_by(1),
                 (0, b'k') => active.move_by(-1),
                 (0, b'g') => {
@@ -754,6 +847,16 @@ impl Keys {
                 // The renderer tracks the outer view even while displaying a child.
                 view.generation += 1;
             }
+        }
+        let in_thread = view.thread.is_some();
+        let active = match view.thread {
+            Some(ref mut child) => child.as_mut(),
+            None => &mut *view,
+        };
+        let generation = active.generation;
+        active.apply_scroll(columns);
+        if in_thread && active.generation != generation {
+            view.generation += 1;
         }
         false
     }
@@ -1783,6 +1886,12 @@ mod tests {
             assert_eq!(view.note_offset, wrapped.len() - 1);
             keys.consume_sized(b"J", &mut view, width);
             assert_eq!(view.note_offset, wrapped.len() - 1);
+            keys.consume_sized(b"JJJK", &mut view, width);
+            assert_eq!(
+                view.note_offset,
+                wrapped.len() - 2,
+                "batch preserves ordered saturation"
+            );
             view.scroll_note(isize::MIN, width);
             assert_eq!(view.note_offset, 0);
         }
@@ -1801,8 +1910,18 @@ mod tests {
         view.timeline(&timeline);
         assert_eq!(view.selected, selected);
         assert_eq!(view.note_offset, offset);
-        let mut with_siblings = notes();
-        with_siblings.push(timeline.events[0].clone());
+        keys.consume(b"k", &mut view);
+        assert_eq!(view.note_offset, offset, "clamped identity retains offset");
+        // Both notes are long: clamping to a short sibling must not hide a lost reset.
+        let sibling = EventBuilder::new(Kind::TextNote, format!("SECOND {content}"))
+            .custom_created_at(Timestamp::from_secs(499))
+            .finalize(&SigningKeys::generate())
+            .unwrap();
+        let sibling = VerifiedEvent::try_from(
+            serde_json::from_value::<Event>(serde_json::to_value(sibling).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let with_siblings = vec![sibling, timeline.events[0].clone()];
         view.timeline(&page(&with_siblings));
         keys.consume(b"j", &mut view);
         assert_ne!(view.selected, selected);
@@ -1827,6 +1946,80 @@ mod tests {
         keys.escape(&mut view);
         assert!(view.thread.is_some());
         assert!(!view.thread.as_ref().unwrap().full_note);
+    }
+
+    #[test]
+    fn full_note_cache_bounds_combining_control_runs_and_frame_work() {
+        use nostr::prelude::{EventBuilder, FinalizeEvent, Keys as SigningKeys, Kind, Timestamp};
+        let keys = SigningKeys::generate();
+        for (content, expected) in [
+            (
+                format!("head{}tail", "\u{301}".repeat(120000)),
+                format!("head{}tail", "\u{301}".repeat(120000)),
+            ),
+            (
+                format!("head{}tail", "\x1b".repeat(32768)),
+                format!("head{}tail", "\\u{1b}".repeat(32768)),
+            ),
+        ] {
+            let signed = EventBuilder::new(Kind::TextNote, content)
+                .custom_created_at(Timestamp::from_secs(500))
+                .finalize(&keys)
+                .unwrap();
+            let note = VerifiedEvent::try_from(
+                serde_json::from_value::<Event>(serde_json::to_value(signed).unwrap()).unwrap(),
+            )
+            .unwrap();
+            let timeline = page(&[note]);
+            let mut view = View::default();
+            view.timeline(&timeline);
+            let mut input = Keys::default();
+            input.consume(b"v", &mut view);
+            input.consume(&[b'J'; 128], &mut view);
+            input.consume(&[b'K'; 128], &mut view);
+            view.timeline(&timeline);
+            let painted = frame(&view, 80, 24);
+            assert_eq!(
+                view.note_builds.get(),
+                1,
+                "layout reused for keys and paint"
+            );
+            assert!(
+                painted.len() <= 24 * (80 * 4 + 64),
+                "zero-width content cannot inflate frame"
+            );
+            input.consume(b"k", &mut view);
+            assert_eq!(
+                view.note_builds.get(),
+                1,
+                "clamped selection does not rebuild"
+            );
+            for columns in [1, 2, 13, 240] {
+                let painted = frame(&view, columns, 8);
+                assert!(
+                    painted.len() <= 8 * (columns * 4 + 64),
+                    "viewport bounds frame bytes"
+                );
+                view.with_note(columns, |layout| {
+                    assert_eq!(layout.text, expected, "all accepted text retained");
+                    assert!(layout.checkpoints.len() <= layout.lines / 128 + 1);
+                    let mut recovered = String::new();
+                    for offset in (0..layout.lines).step_by(31) {
+                        recovered.push_str(&layout.window(offset, 31).concat());
+                    }
+                    assert_eq!(recovered, expected, "soft wraps preserve every scalar");
+                })
+                .unwrap();
+            }
+            let mut cold = View::default();
+            cold.timeline(&timeline);
+            assert!(Keys::default().consume(b"vJq", &mut cold));
+            assert_eq!(
+                cold.note_builds.get(),
+                0,
+                "quit does not format deferred keys"
+            );
+        }
     }
 
     #[test]
