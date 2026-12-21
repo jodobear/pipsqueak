@@ -92,4 +92,3 @@ async def run(command, out):
         ta.request_role = original_role
         await sibling.close()
         (out / 'sibling.json').write_text(json.dumps({'events': sibling.events, 'contacts': sibling.contacts, 'errors': sibling.errors, 'active': len(sibling.active), 'tasks': len(sibling.tasks)}, indent=2) + '\n')
-
