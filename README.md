@@ -1,7 +1,7 @@
 # applecider-timeline
 
 Read-only Rust timeline client, E1 + E2a + E2b + E2c, plus terminal feed and selected direct replies.
-Linux native CLI; opt-in `--tui`. History UI deferred.
+Linux native CLI; opt-in `--tui` with bounded startup history.
 SDK owns verification, storage, sorting, relay pool. Exact SDK rev pinned in
 Cargo.toml; Cargo.lock committed. No SDK internals used.
 
@@ -69,7 +69,7 @@ replies stay outside author-only feed. Feed arrivals continue while thread open;
 `Feed: N new` shows progress. Escape cancels unfinished reply refresh and retires
 observer callbacks; accepted historical rows stay retained. EOSE ends finite reply
 refresh, so later replies require reopening. Legacy/unmarked ancestry and nested
-thread expansion remain unsupported. History, repair and secondary-author options remain rejected with `--tui`.
+thread expansion remain unsupported. History and explicit repair options also work with `--tui`. Paging runs alongside feed and direct replies; its persistent footer reports pending, gaps and final outcome without claiming coverage. Secondary-author options remain rejected with `--tui`.
 Opt in to primary-feed reconnect with `--reconnect-attempts 1`, up to 3.
 Default 0 disables reconnect. The same typed interruption policy and lifetime
 budget as headless mode apply. Cached rows and selection remain local across

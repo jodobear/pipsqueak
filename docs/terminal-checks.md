@@ -266,3 +266,17 @@ under the reserved last-column margin; quit still works. Deterministic frame
 checks also replace the feed while a thread is open, so its root breadcrumb
 cannot accidentally follow the new feed selection. These checks run in native
 CI and committed SDK replay alongside all previous cases.
+
+## Combined startup history
+
+`python3 -B dev/check-history --out NEW_DIRECTORY -- BINARY` runs the combined
+cached-feed, two-source history, sibling live, direct-thread close and reconnect
+path in one actual PTY. It also runs as `history-live-thread` within
+`dev/check-hierarchy`. Repair EOSE stays withheld while a sibling live note and
+reply render. Closing the thread must leave repair active, preserve selection,
+reject an unseen old-subscription event and retain subsequent feed progress.
+Both peers stay explicitly granted; no signed hint grants contact. Final quit
+checks terminal restoration and owned socket/process cleanup. History footer
+stays unresolved across later profile, thread and reconnect updates. This does
+not establish complete history or provide automatic continuation after restart.
+Ghostty evidence remains separate from PTY acceptance.

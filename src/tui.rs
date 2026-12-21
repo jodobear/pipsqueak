@@ -53,6 +53,7 @@ struct View {
     generation: u64,
     cached: bool,
     continuity: String,
+    history: String,
     thread: Option<Box<View>>,
     thread_generation: u64,
     commands: Option<tokio::sync::mpsc::Sender<crate::thread::Command>>,
@@ -190,6 +191,18 @@ impl Output for Projection {
         let kind = value["type"].as_str().unwrap_or("update");
         if kind != "snapshot" && kind != "stopped" {
             let mut view = self.view.borrow_mut();
+            if kind.starts_with("history-") {
+                view.history = match kind {
+                    "history-request" => "pending".into(),
+                    "history-gap" => "gap unresolved".into(),
+                    "history-end" => format!(
+                        "{} · {} unresolved gaps",
+                        value["end"].as_str().unwrap_or("unknown"),
+                        value["unresolved_repairs"].as_array().map_or(0, Vec::len)
+                    ),
+                    _ => view.history.clone(),
+                };
+            }
             if matches!(kind, "live-retry" | "live-exhausted") {
                 let summary = if kind == "live-retry" {
                     format!("reconnect used {}/{}", value["attempt"], value["limit"])
@@ -375,7 +388,15 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             "Applecider / verified feed".into()
         },
     )];
-    let footer = if feed.continuity.is_empty() { 2 } else { 3 };
+    let continuity = if feed.history.is_empty() {
+        feed.continuity.clone()
+    } else {
+        format!(
+            "coverage unresolved · history {} · {}",
+            feed.history, feed.continuity
+        )
+    };
+    let footer = if continuity.is_empty() { 2 } else { 3 };
     let count = view.page.as_ref().map_or(0, |p| p.events.len());
     lines.push((
         false,
@@ -447,11 +468,11 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
     while lines.len() < rows.saturating_sub(footer) {
         lines.push((false, String::new()));
     }
-    if !feed.continuity.is_empty() {
+    if !continuity.is_empty() {
         lines.push((
             false,
             if columns >= 20 {
-                feed.continuity.clone()
+                continuity.clone()
             } else {
                 "! unresolved".into()
             },
@@ -1417,6 +1438,32 @@ mod tests {
         }
         let text = String::from_utf8(frame(&view, 13, 1)).unwrap();
         assert!(text.starts_with("\x1b[H\x1b[2J\x1b[1;1H\x1b[1m! unresolved"));
+    }
+
+    #[test]
+    fn history_warning_survives_profile_thread_and_reconnect_status() {
+        let mut projection = Projection::default();
+        projection.timeline(&page(&notes())).unwrap();
+        projection.emit(json!({"type":"history-gap"})).unwrap();
+        projection
+            .emit(json!({"type":"profile","end":"eose"}))
+            .unwrap();
+        projection.view.borrow_mut().open_thread();
+        projection
+            .emit(json!({"type":"live-retry","relay":"ws://127.0.0.1:1","attempt":1,"limit":1}))
+            .unwrap();
+        let text = String::from_utf8(frame(&projection.view.borrow(), 240, 28)).unwrap();
+        assert!(text.contains("history gap unresolved"));
+        assert!(text.contains("reconnect used 1/1"));
+        projection.view.borrow_mut().close_thread();
+        projection.emit(json!({"type":"history-end","end":"interrupted","unresolved_repairs":[{"resolved":false}]})).unwrap();
+        projection
+            .emit(json!({"type":"live","end":"eose"}))
+            .unwrap();
+        let text = String::from_utf8(frame(&projection.view.borrow(), 240, 28)).unwrap();
+        assert!(text.contains("history interrupted · 1 unresolved gaps"));
+        let narrow = String::from_utf8(frame(&projection.view.borrow(), 13, 8)).unwrap();
+        assert!(narrow.contains("! unresolved"));
     }
 
     #[test]

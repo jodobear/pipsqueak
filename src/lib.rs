@@ -130,8 +130,8 @@ impl Config {
             return Err("at least one --relay required".into());
         }
         let history = history::Options::parse(history_options, &relays)?;
-        if tui && (history.is_some() || secondary.is_some()) {
-            return Err("--tui currently excludes history and secondary-author options".into());
+        if tui && secondary.is_some() {
+            return Err("--tui currently excludes secondary-author options".into());
         }
         if cache.is_some() == checkpoint_in.is_some() {
             return Err("exactly one of --cache or --checkpoint-in required".into());
