@@ -177,7 +177,12 @@ impl Output for Projection {
                 name: content
                     .as_ref()
                     .ok()
-                    .and_then(|content| content.display_name().or_else(|| content.name()))
+                    .and_then(|content| {
+                        content
+                            .display_name()
+                            .filter(|name| !name.trim().is_empty())
+                            .or_else(|| content.name())
+                    })
                     .filter(|name| !name.trim().is_empty())
                     .map(|name| terminal_text(name, 64)),
                 unreadable: content.is_err(),
@@ -1548,6 +1553,41 @@ mod tests {
             VerifiedEvent::try_from(serde_json::from_value::<Event>(value.clone()).unwrap())
                 .unwrap()
         };
+        // Sign each metadata variant and project the verified current slot.
+        use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Timestamp};
+        let keys = Keys::generate();
+        let fallback_author = keys.public_key().to_hex();
+        let mut fallback_store = EventStore::new();
+        let mut fallback_watch = fallback_store.watch_profile(&fallback_author).unwrap();
+        let mut fallback_projection = Projection::default();
+        fallback_projection
+            .profile(&fallback_watch.next().await.unwrap())
+            .unwrap();
+        for (index, content, expected) in [
+            (0, r#"{"display_name":" \t","name":"Alice"}"#, Some("Alice")),
+            (
+                1,
+                r#"{"display_name":"Display","name":"Alice"}"#,
+                Some("Display"),
+            ),
+            (2, r#"{"display_name":" ","name":" \t"}"#, None),
+            (3, r#"{"name":"Fallback"}"#, Some("Fallback")),
+        ] {
+            let signed = EventBuilder::new(Kind::Metadata, content)
+                .custom_created_at(Timestamp::from_secs(200 + index))
+                .finalize(&keys)
+                .unwrap();
+            let value = serde_json::to_value(signed).unwrap();
+            fallback_store.insert(verified(&value), None, u64::MAX);
+            fallback_projection
+                .profile(&fallback_watch.next().await.unwrap())
+                .unwrap();
+            let view = fallback_projection.view.borrow();
+            let label = view.profile.as_ref().unwrap();
+            assert_eq!(label.name.as_deref(), expected);
+            assert_eq!(label.author, fallback_author);
+            assert!(!label.unreadable);
+        }
         let mut store = EventStore::new();
         let mut watch = store.watch_profile(author).unwrap();
         let mut projection = Projection::default();

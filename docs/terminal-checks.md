@@ -297,3 +297,10 @@ name claims. Exact reply selection is observed before close. Post-reconnect
 progress uses an event absent from earlier frames. Raw relay logs retain stale
 injections, and both peers must retire before forced fixture cleanup. An active
 fake sibling must fail the bounded retirement checker.
+
+The combined history gate validates exact history ranges and one filter per
+request after shutdown drain, checks the full capture for stale text, and verifies
+final source/hint contact counts and retirement. Altered receipts must fail these
+checks. Teardown fault controls inject close and evidence-write errors separately
+and together, with and without a body failure; every peer close must be attempted
+before any evidence write, and every failure must remain observable.

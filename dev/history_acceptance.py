@@ -6,6 +6,8 @@ import hashlib
 from pathlib import Path
 import struct
 import time
+import sys
+from history_checks import close_peers, controls, postdrain
 import thread_acceptance as ta
 from terminal_vt import require
 from layout_oracle import warning_ready, status_ready
@@ -44,6 +46,7 @@ async def retirement_controls():
 
 async def combined(command, out):
     await retirement_controls()
+    await controls()
     out.mkdir(parents=True, exist_ok=False)
     bundle = ta.load_bundle()
     root = bundle['root']
@@ -159,8 +162,8 @@ async def combined(command, out):
         require(not sibling.errors, 'sibling protocol error')
     finally:
         ta.request_role = original_role
-        await sibling.close()
-        (out / 'sibling.json').write_text(json.dumps({'events': sibling.events, 'contacts': sibling.contacts, 'errors': sibling.errors, 'active': len(sibling.active), 'tasks': len(sibling.tasks)}, indent=2) + '\n')
+        await close_peers([(sibling, out / 'sibling.json')], sys.exception())
+    postdrain(out, bundle)
 
 
 async def read_budget(command, out, count):
@@ -228,11 +231,8 @@ async def read_budget(command, out, count):
                 'history_requests': 1, 'active_before_cleanup': [len(peer.active) for peer in peers]}) + '\n')
     finally:
         ta.request_role = previous_role
-        for index, peer in enumerate(siblings):
-            await peer.close()
-            (out / ('source-' + str(index) + '.json')).write_text(json.dumps({
-                'events': peer.events, 'errors': peer.errors, 'contacts': peer.contacts,
-                'active': len(peer.active), 'tasks': len(peer.tasks)}, indent=2) + '\n')
+        await close_peers([(peer, out / ('source-' + str(index) + '.json'))
+                           for index, peer in enumerate(siblings)], sys.exception())
 
 
 async def run(command, out):

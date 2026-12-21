@@ -9,6 +9,8 @@ import subprocess
 import textwrap
 from pathlib import Path
 import tempfile
+import tomllib
+import shutil
 import unittest
 from unittest.mock import patch
 
@@ -93,7 +95,7 @@ class PreparationTests(unittest.TestCase):
         self.previous = Path.cwd()
         os.chdir(self.root)
         self.addCleanup(os.chdir, self.previous)
-        self.package = 'applecider' if 'rustic-applesauce' in str(Path(spec.origin).resolve()) else 'applecider-cli'
+        self.package = tomllib.loads((Path(spec.origin).resolve().parent.parent / 'Cargo.toml').read_text())['package']['name']
         self.host = 'x86_64-unknown-linux-gnu'
         self.commands = []
         (self.root / 'Cargo.toml').write_text(
@@ -148,6 +150,7 @@ class PreparationTests(unittest.TestCase):
         raise AssertionError(args)
 
     def test_successful_preparation_artifacts_and_checksums(self):
+        self.assertEqual(self.package, tomllib.loads((Path(spec.origin).resolve().parent.parent / 'Cargo.toml').read_text())['package']['name'])
         output = self.root / 'out'
         release.prepare('0.1.0', output)
         identity = json.loads((output / 'release.json').read_text())
@@ -185,6 +188,20 @@ class PreparationTests(unittest.TestCase):
                 self.assertFalse(output.exists())
         self.assertFalse(any(c[0] == 'cargo' for c in self.commands))
 
+    def test_identity_survives_renamed_checkout(self):
+        copied = self.root / 'rustic-applesauce-renamed' / 'dev'
+        copied.mkdir(parents=True)
+        shutil.copyfile(spec.origin, copied / 'release.py')
+        shutil.copyfile(__file__, copied / 'test-release.py')
+        (copied.parent / 'Cargo.toml').write_text(
+            '[package]\nname="applecider-timeline"\nversion="0.1.0"\n')
+        result = subprocess.run(
+            [sys.executable, '-B', str(copied / 'test-release.py'),
+             'PreparationTests.test_successful_preparation_artifacts_and_checksums'],
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn('Ran 1 test', result.stdout)
+
     def test_preflight_validates_without_compiler_or_output(self):
         manifest, notes = release.validate('0.1.0')
         self.assertEqual(manifest['package']['name'], self.package)
@@ -204,7 +221,7 @@ class CargoPreparationTests(unittest.TestCase):
     """Run the CLI against tiny committed crates, local Git SDK, and real Cargo."""
     def test_real_cargo_preparation_and_preflight(self):
         helper = Path(spec.origin).resolve()
-        library = 'rustic-applesauce' in str(helper)
+        library = tomllib.loads((helper.parent.parent / 'Cargo.toml').read_text())['package']['name'] == 'applecider'
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             sdk = root / 'sdk'
