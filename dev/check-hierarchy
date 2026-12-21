@@ -91,6 +91,11 @@ async def narrow(command, out, bundle, cache):
         await case.finish()
 
 
+async def history(command, out, bundle, cache):
+    from history_acceptance import run as combined
+    await combined(command, out)
+
+
 async def run(args):
     command = args.command[1:] if args.command[:1] == ['--'] else args.command
     require(bool(command), 'missing explicit command')
@@ -99,7 +104,7 @@ async def run(args):
     cache = args.out / 'cache.jsonl'
     cache.write_text(json.dumps(bundle['root']) + '\n')
     results = []
-    for name, case in [('identity', identity), ('thread-context', thread), ('narrow-warning', narrow)]:
+    for name, case in [('identity', identity), ('thread-context', thread), ('narrow-warning', narrow), ('history-live-thread', history)]:
         try:
             await case(command, args.out / name, bundle, cache)
             results.append({'case': name, 'passed': True})

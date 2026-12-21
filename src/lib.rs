@@ -130,8 +130,8 @@ impl Config {
             return Err("at least one --relay required".into());
         }
         let history = history::Options::parse(history_options, &relays)?;
-        if tui && (history.is_some() || secondary.is_some()) {
-            return Err("--tui currently excludes history and secondary-author options".into());
+        if tui && secondary.is_some() {
+            return Err("--tui currently excludes secondary-author options".into());
         }
         if cache.is_some() == checkpoint_in.is_some() {
             return Err("exactly one of --cache or --checkpoint-in required".into());
@@ -510,6 +510,16 @@ async fn run_inner(
     });
     let mut live = FuturesUnordered::new();
     let outcome: Result<()> = async {
+        // Local watch grants no network demand. Keep unreadable current metadata visible.
+        let mut profile_watch = if config.tui {
+            Some(tokio::select! {
+                biased;
+                result = &mut stop => { result?; return Ok(()); }
+                view = client.watch_profile(&config.author) => view?,
+            })
+        } else {
+            None
+        };
         loop {
             tokio::select! {
                 biased;
@@ -559,6 +569,9 @@ async fn run_inner(
                                 emit(out, json!({"type":"secondary-snapshot","phase":"live","ids":current,"revision":page.revision}))?;
                                 secondary_ids = current;
                             }
+                        }
+                        view = async { profile_watch.as_mut().unwrap().next().await }, if profile_watch.is_some() => {
+                            out.profile(&view.ok_or("profile observation ended unexpectedly")?)?;
                         }
                         Some(record) = history_rx.recv() => { emit(out, record)?; }
                         Some((url, result)) = follows.next(), if !follows.is_empty() => {

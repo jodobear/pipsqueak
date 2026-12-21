@@ -83,6 +83,10 @@ impl Shared {
     }
 }
 pub(crate) trait Output {
+    fn profile(&mut self, _view: &applecider::store::ProfileView) -> Result<()> {
+        Ok(())
+    }
+
     fn thread_commands(&mut self) -> Option<tokio::sync::mpsc::Receiver<crate::thread::Command>> {
         None
     }
