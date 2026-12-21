@@ -55,6 +55,8 @@ struct View {
     page: Option<Timeline>,
     selected: Option<String>,
     root_id: Option<String>,
+    full_note: bool,
+    note_offset: usize,
     status: String,
     updates: usize,
     generation: u64,
@@ -125,12 +127,51 @@ impl View {
             })
             .unwrap_or(0)
     }
+    fn leave_active_note(&mut self) -> bool {
+        if let Some(child) = &mut self.thread {
+            if child.leave_note() {
+                self.generation += 1;
+                return true;
+            }
+            false
+        } else {
+            self.leave_note()
+        }
+    }
+    fn scroll_note(&mut self, delta: isize, columns: usize) {
+        if !self.full_note {
+            return;
+        }
+        let count = self
+            .page
+            .as_ref()
+            .and_then(|p| p.events.get(self.index()))
+            .map_or(1, |event| {
+                note_window(&event.as_event().content, columns, 0, 0).1
+            });
+        self.note_offset = self
+            .note_offset
+            .min(count.saturating_sub(1))
+            .saturating_add_signed(delta)
+            .min(count.saturating_sub(1));
+        self.generation += 1;
+    }
+    fn leave_note(&mut self) -> bool {
+        if !self.full_note {
+            return false;
+        }
+        self.full_note = false;
+        self.note_offset = 0;
+        self.generation += 1;
+        true
+    }
     fn move_by(&mut self, delta: isize) {
         if let Some(page) = &self.page {
             let i = self
                 .index()
                 .saturating_add_signed(delta)
                 .min(page.events.len().saturating_sub(1));
+            self.note_offset = 0;
             self.selected = page.events.get(i).map(|e| e.as_event().id.clone());
             self.generation += 1;
         }
@@ -154,6 +195,7 @@ impl View {
             .iter()
             .any(|e| Some(&e.as_event().id) == self.selected.as_ref())
         {
+            self.note_offset = 0;
             self.selected = page.events.first().map(|e| e.as_event().id.clone());
         }
         self.generation += 1;
@@ -408,6 +450,46 @@ fn clipped(text: &str, columns: usize) -> String {
         })
         .collect()
 }
+// All accepted content is available; only viewport rows are presented.
+// Every loop consumes a scalar even when a wide glyph cannot fit a tiny window.
+fn note_window(content: &str, columns: usize, offset: usize, rows: usize) -> (Vec<String>, usize) {
+    let text = terminal_text(content, usize::MAX);
+    let width = columns.saturating_sub(1).max(1);
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut count: usize = 0;
+    let mut used = 0;
+    let mut finish = |line: &mut String| {
+        if count >= offset && lines.len() < rows {
+            lines.push(std::mem::take(line));
+        } else {
+            line.clear();
+        }
+        count += 1;
+    };
+    for ch in text.chars() {
+        let n = ch.width().unwrap_or(0);
+        if used + n > width && !line.is_empty() {
+            finish(&mut line);
+            used = 0;
+        }
+        if n > width {
+            line.push('?');
+            used += 1;
+        } else {
+            line.push(ch);
+            used += n;
+        }
+    }
+    finish(&mut line);
+    (lines, count)
+}
+
+#[cfg(test)]
+fn note_lines(content: &str, columns: usize) -> Vec<String> {
+    note_window(content, columns, 0, usize::MAX).0
+}
+
 fn frame(view: &View, columns: usize, rows: usize) -> Vec<u8> {
     render(view, view.thread.as_deref(), columns, rows)
 }
@@ -469,7 +551,11 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
     let body_rows = rows.saturating_sub(footer + 2);
     if let Some(page) = &view.page {
         // Three rows per note, keeping the selected note anchored across updates.
-        let slots = (body_rows / 3).max(1);
+        let slots = if view.full_note {
+            1
+        } else {
+            (body_rows / 3).max(1)
+        };
         let start = view.index().saturating_sub(slots - 1);
         for (index, event) in page.events.iter().enumerate().skip(start).take(slots) {
             let event = event.as_event();
@@ -508,6 +594,16 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
                     profile
                 ),
             ));
+            if view.full_note {
+                let count = note_window(&event.content, columns, 0, 0).1;
+                let offset = view.note_offset.min(count.saturating_sub(1));
+                let (wrapped, _) =
+                    note_window(&event.content, columns, offset, body_rows.saturating_sub(1));
+                for line in wrapped {
+                    lines.push((false, line));
+                }
+                continue;
+            }
             let content = terminal_text(&event.content, 4096);
             let mut chars = content.chars().peekable();
             for _ in 0..2 {
@@ -555,7 +651,11 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
     ));
     lines.push((
         false,
-        "j/k ↑/↓ move · Enter replies · Esc feed · g newest · q quit".into(),
+        if view.full_note {
+            "Full note · J/K scroll · v/b/Esc back · q quit".into()
+        } else {
+            "j/k ↑/↓ move · Enter replies · Esc feed · g newest · q quit · v full".into()
+        },
     ));
     let mut out = String::from("\x1b[H\x1b[2J");
     use std::fmt::Write;
@@ -582,12 +682,18 @@ struct Keys(u8);
 impl Keys {
     fn escape(&mut self, view: &mut View) {
         if self.0 == 1 {
-            view.close_thread();
+            if !view.leave_active_note() {
+                view.close_thread();
+            }
             self.0 = 0;
         }
     }
 
+    #[cfg(test)]
     fn consume(&mut self, bytes: &[u8], view: &mut View) -> bool {
+        self.consume_sized(bytes, view, 80)
+    }
+    fn consume_sized(&mut self, bytes: &[u8], view: &mut View, columns: usize) -> bool {
         for &byte in bytes {
             // Stop keys work even after incomplete/unknown escape sequences.
             if matches!(byte, b'q' | 3 | 4) {
@@ -601,7 +707,9 @@ impl Keys {
                 continue;
             }
             if self.0 == 0 && byte == b'b' {
-                view.close_thread();
+                if !view.leave_active_note() {
+                    view.close_thread();
+                }
                 continue;
             }
             if self.0 == 0 && byte == b'g' {
@@ -627,6 +735,13 @@ impl Keys {
                     active.move_by(1);
                     self.0 = 0;
                 }
+                (0, b'v') => {
+                    active.full_note = !active.full_note;
+                    active.note_offset = 0;
+                    active.generation += 1;
+                }
+                (0, b'J') => active.scroll_note(1, columns),
+                (0, b'K') => active.scroll_note(-1, columns),
                 (0, b'j') => active.move_by(1),
                 (0, b'k') => active.move_by(-1),
                 (0, b'g') => {
@@ -681,7 +796,7 @@ async fn interact(
                     biased;
                     n = terminal.read(&mut bytes[..available]), if read_first && available > 0 => {
                         let n = n?;
-                        if n == 0 || keys.consume(&bytes[..n], &mut projection.view.borrow_mut()) { return Ok(()); }
+                        if n == 0 || keys.consume_sized(&bytes[..n], &mut projection.view.borrow_mut(), terminal.size()?.0) { return Ok(()); }
                         read_last = true;
                         tokio::task::yield_now().await;
                     }
@@ -1625,6 +1740,93 @@ mod tests {
         let text = String::from_utf8(frame(&projection.view.borrow(), 120, 28)).unwrap();
         assert!(text.contains("profile metadata unreadable"));
         assert!(!text.contains("X6_PROFILE_NEW"));
+    }
+
+    #[test]
+    fn full_note_scroll_is_bounded_unicode_safe_and_selection_stable() {
+        use nostr::prelude::{EventBuilder, FinalizeEvent, Keys as SigningKeys, Kind, Timestamp};
+        let content = format!("SCROLL_START {} SCROLL_END", "界αx".repeat(2000));
+        let signed = EventBuilder::new(Kind::TextNote, content.clone())
+            .custom_created_at(Timestamp::from_secs(500))
+            .finalize(&SigningKeys::generate())
+            .unwrap();
+        let note = VerifiedEvent::try_from(
+            serde_json::from_value::<Event>(serde_json::to_value(signed).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let timeline = page(&[note]);
+        let mut view = View::default();
+        view.timeline(&timeline);
+        let selected = view.selected.clone();
+        let mut keys = Keys::default();
+        keys.consume(b"v", &mut view);
+        assert!(view.full_note);
+        keys.consume(b"J", &mut view);
+        assert_eq!(view.note_offset, 1, "scroll key advances one line");
+        keys.consume(b"K", &mut view);
+        assert_eq!(view.note_offset, 0, "scroll key returns one line");
+        assert!(
+            String::from_utf8(frame(&view, 80, 24))
+                .unwrap()
+                .contains("SCROLL_START")
+        );
+        for width in [1, 2, 13, 80] {
+            let wrapped = note_lines(&content, width);
+            assert!(wrapped.len() <= content.chars().count() + 1);
+            assert!(
+                wrapped
+                    .iter()
+                    .all(|line| unicode_width::UnicodeWidthStr::width(line.as_str())
+                        <= width.saturating_sub(1).max(1))
+            );
+            view.scroll_note(isize::MAX, width);
+            assert_eq!(view.note_offset, wrapped.len() - 1);
+            keys.consume_sized(b"J", &mut view, width);
+            assert_eq!(view.note_offset, wrapped.len() - 1);
+            view.scroll_note(isize::MIN, width);
+            assert_eq!(view.note_offset, 0);
+        }
+        assert_eq!(
+            note_lines(&content, 80).concat(),
+            content,
+            "full text survives beyond 4096 characters"
+        );
+        view.scroll_note(isize::MAX, 80);
+        assert!(
+            String::from_utf8(frame(&view, 80, 24))
+                .unwrap()
+                .contains("SCROLL_END")
+        );
+        let offset = view.note_offset;
+        view.timeline(&timeline);
+        assert_eq!(view.selected, selected);
+        assert_eq!(view.note_offset, offset);
+        let mut with_siblings = notes();
+        with_siblings.push(timeline.events[0].clone());
+        view.timeline(&page(&with_siblings));
+        keys.consume(b"j", &mut view);
+        assert_ne!(view.selected, selected);
+        assert_eq!(view.note_offset, 0, "selection navigation resets offset");
+        keys.consume(b"k", &mut view);
+        assert_eq!(view.selected, selected);
+        keys.consume(b"b", &mut view);
+        assert!(!view.full_note);
+        assert_eq!(view.selected, selected);
+        assert!(!note_lines("safe\x1b[2J", 80).concat().contains('\x1b'));
+        let mut child = View::default();
+        child.timeline(&timeline);
+        child.full_note = true;
+        view.thread = Some(Box::new(child));
+        let generation = view.generation;
+        keys.consume(b"b", &mut view);
+        assert!(view.thread.is_some());
+        assert!(!view.thread.as_ref().unwrap().full_note);
+        assert!(view.generation > generation);
+        view.thread.as_mut().unwrap().full_note = true;
+        keys.consume(&[27], &mut view);
+        keys.escape(&mut view);
+        assert!(view.thread.is_some());
+        assert!(!view.thread.as_ref().unwrap().full_note);
     }
 
     #[test]

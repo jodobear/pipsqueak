@@ -60,7 +60,14 @@ Thread navigation repaints without waiting for relay activity.
 Selection follows event ID during live updates. If selected event leaves newest
 50, selection returns to newest retained note. Arrival count tracks newly observed
 IDs since startup or `g`; skipped intermediate revisions need not count.
-Each note displays up to two wrapped text lines; longer content clipped.
+Feed and thread summaries show two wrapped text lines. Press `v` for the full
+selected note, then `J`/`K` to scroll one wrapped line. Offset stops at the first
+or last line. `v`, `b` or Escape returns to summaries before closing a thread.
+Identity changes reset the offset; live arrivals preserve it while that ID stays
+retained. Resize rewraps content and clamps the visible offset. Warning, status
+and selection markers retain their priority in narrow windows. Full text uses
+the same control-character escaping as summaries; scrolling creates no relay
+request. A wide glyph that cannot fit a tiny content row appears as `?`.
 Primary-author metadata includes the current signed profile's `display_name`,
 falling back to `name`, alongside the unchanged public-key prefix and timestamp.
 Names are untrusted claims, escaped with the same terminal rules as note text;
@@ -69,7 +76,7 @@ current name. A signed current profile with unreadable JSON clears the old name
 and shows `profile metadata unreadable`. This local watch uses the existing
 finite profile refreshes; it creates no additional relay request or kind-0 follow.
 Other authors still display their public-key prefix.
-Full-note scrolling and interactive history controls remain later slices.
+Interactive history controls remain a later slice.
 Bounded startup history uses the explicit history flags below. Thread shows selected root plus up to 49 marked direct replies, verified
 through same SDK store. Narrow kind-1 `#e` refresh uses configured sources only,
 with existing timeout. Signed relay hints grant no routing authority. Cross-author

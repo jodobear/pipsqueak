@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Actual PTY full-note navigation, resize, feed progress and cleanup."""
+import argparse
+import asyncio
+import hashlib
+import json
+import struct
+from pathlib import Path
+import thread_acceptance as ta
+from terminal_vt import require
+from layout_oracle import full_note_ready, last_row_ready
+
+async def run(command, out):
+    out.mkdir(parents=True, exist_ok=False)
+    root = Path(__file__).resolve().parent / 'fixtures/scroll-note.json'
+    digest = json.loads(root.with_name('scroll-manifest.json').read_text())['sha256']
+    require(hashlib.sha256(root.read_bytes()).hexdigest() == digest, 'scroll fixture hash')
+    note = json.loads(root.read_text())
+    bundle = ta.load_bundle()
+    require(note['pubkey'] == bundle['author'], 'scroll author scope')
+    bundle['root'] = note
+    cache = out / 'cache.jsonl'
+    cache.write_text(json.dumps(note) + '\n')
+    async with ta.ThreadCase(command, out / 'pty', cache, bundle) as case:
+        await case.ready(['SCROLL_START'])
+        selected = 'selected ' + note['id'][:12]
+        require('SCROLL_END' not in case.tty.screen.text(), 'summary did not clip long note')
+        requests = len(case.relay.requests)
+        case.tty.send(b'v')
+        await case.wait(lambda: full_note_ready(case.tty.screen), 'enter full-note view')
+        require(selected in case.tty.screen.text(), 'full view changed selected ID')
+        case.tty.send(b'J' * 512)
+        await case.wait(lambda: full_note_ready(case.tty.screen) and 'SCROLL_END' in case.tty.screen.text(), 'scroll beyond summary and 4096-character cap')
+        await case.relay.deliver('feed', 'EVENT', bundle['unrelated'])
+        await case.wait(lambda: full_note_ready(case.tty.screen) and '2 notes  ·  1 new' in case.tty.screen.text(), 'feed progress while full note open')
+        require(selected in case.tty.screen.text() and 'SCROLL_END' in case.tty.screen.text(), 'arrival moved selection or scroll')
+        case.tty.send(b'K' * 512)
+        await case.wait(lambda: full_note_ready(case.tty.screen) and 'SCROLL_START' in case.tty.screen.text(), 'scroll to start')
+        case.tty.send(b'J' * 512)
+        await case.wait(lambda: full_note_ready(case.tty.screen) and 'SCROLL_END' in case.tty.screen.text(), 'scroll to end again')
+        await case.relay.by_role('feed')[0].frame(struct.pack('!H', 1012), opcode=8)
+        await case.wait(lambda: full_note_ready(case.tty.screen) and 'coverage unresolved' in case.tty.screen.text(), 'unresolved while full note open')
+        case.tty.resize(8, 13)
+        await case.wait(lambda: case.tty.screen.drawn_after_resize and full_note_ready(case.tty.screen) and any(line.startswith('! unresolved') for line in case.tty.screen.text().splitlines()), 'narrow full-note warning')
+        require(any(line.startswith('>') for line in case.tty.screen.text().splitlines()), 'narrow selection missing')
+        case.tty.resize(28, 120)
+        await case.wait(lambda: case.tty.screen.drawn_after_resize and full_note_ready(case.tty.screen) and 'SCROLL_END' in case.tty.screen.text(), 'restored scroll position')
+        case.tty.send(b'b')
+        await case.wait(lambda: last_row_ready(case.tty.screen) and 'Full note' not in case.tty.screen.text() and bundle['unrelated']['content'] in case.tty.screen.text(), 'return to live feed')
+        require(selected in case.tty.screen.text(), 'return lost selected note')
+        require(len(case.relay.requests) == requests, 'scrolling created remote demand')
+        await case.finish()
+    (out / 'result.json').write_text(json.dumps({'case': 'full-note-scroll', 'passed': True}) + '\n')
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('command', nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    command = args.command[1:] if args.command[:1] == ['--'] else args.command
+    require(bool(command), 'missing explicit binary')
+    asyncio.run(run(command, args.out))

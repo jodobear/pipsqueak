@@ -3,7 +3,12 @@ from terminal_vt import require
 
 
 def last_row_ready(screen):
-    footer = 'j/k ↑/↓ move · Enter replies · Esc feed · g newest · q quit'
+    footer = 'j/k ↑/↓ move · Enter replies · Esc feed · g newest · q quit · v full'
+    return screen.row_text(screen.grid[-1]).rstrip() == footer[:screen.cols - 1].rstrip()
+
+
+def full_note_ready(screen):
+    footer = 'Full note · J/K scroll · v/b/Esc back · q quit'
     return screen.row_text(screen.grid[-1]).rstrip() == footer[:screen.cols - 1].rstrip()
 
 
@@ -24,7 +29,7 @@ def feed_rows(event, relay):
         '',
         *([''] * 21),
         f'Status: live eose {relay} Some(Eose)',
-        'j/k ↑/↓ move · Enter replies · Esc feed · g newest · q quit',
+        'j/k ↑/↓ move · Enter replies · Esc feed · g newest · q quit · v full',
     ]
 
 

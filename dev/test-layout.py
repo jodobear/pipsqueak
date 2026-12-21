@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Challenge the complete-row checker without launching an application."""
 import unittest
-from layout_oracle import narrow_root, verified_feed, status_ready, warning_ready
+from layout_oracle import narrow_root, verified_feed, status_ready, warning_ready, full_note_ready
 from terminal_vt import Cell, Failure, Screen
 
 
@@ -14,7 +14,7 @@ class LayoutTests(unittest.TestCase):
             2: '> by bbbbbbbbbbbb  ·  unix 1700003200',
             3: '  Signed fixture',
             26: 'Status: live eose ws://127.0.0.1:12345 Some(Eose)',
-            27: 'j/k ↑/↓ move · Enter replies · Esc feed · g newest · q quit',
+            27: 'j/k ↑/↓ move · Enter replies · Esc feed · g newest · q quit · v full',
         }
         for row, text in rows.items():
             for column, char in enumerate(text):
@@ -90,6 +90,24 @@ class LayoutTests(unittest.TestCase):
         screen.feed(raw[footer + 8:])
         self.assertTrue(ready(screen))
         check(screen)
+
+    def full_note(self, screen):
+        screen.grid[-1] = [Cell() for _ in range(screen.cols)]
+        for column, char in enumerate('Full note · J/K scroll · v/b/Esc back · q quit'[:screen.cols - 1]):
+            screen.grid[-1][column] = Cell(char)
+        return screen
+
+    def test_full_note_rejects_summary_and_split_final_row(self):
+        self.assertFalse(full_note_ready(self.screen()))
+        screen = self.full_note(self.screen())
+        self.split_frame(screen, b'Status: live eose', full_note_ready,
+                         lambda s: self.assertTrue(full_note_ready(s)))
+
+    def test_narrow_full_note_rejects_summary_and_split_final_row(self):
+        self.assertFalse(full_note_ready(self.narrow()))
+        screen = self.full_note(self.narrow())
+        self.split_frame(screen, b'! unresolved', full_note_ready,
+                         lambda s: self.assertTrue(full_note_ready(s)))
 
     def test_split_after_live_status_waits_for_final_row(self):
         self.split_frame(self.screen(), b'Status: live eose',

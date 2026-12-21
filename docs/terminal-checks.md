@@ -304,3 +304,12 @@ final source/hint contact counts and retirement. Altered receipts must fail thes
 checks. Teardown fault controls inject close and evidence-write errors separately
 and together, with and without a body failure; every peer close must be attempted
 before any evidence write, and every failure must remain observable.
+
+## Full selected note
+
+`python3 -B dev/check-scroll --out NEW_DIRECTORY -- BINARY` checks the signed long
+Unicode fixture through a real PTY. It requires text past the summary limit,
+scroll bounds, stable ID/offset through feed progress, narrow unresolved warning,
+resize, return and terminal/socket cleanup. Repeat with Python `-O`. The native
+`full_note_scroll_is_bounded_unicode_safe_and_selection_stable` test checks tiny
+widths, saturation, sanitization and content beyond 4096 characters.
