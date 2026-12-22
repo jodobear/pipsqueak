@@ -341,6 +341,7 @@ Run `python3 -B dev/check-compose --out NEW_DIRECTORY BINARY` and repeat
 with `python3 -O -B` using another new directory. Check the review against
 the exported fields, mode and wall clock. The suite covers direct, nested
 and full-note selections, late file conflicts, interrupted input, narrow
-review, timed Escape inside a paste opener and return to normal typing.
+review, timed Escape inside a paste opener, ignored editing keys and return
+to normal typing.
 It checks the entire terminal capture for pasted text, mode restoration,
 request retirement and denied hint contacts.

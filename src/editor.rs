@@ -15,6 +15,7 @@ pub(super) struct Editor {
     options: Options,
     edit: Option<Edit>,
     pasted: bool,
+    control: bool,
     prefix: usize,
     approved: Option<Vec<u8>>,
 }
@@ -37,6 +38,7 @@ impl Editor {
             options,
             edit: None,
             pasted: false,
+            control: false,
             prefix: 0,
             approved: None,
         }
@@ -44,7 +46,16 @@ impl Editor {
 
     // Match bracketed paste across terminal reads. Ignore its entire payload,
     // including commands that would open or approve an editor.
-    fn paste(&mut self, byte: u8) -> bool {
+    fn terminal_sequence(&mut self, byte: u8) -> bool {
+        if self.control {
+            // CSI and SS3 keys end in a final byte. Never dispatch their
+            // parameters or final letter as a command or draft text.
+            self.control = !(0x40..=0x7e).contains(&byte);
+            if !matches!(byte, 7 | 27) {
+                return true;
+            }
+            self.control = false;
+        }
         let sequence = if self.pasted {
             b"\x1b[201~"
         } else {
@@ -58,7 +69,14 @@ impl Editor {
                 return true;
             }
         } else {
-            if !self.pasted && self.prefix != 0 {
+            if !self.pasted && self.edit.is_some() && self.prefix != 0 {
+                // A partial paste opener may instead be an editing key.
+                let ss3 = self.prefix == 1 && byte == b'O';
+                if ss3 || (self.prefix >= 2 && (0x20..=0x7e).contains(&byte)) {
+                    self.control = ss3 || byte < 0x40;
+                    self.prefix = 0;
+                    return true;
+                }
                 self.edit = None;
             }
             self.prefix = usize::from(byte == 27);
@@ -81,7 +99,7 @@ impl Editor {
     }
 
     pub fn key(&mut self, view: &View, byte: u8, ordinary: bool) -> bool {
-        if self.paste(byte) {
+        if self.terminal_sequence(byte) {
             return true;
         }
         let Some(edit) = &mut self.edit else {
@@ -220,7 +238,11 @@ impl Editor {
     }
 
     pub fn approve(&mut self, view: &View, size: (usize, usize)) -> bool {
-        if self.pasted || self.prefix != 0 || !matches!(self.lines(view, size), Some((_, true))) {
+        if self.pasted
+            || self.control
+            || self.prefix != 0
+            || !matches!(self.lines(view, size), Some((_, true)))
+        {
             return false;
         }
         self.approved = self

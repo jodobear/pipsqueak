@@ -147,7 +147,7 @@ directory. Choose a different path for checkpoint output.
 
 Select a top-level note or a reply in its original conversation and press
 `c`. Enter one line of up to 256 UTF-8 bytes. Blank text, unsafe terminal
-characters and invalid UTF-8 prevent approval. Backspace edits the text.
+characters and invalid UTF-8 prevent approval. Backspace removes the last character. Arrow and Delete keys are ignored in the editor.
 Escape or Ctrl-G cancels. While editing, `q` inserts a letter. Use a terminal
 with bracketed paste support. The editor ignores bracketed paste. Unmarked
 input is indistinguishable from typing.
