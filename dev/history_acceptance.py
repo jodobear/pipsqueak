@@ -11,7 +11,7 @@ import copy
 from history_checks import close_peers, controls, postdrain
 import thread_acceptance as ta
 from terminal_vt import require
-from layout_oracle import warning_ready, status_ready
+from layout_oracle import THREAD_HELP, warning_ready, status_ready
 
 original_role = ta.request_role
 
@@ -147,10 +147,10 @@ async def combined(command, out):
             await case.relay.deliver(root['id'], 'EVENT', bundle['reply'])
             await case.wait(lambda: bundle['reply']['content'] in case.tty.screen.text(), 'actual reply while repair pending')
             require(repair not in case.relay.closes, 'repair retired with thread open')
-            await case.wait(lambda: status_ready(case.tty.screen, 'Loading direct replies') and r'X6_PROFILE_NEW\u{1b}[2J' in case.tty.screen.text(), 'readable profile in complete thread frame')
+            await case.wait(lambda: status_ready(case.tty.screen, 'Loading direct replies', THREAD_HELP) and r'X6_PROFILE_NEW\u{1b}[2J' in case.tty.screen.text(), 'readable profile in complete thread frame')
             await case.relay.deliver('profile', 'EVENT', profiles['invalid'])
             await case.relay.deliver('profile', 'EVENT', profiles['unreadable'])
-            await case.wait(lambda: 'profile metadata unreadable' in case.tty.screen.text() and status_ready(case.tty.screen, 'Loading direct replies'), 'complete unreadable profile frame while thread open')
+            await case.wait(lambda: 'profile metadata unreadable' in case.tty.screen.text() and status_ready(case.tty.screen, 'Loading direct replies', THREAD_HELP), 'complete unreadable profile frame while thread open')
             require('X6_PROFILE_NEW' not in case.tty.screen.text(), 'unreadable current retained old name')
             old_profile = case.relay.by_role('profile')[1]
             await case.relay.deliver('profile', 'EOSE')

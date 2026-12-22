@@ -807,7 +807,7 @@ fn frame(view: &View, columns: usize, rows: usize) -> Vec<u8> {
     render(view, view.active_child(), columns, rows)
 }
 
-fn shortcuts(editor: Option<&Editor>, full_note: bool, width: usize) -> String {
+fn shortcuts(feed: &View, view: &View, width: usize) -> String {
     use unicode_width::UnicodeWidthStr;
 
     let first_fit = |choices: &[&str]| {
@@ -818,10 +818,10 @@ fn shortcuts(editor: Option<&Editor>, full_note: bool, width: usize) -> String {
             .unwrap_or_default()
             .to_owned()
     };
-    if editor.is_some_and(Editor::active) {
+    if feed.editor.as_ref().is_some_and(Editor::active) {
         return first_fit(&["Esc cancel · Ctrl-C quit", "Esc cancel", "Esc"]);
     }
-    if full_note {
+    if view.full_note {
         return first_fit(&[
             "Full note · J/K scroll · v/b/Esc back · q quit",
             "Full note q quit b back J/K scroll",
@@ -833,33 +833,52 @@ fn shortcuts(editor: Option<&Editor>, full_note: bool, width: usize) -> String {
         ]);
     }
 
-    let wide = if editor.is_some() {
-        "c reply · j/k move · Enter replies · b back · g newest · q quit · v full · [/] pages · a author · h history · n nested"
-    } else {
-        "j/k ↑/↓ move · Enter replies · Esc feed · g newest · q quit · v full · [/] pages · a author · h history"
-    };
+    let thread = feed.thread.is_some();
+    let back = thread || feed.secondary.is_some();
+    let author = feed.secondary_author.is_some() && feed.secondary.is_none();
+    let history = feed.manual_history && !feed.history_ended && feed.history != "pending";
+    let selected = view
+        .page
+        .as_ref()
+        .is_some_and(|page| !page.events.is_empty());
+    let compose = selected && feed.cached && feed.editor.is_some();
+    let replies = selected && !thread;
+    let wide = [
+        compose.then_some("c reply"),
+        selected.then_some("j/k ↑/↓ move"),
+        back.then_some("b/Esc back"),
+        replies.then_some("Enter replies · n nested"),
+        Some("g newest · q quit"),
+        selected.then_some("v full"),
+        (!thread).then_some("[/] pages"),
+        author.then_some("a author"),
+        history.then_some("h history"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ");
     if wide.width() <= width {
-        return wide.into();
+        return wide;
     }
 
-    let mut row = if editor.is_some() {
-        first_fit(&["q quit c reply b back", "q quit c reply", "q quit", "q"])
-    } else if width < "q quit b back j/k move".len() {
+    if !back && !compose && selected && width < "q quit j/k move [/] pages".len() {
         return first_fit(&["q quit · j/k move", "q quit · j/k", "q quit", "q"]);
-    } else {
-        String::from("q quit b back")
-    };
+    }
+    let mut row = first_fit(&["q quit", "q"]);
     let groups = [
-        "j/k move",
-        "[/] pages",
-        "t replies",
-        "g newest",
-        "v full",
-        "a author",
-        "h history",
+        back.then_some("b back"),
+        compose.then_some("c reply"),
+        selected.then_some("j/k move"),
+        (!thread).then_some("[/] pages"),
+        replies.then_some("t replies"),
+        replies.then_some("n nested"),
+        Some("g newest"),
+        selected.then_some("v full"),
+        author.then_some("a author"),
+        history.then_some("h history"),
     ];
-    for group in groups.into_iter().chain(editor.map(|_| "n nested")) {
-        // Reserve one cell for the separating space.
+    for group in groups.into_iter().flatten() {
         if row.width() + group.width() >= width {
             break;
         }
@@ -1120,14 +1139,7 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             format!("Status: {}", view.status)
         },
     ));
-    lines.push((
-        false,
-        shortcuts(
-            feed.editor.as_ref(),
-            view.full_note,
-            columns.saturating_sub(1),
-        ),
-    ));
+    lines.push((false, shortcuts(feed, view, columns.saturating_sub(1))));
     let mut out = String::from("\x1b[H\x1b[2J");
     use std::fmt::Write;
     for (row, (selected, text)) in lines.into_iter().take(rows).enumerate() {
@@ -2402,6 +2414,7 @@ mod tests {
     #[test]
     fn shortcuts_keep_whole_groups_and_distinguish_full_notes() {
         let mut view = View::default();
+        view.timeline(&page(&notes()));
         for (cols, summary, full) in [
             (2, "q", "b"),
             (6, "q", "b"),
@@ -2411,14 +2424,11 @@ mod tests {
             (13, "q quit · j/k", "Full note"),
             (20, "q quit · j/k move", "Full note q quit"),
             (22, "q quit · j/k move", "Full note q quit"),
-            (23, "q quit b back j/k move", "Full note q quit"),
-            (24, "q quit b back j/k move", "Full note q quit b back"),
-            (32, "q quit b back j/k move", "Full note q quit b back"),
-            (
-                33,
-                "q quit b back j/k move [/] pages",
-                "Full note q quit b back",
-            ),
+            (23, "q quit · j/k move", "Full note q quit"),
+            (24, "q quit · j/k move", "Full note q quit b back"),
+            (26, "q quit j/k move [/] pages", "Full note q quit b back"),
+            (32, "q quit j/k move [/] pages", "Full note q quit b back"),
+            (33, "q quit j/k move [/] pages", "Full note q quit b back"),
         ] {
             for (full_note, expected) in [(false, summary), (true, full)] {
                 view.full_note = full_note;
@@ -2432,14 +2442,60 @@ mod tests {
     }
 
     #[test]
+    fn shortcuts_follow_thread_and_manual_history_state() {
+        let mut feed = View {
+            manual_history: true,
+            secondary_author: Some(AUTHOR.into()),
+            ..Default::default()
+        };
+        assert_eq!(shortcuts(&feed, &feed, 20), "q quit [/] pages");
+        assert_eq!(
+            shortcuts(&feed, &feed, 119),
+            "g newest · q quit · [/] pages · a author · h history"
+        );
+        let page = page(&notes());
+        feed.timeline(&page);
+        for nested in [false, true] {
+            feed.open_replies(nested);
+            feed.thread.as_mut().unwrap().timeline(&page);
+            let thread = feed.active_child().unwrap();
+            let row = shortcuts(&feed, thread, 119);
+            assert_eq!(
+                row,
+                "j/k ↑/↓ move · b/Esc back · g newest · q quit · v full · a author · h history"
+            );
+            assert_eq!(shortcuts(&feed, thread, 22), "q quit b back j/k move");
+            assert_eq!(
+                shortcuts(&feed, thread, 40),
+                "q quit b back j/k move g newest v full"
+            );
+            feed.back();
+        }
+        feed.open_secondary();
+        let secondary = feed.active_child().unwrap();
+        assert_eq!(
+            shortcuts(&feed, secondary, 119),
+            "b/Esc back · g newest · q quit · [/] pages · h history"
+        );
+        feed.back();
+        feed.history = "pending".into();
+        assert!(!shortcuts(&feed, &feed, 119).contains("h history"));
+        feed.history = "ready · h next page".into();
+        assert!(shortcuts(&feed, &feed, 119).contains("h history"));
+        feed.history_ended = true;
+        assert!(!shortcuts(&feed, &feed, 119).contains("h history"));
+    }
+
+    #[test]
     fn shortcuts_show_quit_once_even_when_only_status_fits() {
         let mut view = View::default();
+        view.timeline(&page(&notes()));
         for (cols, rows, expected) in [
             (21, 1, "Small screen"),
             (22, 1, "Small screen · q quit"),
             (31, 1, "Small screen · q quit"),
-            (31, 2, "q quit b back j/k move"),
-            (31, 8, "q quit b back j/k move"),
+            (31, 2, "q quit j/k move [/] pages"),
+            (31, 8, "q quit j/k move [/] pages"),
         ] {
             let text = String::from_utf8(frame(&view, cols, rows)).unwrap();
             assert!(text.ends_with(&format!("{expected}\x1b[0m")));
@@ -2469,7 +2525,7 @@ mod tests {
         keys.consume(b"\x1b", &mut view);
         keys.escape(&mut view);
         let cancelled = String::from_utf8(frame(&view, 22, 8)).unwrap();
-        assert!(cancelled.ends_with("\x1b[8;1Hq quit c reply b back\x1b[0m"));
+        assert!(cancelled.ends_with("\x1b[8;1Hq quit c reply\x1b[0m"));
     }
 
     #[test]

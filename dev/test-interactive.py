@@ -10,7 +10,7 @@ from interactive_acceptance import primary_frame
 class InteractiveChecks(unittest.TestCase):
     def test_primary_progress_requires_complete_content_and_exact_header_count(self):
         event = dict(content='NEW_SIGNED_CONTENT')
-        footer = 'j/k ↑/↓ move · Enter replies · Esc feed · g newest · q quit · v full · [/] pages · a author · h history'
+        footer = 'j/k ↑/↓ move · Enter replies · n nested · g newest · q quit · v full · [/] pages'
 
         def case(count=1, content=event['content'], complete=True):
             screen = Screen(28, 120)
