@@ -1874,6 +1874,17 @@ async fn retries_lifetime_cap_closed_default_and_stop_in_backoff() {
                 _ => r["type"] == "live-retry",
             };
             if done {
+                let detail = r["detail"].as_str().unwrap_or_default();
+                match mode {
+                    "closed" => assert!(detail.contains("blocked: local policy"), "{r}"),
+                    "unprefixed" => assert!(detail.contains("finished"), "{r}"),
+                    "policy" => assert!(
+                        detail.contains("1008") && detail.contains("local policy"),
+                        "{r}"
+                    ),
+                    "default" | "cap" => assert!(!detail.is_empty(), "{r}"),
+                    _ => {}
+                }
                 break;
             }
         }
