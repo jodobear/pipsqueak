@@ -298,9 +298,10 @@ impl Output for Queued {
         };
         let bytes: usize = rows.iter().map(Vec::len).sum();
         if bytes > budget {
-            self.shared
-                .fail("output queue exceeds 1048576 bytes; required status cannot be retained");
-            return Err("stdout: output queue full".into());
+            let error =
+                "stdout: output queue exceeds 1048576 bytes; required status cannot be retained";
+            self.shared.fail(error);
+            return Err(error.into());
         }
         let mut state = self.shared.state.borrow_mut();
         if let Some(error) = &state.error {
@@ -978,15 +979,16 @@ mod tests {
             send(&mut writer, value.clone());
         }
         assert_eq!(shared.state.borrow().bytes, BUFFER_BYTES);
-        assert!(crate::emit(&mut writer, value).is_err());
+        let runtime = crate::emit(&mut writer, value);
         let state = shared.state.borrow();
         assert_eq!(state.bytes, BUFFER_BYTES);
-        assert!(
-            state
-                .error
-                .as_ref()
-                .unwrap()
-                .contains("required status cannot be retained")
+        let output = state.error.clone().unwrap();
+        assert_eq!(runtime.as_ref().unwrap_err().to_string(), output);
+        assert_eq!(
+            finish_pipe(runtime, Err(output.into()))
+                .unwrap_err()
+                .to_string(),
+            "stdout: output queue exceeds 1048576 bytes; required status cannot be retained"
         );
         assert!(
             state
