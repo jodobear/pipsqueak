@@ -320,3 +320,9 @@ filter, no late peer errors and zero remaining work. Eighteen altered final/styl
 controls run before launching the child. The native cache-bound test reconstructs
 control-heavy and combining text at narrow widths and checks frame-byte bounds,
 cache reuse, ordered scroll saturation, clamped selection and quit before layout.
+
+The batch regression repeats `vJt` and separate `bJt` batches, requiring both
+feed and child scroll work drained before standalone Escape. Empty hidden views
+must not reflow. Tiny-frame tests inspect actual feed and reply output at 2–6
+columns, including a visible `?` at width 2 for a wide glyph. Existing one-row
+warning priority remains mandatory.
