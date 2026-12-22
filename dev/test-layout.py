@@ -14,7 +14,7 @@ class LayoutTests(unittest.TestCase):
             2: '> by bbbbbbbbbbbb  ·  unix 1700003200',
             3: '  Signed fixture',
             26: 'Status: live eose ws://127.0.0.1:12345 Some(Eose)',
-            27: 'j/k ↑/↓ move · Enter replies · Esc feed · g newest · q quit · v full',
+            27: 'j/k ↑/↓ move · Enter replies · Esc feed · g newest · q quit · v full · [/] pages · a author · h history',
         }
         for row, text in rows.items():
             for column, char in enumerate(text):

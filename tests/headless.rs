@@ -2820,12 +2820,16 @@ fn tui_optional_modes_rejected_headless_modes_preserved() {
         input.extend(options);
         assert!(Config::parse(input.clone()).is_ok());
         input.push("--tui".into());
-        assert!(
-            Config::parse(input)
-                .unwrap_err()
-                .to_string()
-                .contains("currently excludes")
-        );
+        assert!(Config::parse(input.clone()).unwrap().tui());
+        input.extend(["--secondary-author".into(), "1".repeat(64)]);
+        assert!(Config::parse(input).is_err());
+        let mut malformed = base.clone();
+        malformed.extend([
+            "--tui".into(),
+            "--secondary-author".into(),
+            "not-an-author".into(),
+        ]);
+        assert!(Config::parse(malformed).is_err());
     }
 }
 
@@ -3491,4 +3495,246 @@ async fn checkpoint_save_rechecks_parent_after_startup_preflight() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn synchronous_public_apis_keep_fifty_ids_with_tui_config_and_ready_stop() {
+    let (author, mut primary) = signed_notes(56);
+    let (secondary, mut other) = signed_notes(56);
+    primary.sort_by_key(|event| event["id"].as_str().unwrap().to_owned());
+    other.sort_by_key(|event| event["id"].as_str().unwrap().to_owned());
+    let cache = Cache::new(
+        &primary
+            .iter()
+            .chain(&other)
+            .map(|event| format!("{event}\n"))
+            .collect::<String>(),
+    );
+    let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    peer.set_nonblocking(true).unwrap();
+    for commands in [false, true] {
+        let mut input = args(
+            &cache,
+            &[format!("ws://{}", peer.local_addr().unwrap())],
+            1000,
+        );
+        let index = input.iter().position(|value| value == "--author").unwrap() + 1;
+        input[index] = author.clone();
+        input.extend([
+            "--tui".into(),
+            "--secondary-author".into(),
+            secondary.clone(),
+        ]);
+        let config = Config::parse(input).unwrap();
+        let store = load_cache(&config).unwrap();
+        let mut output = Vec::new();
+        if commands {
+            let (_tx, rx) = tokio::sync::oneshot::channel();
+            applecider_timeline::run_with_commands(
+                config,
+                store,
+                &mut output,
+                async { Ok(()) },
+                rx,
+            )
+            .await
+            .unwrap();
+        } else {
+            applecider_timeline::run(config, store, &mut output, async { Ok(()) })
+                .await
+                .unwrap();
+        }
+        let records = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(records.first().unwrap()["type"], "snapshot");
+        assert_eq!(records.last().unwrap()["type"], "stopped");
+        for (kind, rows) in [("snapshot", &primary), ("secondary-snapshot", &other)] {
+            let record = records
+                .iter()
+                .find(|record| record["type"] == kind)
+                .unwrap();
+            assert_eq!(record["phase"], "cache");
+            assert_eq!(
+                record["ids"],
+                json!(
+                    rows[..50]
+                        .iter()
+                        .map(|event| event["id"].clone())
+                        .collect::<Vec<_>>()
+                ),
+                "synchronous writer must retain newest-50 contract despite tui config"
+            );
+        }
+        assert_eq!(
+            peer.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+struct StopAfterSecondary {
+    bytes: Vec<u8>,
+    fresh: Value,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+}
+impl std::io::Write for StopAfterSecondary {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.bytes.len().saturating_add(bytes.len()) > OUTPUT_BYTES {
+            return Err(std::io::Error::other("public writer test byte budget"));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        let last = self
+            .bytes
+            .split(|byte| *byte == b'\n')
+            .rfind(|line| !line.is_empty());
+        if let Some(last) = last {
+            let record: Value = serde_json::from_slice(last)?;
+            if record["type"] == "secondary-snapshot"
+                && record["phase"] == "live"
+                && record["ids"]
+                    .as_array()
+                    .is_some_and(|ids| ids.contains(&self.fresh))
+                && let Some(stop) = self.stop.take()
+            {
+                let _ = stop.send(());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn synchronous_public_apis_follow_configured_secondary_despite_tui_config() {
+    let (author, primary) = signed_notes(56);
+    let (secondary, other) = signed_notes(56);
+    let fresh = other
+        .iter()
+        .min_by_key(|event| event["id"].as_str().unwrap())
+        .unwrap()
+        .clone();
+    let cache = Cache::new(
+        &primary
+            .iter()
+            .chain(other.iter().filter(|event| event["id"] != fresh["id"]))
+            .map(|event| format!("{event}\n"))
+            .collect::<String>(),
+    );
+    for commands in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let expected = vec![
+            json!({"authors":[author],"kinds":[1],"limit":50}),
+            json!({"authors":[author],"kinds":[0],"limit":1}),
+            json!({"authors":[secondary],"kinds":[1],"limit":50}),
+        ];
+        let expected_peer = expected.clone();
+        let note = fresh.clone();
+        let peer = tokio::spawn(async move {
+            timeout(Duration::from_secs(3), async {
+                let (stream, _) = listener.accept().await.map_err(|error| error.to_string())?;
+                let mut socket = accept_async(stream)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let mut queries = Vec::new();
+                let mut ids = Vec::new();
+                while let Some(message) = socket.next().await {
+                    let message = message.map_err(|error| error.to_string())?;
+                    if message.is_close() {
+                        break;
+                    }
+                    if !message.is_text() {
+                        continue;
+                    }
+                    let record: Value = serde_json::from_str(message.to_text().unwrap())
+                        .map_err(|error| error.to_string())?;
+                    if record[0] == "REQ" {
+                        if record.as_array().map(Vec::len) != Some(3)
+                            || !expected_peer.contains(&record[2])
+                            || queries.contains(&record[2])
+                        {
+                            return Err("public API selector changed or duplicated".to_owned());
+                        }
+                        queries.push(record[2].clone());
+                        ids.push(record[1].clone());
+                        if record[2] == expected_peer[2] {
+                            socket
+                                .send(Message::Text(
+                                    json!(["EVENT", record[1], note]).to_string().into(),
+                                ))
+                                .await
+                                .map_err(|error| error.to_string())?;
+                        }
+                    } else if record[0] != "CLOSE" || !ids.contains(&record[1]) {
+                        return Err("public API peer received unexpected command".to_owned());
+                    }
+                }
+                Ok::<_, String>(queries)
+            })
+            .await
+            .map_err(|_| "public API peer cleanup deadline".to_owned())?
+        });
+        let mut input = args(&cache, &[url], 1000);
+        let index = input.iter().position(|value| value == "--author").unwrap() + 1;
+        input[index] = author.clone();
+        input.extend([
+            "--tui".into(),
+            "--secondary-author".into(),
+            secondary.clone(),
+        ]);
+        let config = Config::parse(input).unwrap();
+        let store = load_cache(&config).unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut writer = StopAfterSecondary {
+            bytes: Vec::new(),
+            fresh: fresh["id"].clone(),
+            stop: Some(tx),
+        };
+        let stop = async {
+            timeout(Duration::from_secs(2), rx)
+                .await
+                .map_err(|_| "configured secondary follow missing in synchronous API")??;
+            Ok(())
+        };
+        let run = async {
+            if commands {
+                let (_tx, rx) = tokio::sync::oneshot::channel();
+                applecider_timeline::run_with_commands(config, store, &mut writer, stop, rx).await
+            } else {
+                applecider_timeline::run(config, store, &mut writer, stop).await
+            }
+        };
+        let result = timeout(Duration::from_secs(5), run).await;
+        let peer = timeout(Duration::from_secs(3), peer).await;
+        assert!(
+            result.unwrap().is_ok(),
+            "configured secondary follow missing in synchronous API"
+        );
+        let queries = peer.unwrap().unwrap().unwrap();
+        assert_eq!(queries.len(), expected.len());
+        assert!(expected.iter().all(|query| queries.contains(query)));
+        let records = String::from_utf8(writer.bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(records.last().unwrap()["type"], "stopped");
+        for record in records.iter().filter(|record| {
+            matches!(
+                record["type"].as_str(),
+                Some("snapshot" | "secondary-snapshot")
+            )
+        }) {
+            assert_eq!(
+                record["ids"].as_array().unwrap().len(),
+                50,
+                "public JSON writer projection bound changed"
+            );
+        }
+    }
 }

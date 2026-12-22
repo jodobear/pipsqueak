@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""Actual PTY controls for explicit author and manual history demand."""
+import argparse
+import asyncio
+import json
+import traceback
+from pathlib import Path
+import interactive_acceptance as acceptance
+from terminal_vt import require
+
+CASES = ('unconfigured-keys', 'secondary-lifecycle', 'secondary-rapid-reopen', 'read-budget-six',
+         'read-budget-eight', 'manual-history-repair',
+         'manual-history-idle-deadline', 'manual-history-budget', 'library-secondary-lifecycle')
+
+
+async def run(binary, library_binary, out, names):
+    out.mkdir(parents=True, exist_ok=False)
+    results = []
+    for name in names:
+        folder = out / name
+        try:
+            if name == 'unconfigured-keys':
+                await acceptance.unconfigured(binary, folder)
+            elif name == 'secondary-lifecycle':
+                await acceptance.lifecycle(binary, folder)
+            elif name == 'secondary-rapid-reopen':
+                await acceptance.rapid_reopen(binary, folder)
+            elif name == 'library-secondary-lifecycle':
+                await acceptance.lifecycle(library_binary, folder)
+            elif name.startswith('read-budget-'):
+                await acceptance.read_budget(binary, folder, 6 if name.endswith('six') else 8)
+            elif name == 'manual-history-repair':
+                await acceptance.repair(binary, folder)
+            else:
+                await acceptance.terminal_budget(binary, folder, name.endswith('idle-deadline'))
+            row = {'case': name, 'passed': True}
+        except Exception as error:
+            row = {'case': name, 'passed': False, 'error_class': type(error).__name__,
+                   'reason': str(error)}
+            (out / (name + '.traceback')).write_text(traceback.format_exc())
+        results.append(row)
+        (out / 'results.json').write_text(json.dumps(results, indent=2) + '\n')
+        print(name, 'passed' if row['passed'] else 'failed', flush=True)
+    return all(row['passed'] for row in results)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--binary', type=Path, required=True)
+    parser.add_argument('--library-tui-binary', type=Path)
+    parser.add_argument('--case', choices=CASES, action='append')
+    args = parser.parse_args()
+    require(args.binary.is_file(), 'missing explicit app binary')
+    names = args.case or CASES
+    if 'library-secondary-lifecycle' in names:
+        require(args.library_tui_binary is not None and args.library_tui_binary.is_file(),
+                'missing explicit library-tui example binary')
+    library = str(args.library_tui_binary.resolve()) if args.library_tui_binary else None
+    raise SystemExit(0 if asyncio.run(run(str(args.binary.resolve()), library, args.out, names)) else 1)

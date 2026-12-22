@@ -90,6 +90,16 @@ pub(crate) trait Output {
     fn thread_commands(&mut self) -> Option<tokio::sync::mpsc::Receiver<crate::thread::Command>> {
         None
     }
+    fn ui_commands(&mut self) -> Option<tokio::sync::mpsc::Receiver<crate::ui_command::Command>> {
+        None
+    }
+    fn secondary_timeline(
+        &mut self,
+        _generation: u64,
+        _page: &applecider::store::Timeline,
+    ) -> Result<()> {
+        Ok(())
+    }
     fn thread_update(&mut self, _update: crate::thread::Update) -> Result<()> {
         Ok(())
     }

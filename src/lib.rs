@@ -29,6 +29,8 @@ use url::{Host, Url};
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 mod history;
+mod pages;
+mod ui_command;
 type Socket = applecider::relay::Nip01Codec<applecider::transport::ManagedSocket>;
 type Live = applecider::sdk::Live<applecider::client::FetchError<Socket>>;
 
@@ -41,6 +43,7 @@ const STORE_EVENTS: usize = 65_536;
 pub struct Config {
     tui: bool,
     draft: Option<compose::Options>,
+    manual_history: bool,
     cache: Option<PathBuf>,
     checkpoint_in: Option<PathBuf>,
     checkpoint_out: Option<PathBuf>,
@@ -57,6 +60,7 @@ impl Config {
         let mut args = args.into_iter();
         let mut tui = false;
         let (mut draft_author, mut draft_out) = (None, None);
+        let mut manual_history = false;
         let (mut cache, mut author, mut timeout) = (None, None, None);
         let (mut secondary, mut reconnect_attempts) = (None, None);
         let (mut checkpoint_in, mut checkpoint_out) = (None, None);
@@ -64,6 +68,13 @@ impl Config {
         let mut history_options = std::collections::BTreeMap::new();
         let mut seen = HashSet::new();
         while let Some(flag) = args.next() {
+            if flag == "--history-manual" {
+                if manual_history {
+                    return Err("repeated option: --history-manual".into());
+                }
+                manual_history = true;
+                continue;
+            }
             if flag == "--tui" {
                 if tui {
                     return Err("repeated option: --tui".into());
@@ -135,8 +146,8 @@ impl Config {
             return Err("at least one --relay required".into());
         }
         let history = history::Options::parse(history_options, &relays)?;
-        if tui && secondary.is_some() {
-            return Err("--tui currently excludes secondary-author options".into());
+        if manual_history && (!tui || history.is_none()) {
+            return Err("--history-manual requires --tui and complete history options".into());
         }
         if cache.is_some() == checkpoint_in.is_some() {
             return Err("exactly one of --cache or --checkpoint-in required".into());
@@ -148,6 +159,7 @@ impl Config {
         Ok(Self {
             tui,
             draft,
+            manual_history,
             secondary,
             reconnect_attempts: reconnect_attempts.unwrap_or(0),
             history,
@@ -420,9 +432,25 @@ async fn run_inner(
     cache_ready: impl Future<Output = Result<()>>,
 ) -> Result<EventStore> {
     tokio::pin!(stop);
+    let mut ui_commands = out.ui_commands();
+    // Config's flag selects the CLI entry point. Public callers select their
+    // writer independently, so only the actual UI receiver grants UI behavior.
+    let interactive = ui_commands.is_some();
+    if config.manual_history && !interactive {
+        return Err("manual history requires interactive terminal".into());
+    }
+    let (mut history_controls, manual_receiver) = history::Controls::new(config.manual_history);
+    let mut pending_secondary = None;
     let size = Capacity::new(50)?;
     let filter = config.filter(1, 50);
-    let cached = store.timeline(&filter, size);
+    let mut local_filter = filter.clone();
+    let local_size = if interactive {
+        local_filter.limit = None;
+        Capacity::new(STORE_EVENTS)?
+    } else {
+        size
+    };
+    let cached = store.timeline(&local_filter, local_size);
     out.timeline(&cached)?;
     let mut last_ids = ids(&cached);
     emit(
@@ -435,10 +463,21 @@ async fn run_inner(
         limit: Some(50),
         ..Default::default()
     });
-    let mut secondary_ids = secondary_filter
+    let local_secondary = secondary_filter.clone().map(|mut f| {
+        if interactive {
+            f.limit = None;
+        }
+        f
+    });
+    let secondary_cached = local_secondary
         .as_ref()
-        .map(|f| ids(&store.timeline(f, size)))
-        .unwrap_or_default();
+        .map(|f| store.timeline(f, local_size));
+    let mut secondary_ids = secondary_cached.as_ref().map(ids).unwrap_or_default();
+    if let Some(page) = &secondary_cached
+        && interactive
+    {
+        out.secondary_timeline(0, page)?;
+    }
     if secondary_filter.is_some() {
         emit(
             out,
@@ -456,6 +495,13 @@ async fn run_inner(
             biased;
             result = &mut stop => { result?; return Ok(store); }
             result = &mut cache_ready => { result?; break; }
+            command = async { ui_commands.as_mut().unwrap().recv().await }, if ui_commands.is_some() => {
+                match command {
+                    Some(crate::ui_command::Command::Secondary { generation, open }) => pending_secondary = Some((generation, open)),
+                    Some(crate::ui_command::Command::History) => history_controls.key(),
+                    None => { ui_commands.take(); }
+                }
+            }
             command = async { thread_commands.as_mut().unwrap().recv().await }, if thread_commands.is_some() => {
                 match command {
                     Some(command @ thread::Command::Open { .. }) => pending_thread = Some(command),
@@ -472,8 +518,8 @@ async fn run_inner(
         .map(|url| pool.relay(url))
         .collect::<std::result::Result<Vec<_>, _>>()?;
     // Each relay may hold a feed, a profile refresh and a thread refresh.
-    // History reads one page at a time. Secondary feeds cannot overlap the TUI.
-    let reads = Capacity::new(MAX_RELAYS * 3 + 1)?;
+    // One history page and one explicit secondary may also use the first peer.
+    let reads = Capacity::new(MAX_RELAYS * 3 + 2)?;
     let (client, owner) = WebSocketClient::open(store, reads, now);
     let owner = tokio::spawn(owner);
     let network = tokio::spawn(network);
@@ -488,9 +534,17 @@ async fn run_inner(
             thread_tx.clone(),
         );
     }
-    let mut snapshots = client.observe(filter.clone(), size);
-    let mut secondary_snapshots = secondary_filter.clone().map(|f| client.observe(f, size));
-    let mut secondary_admission = secondary_filter.map(|f| Box::pin(client.follow(&relays[0], f)));
+    let mut snapshots = client.observe(local_filter, local_size);
+    let mut secondary_generation = pending_secondary.map_or(0, |(generation, _)| generation);
+    let secondary_active = !interactive || pending_secondary.is_some_and(|(_, open)| open);
+    let mut secondary_snapshots = local_secondary
+        .as_ref()
+        .filter(|_| secondary_active)
+        .map(|f| client.observe(f.clone(), local_size));
+    let mut secondary_admission = secondary_filter
+        .as_ref()
+        .filter(|_| secondary_active)
+        .map(|f| Box::pin(client.follow(&relays[0], f.clone())));
     let mut secondary_live: Option<Live> = None;
     let mut close_pending = config.secondary.is_some();
     let mut retries = std::collections::HashMap::<&str, usize>::new();
@@ -521,7 +575,7 @@ async fn run_inner(
                 history_filter,
                 options,
                 history_timeout,
-                (history_tx, history_start_rx),
+                (history_tx, history_start_rx, manual_receiver),
             )
             .await;
         }
@@ -529,7 +583,7 @@ async fn run_inner(
     let mut live = FuturesUnordered::new();
     let outcome: Result<()> = async {
         // Local watch grants no network demand. Keep unreadable current metadata visible.
-        let mut profile_watch = if config.tui {
+        let mut profile_watch = if interactive {
             Some(tokio::select! {
                 biased;
                 result = &mut stop => { result?; return Ok(()); }
@@ -542,6 +596,22 @@ async fn run_inner(
             tokio::select! {
                 biased;
                 result = &mut stop => { result?; break; }
+                command = async { ui_commands.as_mut().unwrap().recv().await }, if ui_commands.is_some() => {
+                    match command {
+                        Some(crate::ui_command::Command::History) => history_controls.key(),
+                        Some(crate::ui_command::Command::Secondary { generation, open }) => {
+                            secondary_generation = generation;
+                            secondary_admission.take();secondary_live.take();secondary_snapshots.take();
+                            if open {
+                                secondary_snapshots = local_secondary.as_ref().map(|f| client.observe(f.clone(), local_size));
+                                secondary_admission = secondary_filter.as_ref().map(|f| Box::pin(client.follow(&relays[0], f.clone())));
+                            } else if secondary_filter.is_some() {
+                                emit(out, json!({"type":"secondary-closed","scope":"secondary","local_cancelled":true}))?;
+                            }
+                        }
+                        None => { ui_commands.take(); }
+                    }
+                }
                 command = async { thread_commands.as_mut().unwrap().recv().await }, if thread_commands.is_some() => {
                     if let Some(command) = command {
                         thread.command(command, client.clone(), relays.clone(), config.timeout, thread_tx.clone());
@@ -582,6 +652,7 @@ async fn run_inner(
                         }
                         page = async { secondary_snapshots.as_mut().unwrap().next().await }, if secondary_snapshots.is_some() => {
                             let page = page.ok_or("secondary observation ended unexpectedly")??;
+                            if interactive { out.secondary_timeline(secondary_generation, &page)?; }
                             let current = ids(&page);
                             if current != secondary_ids {
                                 emit(out, json!({"type":"secondary-snapshot","phase":"live","ids":current,"revision":page.revision}))?;
@@ -591,7 +662,14 @@ async fn run_inner(
                         view = async { profile_watch.as_mut().unwrap().next().await }, if profile_watch.is_some() => {
                             out.profile(&view.ok_or("profile observation ended unexpectedly")?)?;
                         }
-                        Some(record) = history_rx.recv() => { emit(out, record)?; }
+                        Some(record) = history_rx.recv() => {
+                            match record["type"].as_str() {
+                                Some("history-ready") => history_controls.ready(),
+                                Some("history-end") => history_controls.end(),
+                                _ => {}
+                            }
+                            emit(out, record)?;
+                        }
                         Some((url, result)) = follows.next(), if !follows.is_empty() => {
                             match result {
                                 Ok(lease) => {
@@ -657,6 +735,7 @@ async fn run_inner(
     drop(secondary_snapshots);
     drop(follows);
     drop(history_start_tx);
+    history_controls.end();
     drop(live);
     drop(snapshots);
     client.shutdown();
@@ -749,4 +828,96 @@ async fn admit<'a>(
         tokio::time::sleep(delay).await;
     }
     (url, client.follow(relay, filter).await)
+}
+
+#[cfg(test)]
+mod interactive_tests {
+    use super::*;
+    fn arguments(relay: String) -> Vec<String> {
+        let event: Event =
+            serde_json::from_str(include_str!("../tests/fixtures/nip13.jsonl").trim()).unwrap();
+        vec![
+            "--cache".into(),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/nip13.jsonl")
+                .to_string_lossy()
+                .into_owned(),
+            "--author".into(),
+            event.pubkey,
+            "--relay".into(),
+            relay,
+            "--timeout-ms".into(),
+            "1000".into(),
+        ]
+    }
+    fn grant(args: &mut Vec<String>) {
+        args.extend(
+            [
+                "--history-since",
+                "0",
+                "--history-until",
+                "1700005000",
+                "--history-page-size",
+                "1",
+                "--history-requests",
+                "2",
+                "--history-deadline-ms",
+                "1000",
+            ]
+            .map(str::to_owned),
+        );
+    }
+    #[test]
+    fn manual_history_requires_tui_complete_grants_and_unique_flag() {
+        let base = arguments("ws://127.0.0.1:9".into());
+        let mut args = base.clone();
+        args.push("--history-manual".into());
+        assert!(Config::parse(args).is_err());
+        let mut args = base.clone();
+        args.extend(["--tui".into(), "--history-manual".into()]);
+        assert!(Config::parse(args).is_err());
+        let mut args = base.clone();
+        grant(&mut args);
+        args.push("--history-manual".into());
+        assert!(Config::parse(args).is_err());
+        let mut args = base;
+        grant(&mut args);
+        args.extend(["--tui".into(), "--history-manual".into()]);
+        assert!(Config::parse(args.clone()).unwrap().manual_history);
+        args.push("--history-manual".into());
+        assert!(Config::parse(args).is_err());
+    }
+    #[tokio::test]
+    async fn manual_history_rejects_sync_writer_before_contact() {
+        let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let mut args = arguments(format!("ws://{}", peer.local_addr().unwrap()));
+        grant(&mut args);
+        args.extend(["--tui".into(), "--history-manual".into()]);
+        let config = Config::parse(args).unwrap();
+        let store = load_cache(&config).unwrap();
+        let mut output = Vec::new();
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            run(
+                config,
+                store,
+                &mut output,
+                std::future::pending::<Result<()>>(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("manual history requires interactive terminal")
+        );
+        assert!(output.is_empty());
+        assert_eq!(
+            peer.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 }

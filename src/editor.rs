@@ -21,7 +21,7 @@ pub(super) struct Editor {
 }
 
 fn selected(feed: &View) -> Option<(&VerifiedEvent, &VerifiedEvent)> {
-    let view = feed.thread.as_deref().unwrap_or(feed);
+    let view = feed.active_child().unwrap_or(feed);
     let page = &view.page.as_ref()?.events;
     let parent = page.get(view.index())?;
     let root = if view.root_id.is_some() {

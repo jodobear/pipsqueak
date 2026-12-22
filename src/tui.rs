@@ -57,6 +57,14 @@ struct ProfileLabel {
 struct View {
     editor: Option<Editor>,
     page: Option<Timeline>,
+    pages: crate::pages::Pages,
+    secondary_author: Option<String>,
+    secondary_cache: Option<Timeline>,
+    secondary: Option<Box<View>>,
+    secondary_generation: u64,
+    secondary_continuity: String,
+    ui_sender: Option<tokio::sync::mpsc::Sender<crate::ui_command::Command>>,
+    manual_history: bool,
     selected: Option<String>,
     root_id: Option<String>,
     full_note: bool,
@@ -72,6 +80,7 @@ struct View {
     cached: bool,
     continuity: String,
     history: String,
+    history_ended: bool,
     history_gaps: usize,
     profile: Option<ProfileLabel>,
     thread: Option<Box<View>>,
@@ -79,6 +88,92 @@ struct View {
     commands: Option<tokio::sync::mpsc::Sender<crate::thread::Command>>,
 }
 impl View {
+    fn active_child(&self) -> Option<&Self> {
+        self.thread.as_deref().or(self.secondary.as_deref())
+    }
+
+    fn local_status(&mut self, status: &str) {
+        if let Some(child) = &mut self.thread {
+            child.status = status.into();
+        } else if let Some(child) = &mut self.secondary {
+            child.status = status.into();
+        } else {
+            self.status = status.into();
+        }
+        self.generation += 1;
+    }
+    fn ui_command(&self, command: crate::ui_command::Command) {
+        if let Some(tx) = &self.ui_sender
+            && let Err(error) = tx.try_send(command)
+        {
+            assert!(
+                matches!(error, tokio::sync::mpsc::error::TrySendError::Closed(_)),
+                "input admission reserves UI command capacity"
+            );
+        }
+    }
+    fn open_secondary(&mut self) {
+        if self.secondary_author.is_none() {
+            self.local_status("Secondary author not configured");
+            return;
+        }
+        if self.thread.is_some() {
+            self.close_thread();
+        }
+        if self.secondary.is_some() {
+            return;
+        }
+        self.secondary_generation += 1;
+        let mut child = View {
+            status: "Cached secondary author · connecting".into(),
+            continuity: self.secondary_continuity.clone(),
+            ..Default::default()
+        };
+        if let Some(page) = &self.secondary_cache {
+            child.retained_timeline(page);
+        }
+        self.secondary = Some(Box::new(child));
+        self.ui_command(crate::ui_command::Command::Secondary {
+            generation: self.secondary_generation,
+            open: true,
+        });
+        self.generation += 1;
+    }
+    fn retire_secondary(&mut self) {
+        self.secondary_generation += 1;
+        self.secondary = None;
+        self.generation += 1;
+    }
+    fn close_secondary(&mut self) {
+        if self.secondary.is_none() {
+            return;
+        }
+        self.retire_secondary();
+        self.ui_command(crate::ui_command::Command::Secondary {
+            generation: self.secondary_generation,
+            open: false,
+        });
+    }
+    fn back(&mut self) {
+        if self.thread.is_some() {
+            self.close_thread();
+        } else if self.secondary.is_some() {
+            self.close_secondary();
+        } else {
+            self.close_thread();
+        }
+    }
+    fn request_history(&mut self) {
+        if self.history_ended {
+            return;
+        }
+        if !self.manual_history {
+            self.local_status("Manual history requires --history-manual and history options");
+            return;
+        }
+        self.ui_command(crate::ui_command::Command::History);
+        self.local_status("Primary history requested");
+    }
     fn retire_thread(&mut self) {
         self.thread_generation += 1;
         self.thread = None;
@@ -102,10 +197,11 @@ impl View {
         if self.thread.is_some() {
             return;
         }
-        let Some(root) = self
+        let source = self.secondary.as_deref().unwrap_or(self);
+        let Some(root) = source
             .page
             .as_ref()
-            .and_then(|p| p.events.get(self.index()))
+            .and_then(|p| p.events.get(source.index()))
             .cloned()
         else {
             return;
@@ -148,6 +244,12 @@ impl View {
     }
     fn leave_active_note(&mut self) -> bool {
         if let Some(child) = &mut self.thread {
+            if child.leave_note() {
+                self.generation += 1;
+                return true;
+            }
+            false
+        } else if let Some(child) = &mut self.secondary {
             if child.leave_note() {
                 self.generation += 1;
                 return true;
@@ -240,8 +342,29 @@ impl View {
         }
     }
 
+    fn retained_timeline(&mut self, page: &Timeline) {
+        let (window, added) = self.pages.update(page, self.selected.as_deref());
+        self.updates = self.updates.saturating_add(added);
+        self.set_page(&window, false);
+    }
+    fn page_by(&mut self, older: bool) {
+        if let Some(page) = self.pages.step(older) {
+            self.selected = None;
+            self.set_page(&page, false);
+        }
+        self.generation += 1;
+    }
+    fn newest_page(&mut self) {
+        if let Some(page) = self.pages.newest() {
+            self.selected = None;
+            self.set_page(&page, false);
+        }
+    }
     fn timeline(&mut self, page: &Timeline) {
-        if let Some(old) = &self.page {
+        self.set_page(page, true);
+    }
+    fn set_page(&mut self, page: &Timeline, count_new: bool) {
+        if count_new && let Some(old) = &self.page {
             self.updates = self.updates.saturating_add(
                 page.events
                     .iter()
@@ -274,6 +397,7 @@ struct Projection {
     changed: Rc<Notify>,
     cache_ready: Rc<Notify>,
     commands: Rc<RefCell<Option<tokio::sync::mpsc::Receiver<crate::thread::Command>>>>,
+    ui_commands: Rc<RefCell<Option<tokio::sync::mpsc::Receiver<crate::ui_command::Command>>>>,
 }
 impl Output for Projection {
     fn profile(&mut self, profile: &applecider::store::ProfileView) -> Result<()> {
@@ -309,6 +433,35 @@ impl Output for Projection {
     fn thread_commands(&mut self) -> Option<tokio::sync::mpsc::Receiver<crate::thread::Command>> {
         self.commands.borrow_mut().take()
     }
+    fn ui_commands(&mut self) -> Option<tokio::sync::mpsc::Receiver<crate::ui_command::Command>> {
+        self.ui_commands.borrow_mut().take()
+    }
+    fn secondary_timeline(&mut self, generation: u64, page: &Timeline) -> Result<()> {
+        let mut view = self.view.borrow_mut();
+        if generation != 0 && (generation != view.secondary_generation || view.secondary.is_none())
+        {
+            return Ok(());
+        }
+        let author = view
+            .secondary_author
+            .as_deref()
+            .ok_or("secondary author not configured")?;
+        if page
+            .events
+            .iter()
+            .any(|e| e.as_event().pubkey != author || e.as_event().kind != 1)
+        {
+            return Err("secondary projection author or kind mismatch".into());
+        }
+        view.secondary_cache = Some(page.clone());
+        if let Some(child) = &mut view.secondary {
+            child.retained_timeline(page);
+            view.recheck_editor();
+        }
+        view.generation += 1;
+        self.changed.notify_one();
+        Ok(())
+    }
     fn thread_update(&mut self, update: crate::thread::Update) -> Result<()> {
         let mut view = self.view.borrow_mut();
         let generation = match &update {
@@ -337,21 +490,28 @@ impl Output for Projection {
     }
 
     fn timeline(&mut self, page: &Timeline) -> Result<()> {
-        self.view.borrow_mut().timeline(page);
+        self.view.borrow_mut().retained_timeline(page);
         self.changed.notify_one();
         Ok(())
     }
     fn emit(&mut self, value: Value) -> Result<()> {
         // These are typed runtime records, never serialized/parsing headless output.
         let kind = value["type"].as_str().unwrap_or("update");
-        if kind != "snapshot" && kind != "stopped" {
+        // Closing already retires the local view. Its asynchronous acknowledgement
+        // cannot describe a later secondary opened by the same input batch.
+        if kind == "secondary-closed" {
+            return Ok(());
+        }
+        if kind != "snapshot" && kind != "secondary-snapshot" && kind != "stopped" {
             let mut view = self.view.borrow_mut();
             match kind {
                 "history-request" => view.history = "pending".into(),
+                "history-ready" => view.history = "ready · h next page".into(),
                 "history-gap" => {
                     view.history_gaps = view.history_gaps.saturating_add(1);
                 }
                 "history-end" => {
+                    view.history_ended = true;
                     view.history = value["end"].as_str().unwrap_or("unknown").into();
                     view.history_gaps = value["unresolved_repairs"].as_array().map_or(0, Vec::len);
                 }
@@ -371,7 +531,7 @@ impl Output for Projection {
                     256,
                 );
             }
-            view.status = terminal_text(
+            let status = terminal_text(
                 &format!(
                     "{} {} {} {}",
                     kind,
@@ -381,6 +541,25 @@ impl Output for Projection {
                 ),
                 256,
             );
+            if kind.starts_with("secondary-")
+                || value["operation"]
+                    .as_str()
+                    .is_some_and(|op| op.starts_with("secondary-"))
+            {
+                if matches!(kind, "secondary-live-ended" | "secondary-error")
+                    || matches!(value["end"].as_str(), Some("failed" | "closed"))
+                {
+                    view.secondary_continuity =
+                        "coverage unresolved · secondary source interrupted".into();
+                }
+                let continuity = view.secondary_continuity.clone();
+                if let Some(child) = &mut view.secondary {
+                    child.status = status;
+                    child.continuity = continuity;
+                }
+            } else {
+                view.status = status;
+            }
             view.generation += 1;
             self.changed.notify_one();
         }
@@ -615,17 +794,26 @@ fn note_lines(content: &str, columns: usize) -> Vec<String> {
 }
 
 fn frame(view: &View, columns: usize, rows: usize) -> Vec<u8> {
-    render(view, view.thread.as_deref(), columns, rows)
+    render(view, view.active_child(), columns, rows)
 }
 
 fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Vec<u8> {
     let view = thread.unwrap_or(feed);
+    let is_secondary = thread.is_some() && view.root_id.is_none();
     let mut lines: Vec<(bool, String)> = vec![(
         false,
         if view.depths.is_some() {
             format!(
                 "Applecider / nested replies · root {} · Feed: {} new",
                 view.root_id.as_deref().map_or("unknown", |id| &id[..12]),
+                feed.updates
+            )
+        } else if is_secondary {
+            format!(
+                "Applecider / secondary author {} · Feed: {} new",
+                feed.secondary_author
+                    .as_deref()
+                    .map_or("unknown", |id| &id[..12]),
                 feed.updates
             )
         } else if thread.is_some() {
@@ -638,8 +826,16 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             "Applecider / verified feed".into()
         },
     )];
-    let continuity = if feed.history.is_empty() && feed.history_gaps == 0 {
-        feed.continuity.clone()
+    let mut continuity = if feed.history.is_empty() && feed.history_gaps == 0 {
+        if feed.secondary.is_some() && !feed.continuity.is_empty() {
+            let detail = feed
+                .continuity
+                .strip_prefix("coverage unresolved · ")
+                .unwrap_or(&feed.continuity);
+            format!("coverage unresolved · primary live {detail}")
+        } else {
+            feed.continuity.clone()
+        }
     } else {
         let mut parts = Vec::new();
         let detail = feed
@@ -647,18 +843,54 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             .strip_prefix("coverage unresolved · ")
             .unwrap_or(&feed.continuity);
         let (retry, source) = detail.split_once(" · last source ").unwrap_or((detail, ""));
-        if !retry.is_empty() {
-            parts.push(retry.to_owned());
+        if feed.secondary.is_some() {
+            parts.push(format!(
+                "primary history {} · gaps {}",
+                feed.history, feed.history_gaps
+            ));
+            if !retry.is_empty() {
+                parts.push(
+                    retry
+                        .strip_prefix("reconnect used ")
+                        .map_or_else(|| retry.to_owned(), |n| format!("retry {n}")),
+                );
+            }
+        } else {
+            if !retry.is_empty() {
+                parts.push(retry.to_owned());
+            }
+            parts.push(format!(
+                "history {} · {} unresolved gaps",
+                feed.history, feed.history_gaps
+            ));
         }
-        parts.push(format!(
-            "history {} · {} unresolved gaps",
-            feed.history, feed.history_gaps
-        ));
         if !source.is_empty() {
             parts.push(format!("last source {source}"));
         }
         format!("coverage unresolved · {}", parts.join(" · "))
     };
+    if let Some(child) = &feed.secondary
+        && !child.continuity.is_empty()
+    {
+        if continuity.is_empty() {
+            continuity = child.continuity.clone();
+        } else {
+            continuity.push_str(" · ");
+            continuity.push_str(
+                child
+                    .continuity
+                    .strip_prefix("coverage unresolved · ")
+                    .unwrap_or(&child.continuity),
+            );
+        }
+    }
+    if view.pages.used || view.pages.total() > crate::pages::SIZE {
+        if continuity.is_empty() {
+            continuity = "coverage unresolved · older coverage unknown".into();
+        } else {
+            continuity.push_str(" · older coverage unknown");
+        }
+    }
     let footer = if continuity.is_empty() { 2 } else { 3 };
     let count = view.page.as_ref().map_or(0, |p| p.events.len());
     lines.push((
@@ -678,6 +910,14 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
                 ))
         ),
     ));
+    if view.pages.used || view.pages.total() > crate::pages::SIZE {
+        lines[1].1.push_str(&format!(
+            " · retained {}-{} / {}",
+            if count == 0 { 0 } else { view.pages.start + 1 },
+            view.pages.start + count,
+            view.pages.total()
+        ));
+    }
     let body_rows = rows.saturating_sub(footer + 2);
     if let Some(page) = &view.page {
         // Three rows per note, keeping the selected note anchored across updates.
@@ -799,9 +1039,9 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
         } else if view.full_note {
             "Full note · J/K scroll · v/b/Esc back · q quit".into()
         } else if feed.editor.is_some() {
-            "c reply · j/k move · Enter replies · Esc feed · g newest · q quit · v full".into()
+            "c reply · j/k move · Enter replies · Esc feed · g newest · q quit · v full · [/] pages · a author · h history · n nested".into()
         } else {
-            "j/k ↑/↓ move · Enter replies · Esc feed · g newest · q quit · v full".into()
+            "j/k ↑/↓ move · Enter replies · Esc feed · g newest · q quit · v full · [/] pages · a author · h history".into()
         },
     ));
     let mut out = String::from("\x1b[H\x1b[2J");
@@ -835,7 +1075,7 @@ impl Keys {
         }
         if self.0 == 1 {
             if !view.leave_active_note() {
-                view.close_thread();
+                view.back();
             }
             self.0 = 0;
         }
@@ -875,6 +1115,9 @@ impl Keys {
                 if let Some(child) = &mut view.thread {
                     child.pending_scroll.clear();
                 }
+                if let Some(child) = &mut view.secondary {
+                    child.pending_scroll.clear();
+                }
                 return true;
             }
             if self.0 == 1 && !matches!(byte, b'[' | b'O') {
@@ -890,12 +1133,22 @@ impl Keys {
             }
             if self.0 == 0 && byte == b'b' {
                 if !view.leave_active_note() {
-                    view.close_thread();
+                    view.back();
                 }
+                continue;
+            }
+            if self.0 == 0 && byte == b'a' {
+                view.open_secondary();
+                continue;
+            }
+            if self.0 == 0 && byte == b'h' {
+                view.request_history();
                 continue;
             }
             if self.0 == 0 && byte == b'g' {
                 view.close_thread();
+                view.close_secondary();
+                view.newest_page();
                 view.move_by(isize::MIN);
                 view.note_offset = 0;
                 view.pending_scroll.clear();
@@ -903,9 +1156,13 @@ impl Keys {
                 continue;
             }
             let in_thread = view.thread.is_some();
-            let active = match view.thread {
-                Some(ref mut thread) => thread.as_mut(),
-                None => &mut *view,
+            let in_child = in_thread || view.secondary.is_some();
+            let active = if let Some(child) = &mut view.thread {
+                child.as_mut()
+            } else if let Some(child) = &mut view.secondary {
+                child.as_mut()
+            } else {
+                &mut *view
             };
             let generation = active.generation;
             match (self.0, byte) {
@@ -927,21 +1184,26 @@ impl Keys {
                 }
                 (0, b'J') if active.full_note => active.pending_scroll.push(1),
                 (0, b'K') if active.full_note => active.pending_scroll.push(-1),
+                (0, b'[') if !in_thread => active.page_by(true),
+                (0, b']') if !in_thread => active.page_by(false),
                 (0, b'j') => active.move_by(1),
                 (0, b'k') => active.move_by(-1),
-                (0, b'g') => {
-                    active.move_by(isize::MIN);
-                    active.updates = 0;
-                }
                 _ => self.0 = 0,
             }
-            if in_thread && active.generation != generation {
+            if in_child && active.generation != generation {
                 // The renderer tracks the outer view even while displaying a child.
                 view.generation += 1;
             }
         }
         view.apply_scroll(columns);
         if let Some(child) = &mut view.thread {
+            let generation = child.generation;
+            child.apply_scroll(columns);
+            if child.generation != generation {
+                view.generation += 1;
+            }
+        }
+        if let Some(child) = &mut view.secondary {
             let generation = child.generation;
             child.apply_scroll(columns);
             if child.generation != generation {
@@ -982,10 +1244,16 @@ async fn interact(
             // Never cancel a partially written frame for updates. Coalesce in View.
             loop {
                 let sender = projection.view.borrow().commands.clone();
+                let ui_sender = projection.view.borrow().ui_sender.clone();
                 // One command per byte, plus a pending Escape before the first byte.
-                let available = sender.as_ref().map_or(bytes.len(), |tx| {
-                    tx.capacity().saturating_sub(1).min(bytes.len())
-                });
+                let available = sender
+                    .as_ref()
+                    .map_or(bytes.len(), |tx| {
+                        tx.capacity().saturating_sub(1).min(bytes.len())
+                    })
+                    .min(ui_sender.as_ref().map_or(bytes.len(), |tx| {
+                        tx.capacity().saturating_sub(1).min(bytes.len())
+                    }));
                 // A yield returns to the executor, but ready input can win the
                 // biased select again. Give other branches a turn after each read.
                 let read_first = !std::mem::take(&mut read_last);
@@ -1017,15 +1285,15 @@ async fn interact(
                     _ = signals.terminate.recv() => return Ok(()),
                     _ = signals.hangup.recv() => return Ok(()),
                     result = async {
-                        let permits = sender.as_ref().expect("command sender").reserve_many(2).await?;
-                        drop(permits);
+                        if let Some(tx) = &sender && tx.capacity() < 2 { drop(tx.reserve_many(2).await?); }
+                        if let Some(tx) = &ui_sender && tx.capacity() < 2 { drop(tx.reserve_many(2).await?); }
                         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
                     }, if available == 0 => { result?; }
                     result = &mut write => { result?; break; }
                     _ = tick.tick() => {
                         // Let a buffered arrow continuation follow Escape before
                         // treating it as a standalone key. Resize still runs.
-                        if read_first && sender.as_ref().is_none_or(|tx| tx.capacity() > 0) {
+                        if read_first && sender.as_ref().is_none_or(|tx| tx.capacity() > 0) && ui_sender.as_ref().is_none_or(|tx| tx.capacity() > 0) {
                             keys.escape(&mut projection.view.borrow_mut());
                         }
                         if pending.is_none() { break; }
@@ -1044,7 +1312,7 @@ async fn interact(
             let generation = projection.view.borrow().generation;
             if projection.view.borrow().page.is_some() && rendered != Some((size, generation)) {
                 let view = projection.view.borrow();
-                if !view.cached && view.thread.is_some() {
+                if !view.cached && (view.thread.is_some() || view.secondary.is_some()) {
                     // Early input may select a thread before terminal entry completes.
                     // Paint the feed first, then redraw the selection without another key.
                     pending = Some((render(&view, None, size.0, size.1), true));
@@ -1066,7 +1334,15 @@ pub async fn run_tui(mut config: Config, store: EventStore) -> Result<()> {
     let mut terminal = Terminal::open(&signals)?;
     let projection = Projection::default();
     terminal.paste = config.draft.is_some();
-    projection.view.borrow_mut().editor = config.draft.take().map(Editor::new);
+    let (ui_tx, ui_rx) = tokio::sync::mpsc::channel(256);
+    {
+        let mut view = projection.view.borrow_mut();
+        view.editor = config.draft.take().map(Editor::new);
+        view.ui_sender = Some(ui_tx);
+        view.secondary_author = config.secondary.clone();
+        view.manual_history = config.manual_history;
+    }
+    *projection.ui_commands.borrow_mut() = Some(ui_rx);
     let (commands_tx, commands_rx) = tokio::sync::mpsc::channel(256);
     projection.view.borrow_mut().commands = Some(commands_tx);
     *projection.commands.borrow_mut() = Some(commands_rx);
@@ -1089,6 +1365,7 @@ pub async fn run_tui(mut config: Config, store: EventStore) -> Result<()> {
     let ui = async {
         let result = interact(&terminal, &projection, &mut signals).await;
         projection.view.borrow_mut().retire_thread();
+        projection.view.borrow_mut().retire_secondary();
         let _ = stop_tx.send(result);
     };
     tokio::pin!(runtime);
@@ -1224,6 +1501,46 @@ mod tests {
             assert!(display.contains("intentional") && display.contains("Ctrl-Y save"));
             assert!(view.editor.take().unwrap().approve(&view, (120, 28)));
         }
+    }
+
+    #[test]
+    fn secondary_draft_binds_visible_selection_and_stays_invalid_after_eviction() {
+        let primary = notes();
+        let secondary = notes();
+        let mut output = Projection::default();
+        output.timeline(&page(&primary[..1])).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(256);
+        {
+            let mut view = output.view.borrow_mut();
+            view.cached = true;
+            view.editor = Some(draft_editor());
+            view.secondary_author = Some(secondary[0].as_event().pubkey.clone());
+            view.ui_sender = Some(tx);
+        }
+        let visible = page(&secondary[..1]);
+        output.secondary_timeline(0, &visible).unwrap();
+        let mut keys = Keys::default();
+        keys.consume(b"acolder []aghqn\r", &mut output.view.borrow_mut());
+        let display = output.view.clone();
+        let screen = || String::from_utf8(frame(&display.borrow(), 120, 28)).unwrap();
+        let target = &secondary[0].as_event().id;
+        let review = screen();
+        assert!(review.contains(&format!("Root   {target}")));
+        assert!(review.contains(&format!("Parent {target}")));
+        assert!(!review.contains(&primary[0].as_event().id));
+        assert!(review.contains("older []aghqn"));
+        output.timeline(&page(&primary)).unwrap();
+        output.secondary_timeline(2, &page(&[])).unwrap();
+        assert!(
+            screen().contains("Ctrl-Y save"),
+            "stale callback or unrelated feed invalidated review"
+        );
+        output.secondary_timeline(1, &page(&[])).unwrap();
+        output.secondary_timeline(1, &visible).unwrap();
+        assert!(screen().contains("Invalid draft or changed selection"));
+        let mut view = output.view.borrow_mut();
+        let mut editor = view.editor.take().unwrap();
+        assert!(!editor.approve(&view, (120, 28)));
     }
 
     #[test]
@@ -2755,6 +3072,298 @@ mod tests {
                 (3..=51).rev().collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn secondary_projection_keeps_identity_selection_and_rejects_stale_generations() {
+        let primary = notes();
+        let secondary = notes();
+        let mut output = Projection::default();
+        output.timeline(&page(&primary[..1])).unwrap();
+        let (ui, mut ui_rx) = tokio::sync::mpsc::channel(256);
+        let (thread, mut thread_rx) = tokio::sync::mpsc::channel(256);
+        {
+            let mut view = output.view.borrow_mut();
+            view.secondary_author = Some(secondary[0].as_event().pubkey.clone());
+            view.ui_sender = Some(ui);
+            view.commands = Some(thread);
+            view.profile = Some(ProfileLabel {
+                author: primary[0].as_event().pubkey.clone(),
+                name: Some("PRIMARY_ONLY_PROFILE".into()),
+                unreadable: false,
+            });
+        }
+        assert!(
+            String::from_utf8(frame(&output.view.borrow(), 120, 28))
+                .unwrap()
+                .contains("PRIMARY_ONLY_PROFILE")
+        );
+        output
+            .secondary_timeline(0, &page(&secondary[..2]))
+            .unwrap();
+        let selected_primary = output.view.borrow().selected.clone();
+        let mut keys = Keys::default();
+        keys.consume(b"a", &mut output.view.borrow_mut());
+        assert!(matches!(
+            ui_rx.try_recv().unwrap(),
+            crate::ui_command::Command::Secondary {
+                generation: 1,
+                open: true
+            }
+        ));
+        let selected_secondary = output
+            .view
+            .borrow()
+            .secondary
+            .as_ref()
+            .unwrap()
+            .selected
+            .clone();
+        let text = String::from_utf8(frame(&output.view.borrow(), 120, 28)).unwrap();
+        assert!(text.contains("secondary author"));
+        assert!(text.contains(&secondary[0].as_event().pubkey[..12]));
+        assert!(
+            !text.contains("PRIMARY_ONLY_PROFILE"),
+            "primary profile must never label a secondary author"
+        );
+        output.timeline(&page(&primary[..2])).unwrap();
+        assert!(
+            String::from_utf8(frame(&output.view.borrow(), 120, 28))
+                .unwrap()
+                .contains("Feed: 1 new")
+        );
+        keys.consume(b"t", &mut output.view.borrow_mut());
+        match thread_rx.try_recv().unwrap() {
+            crate::thread::Command::Open { root, .. } => {
+                assert_eq!(Some(&root.as_event().id), selected_secondary.as_ref())
+            }
+            _ => panic!("secondary thread must use selected verified root"),
+        }
+        keys.consume(b"b", &mut output.view.borrow_mut());
+        assert!(output.view.borrow().secondary.is_some());
+        assert!(matches!(
+            thread_rx.try_recv().unwrap(),
+            crate::thread::Command::Close
+        ));
+        keys.consume(b"b", &mut output.view.borrow_mut());
+        assert!(matches!(
+            ui_rx.try_recv().unwrap(),
+            crate::ui_command::Command::Secondary {
+                generation: 2,
+                open: false
+            }
+        ));
+        let generation = output.view.borrow().generation;
+        output.secondary_timeline(1, &page(&primary)).unwrap();
+        assert_eq!(
+            output.view.borrow().generation,
+            generation,
+            "closed secondary callback changed primary view"
+        );
+        assert_eq!(output.view.borrow().selected, selected_primary);
+        keys.consume(b"a", &mut output.view.borrow_mut());
+        assert!(matches!(
+            ui_rx.try_recv().unwrap(),
+            crate::ui_command::Command::Secondary {
+                generation: 3,
+                open: true
+            }
+        ));
+        output
+            .secondary_timeline(1, &page(&secondary[2..]))
+            .unwrap();
+        assert_eq!(
+            output.view.borrow().secondary.as_ref().unwrap().selected,
+            selected_secondary,
+            "old generation leaked into reopened view"
+        );
+        assert!(
+            output.secondary_timeline(3, &page(&primary)).is_err(),
+            "active secondary projection accepted wrong author"
+        );
+        output
+            .secondary_timeline(3, &page(&secondary[2..]))
+            .unwrap();
+        assert_ne!(
+            output.view.borrow().secondary.as_ref().unwrap().selected,
+            selected_secondary,
+            "current secondary generation did not progress"
+        );
+    }
+    #[test]
+    fn secondary_close_echo_cannot_label_a_new_open_generation_closed() {
+        let primary = notes();
+        let secondary = notes();
+        let mut output = Projection::default();
+        output.timeline(&page(&primary)).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+        {
+            let mut view = output.view.borrow_mut();
+            view.secondary_author = Some(secondary[0].as_event().pubkey.clone());
+            view.ui_sender = Some(tx);
+        }
+        output
+            .secondary_timeline(0, &page(&secondary[..1]))
+            .unwrap();
+        let mut keys = Keys::default();
+        keys.consume(b"aba", &mut output.view.borrow_mut());
+        let commands = (0..3).map(|_| rx.try_recv().unwrap()).collect::<Vec<_>>();
+        assert!(matches!(
+            commands.as_slice(),
+            [
+                crate::ui_command::Command::Secondary {
+                    generation: 1,
+                    open: true
+                },
+                crate::ui_command::Command::Secondary {
+                    generation: 2,
+                    open: false
+                },
+                crate::ui_command::Command::Secondary {
+                    generation: 3,
+                    open: true
+                },
+            ]
+        ));
+        let pending = output
+            .view
+            .borrow()
+            .secondary
+            .as_ref()
+            .unwrap()
+            .status
+            .clone();
+        assert!(pending.contains("connecting"));
+        output
+            .emit(json!({"type":"secondary-closed","scope":"secondary","local_cancelled":true}))
+            .unwrap();
+        assert_eq!(
+            output.view.borrow().secondary.as_ref().unwrap().status,
+            pending,
+            "prior close echo changed stalled reopened secondary"
+        );
+        output.secondary_timeline(3, &page(&secondary)).unwrap();
+        let view = output.view.borrow();
+        let child = view.secondary.as_ref().unwrap();
+        assert_eq!(child.page.as_ref().unwrap().events.len(), secondary.len());
+        assert_eq!(
+            child.selected.as_deref(),
+            Some(secondary[0].as_event().id.as_str())
+        );
+        let text = String::from_utf8(frame(&view, 120, 28)).unwrap();
+        assert!(!text.contains("secondary-closed"));
+    }
+
+    #[test]
+    fn late_history_key_keeps_terminal_status_and_creates_no_command() {
+        for end in ["budget", "deadline", "traversal-ended", "interrupted"] {
+            let mut output = Projection::default();
+            output.timeline(&page(&notes())).unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+            {
+                let mut view = output.view.borrow_mut();
+                view.manual_history = true;
+                view.ui_sender = Some(tx);
+            }
+            output
+                .emit(json!({"type":"history-end","end":end,"unresolved_repairs":[]}))
+                .unwrap();
+            let status = output.view.borrow().status.clone();
+            Keys::default().consume(b"h", &mut output.view.borrow_mut());
+            assert_eq!(
+                output.view.borrow().status,
+                status,
+                "late h claimed a request after terminal history outcome"
+            );
+            assert!(
+                matches!(
+                    rx.try_recv(),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+                ),
+                "late h emitted an unusable command"
+            );
+            let text = String::from_utf8(frame(&output.view.borrow(), 120, 28)).unwrap();
+            assert!(text.contains(&format!("history {end}")));
+            assert!(!text.contains("Primary history requested"));
+        }
+    }
+    #[test]
+    fn primary_live_outcomes_remain_scoped_inside_secondary_view() {
+        let primary = notes();
+        let secondary = notes();
+        let mut output = Projection::default();
+        output.timeline(&page(&primary)).unwrap();
+        output.view.borrow_mut().secondary_author = Some(secondary[0].as_event().pubkey.clone());
+        output.secondary_timeline(0, &page(&secondary)).unwrap();
+        for (record, outcome) in [
+            (
+                json!({"type":"live-retry","relay":"ws://127.0.0.1:1","attempt":1,"limit":1}),
+                "reconnect used 1/1",
+            ),
+            (
+                json!({"type":"live-exhausted","relay":"ws://127.0.0.1:1","attempts":1,"limit":1}),
+                "budget exhausted",
+            ),
+        ] {
+            output.emit(record).unwrap();
+            output.view.borrow_mut().open_secondary();
+            let text = String::from_utf8(frame(&output.view.borrow(), 120, 28)).unwrap();
+            assert!(
+                text.contains(&format!("primary live {outcome}")),
+                "ambiguous primary outcome in another author's view: {text}"
+            );
+            assert!(!text.contains("secondary source interrupted"));
+            let narrow = String::from_utf8(frame(&output.view.borrow(), 13, 8)).unwrap();
+            assert!(narrow.contains("! unresolved"));
+            output.view.borrow_mut().close_secondary();
+            let text = String::from_utf8(frame(&output.view.borrow(), 80, 28)).unwrap();
+            assert!(text.contains(outcome), "default feed outcome lost: {text}");
+        }
+    }
+    #[test]
+    fn secondary_failure_scope_survives_reopen_without_marking_primary_failed() {
+        let primary = notes();
+        let secondary = notes();
+        let mut output = Projection::default();
+        output.timeline(&page(&primary)).unwrap();
+        output.view.borrow_mut().secondary_author = Some(secondary[0].as_event().pubkey.clone());
+        output.secondary_timeline(0, &page(&secondary)).unwrap();
+        let mut keys = Keys::default();
+        keys.consume(b"a", &mut output.view.borrow_mut());
+        output.emit(json!({"type":"secondary-live-ended"})).unwrap();
+        assert!(
+            String::from_utf8(frame(&output.view.borrow(), 120, 28))
+                .unwrap()
+                .contains("secondary source interrupted")
+        );
+        keys.consume(b"b", &mut output.view.borrow_mut());
+        assert!(
+            !String::from_utf8(frame(&output.view.borrow(), 120, 28))
+                .unwrap()
+                .contains("secondary source interrupted"),
+            "secondary failure mislabeled primary"
+        );
+        keys.consume(b"a", &mut output.view.borrow_mut());
+        assert!(
+            String::from_utf8(frame(&output.view.borrow(), 13, 8))
+                .unwrap()
+                .contains("! unresolved"),
+            "reopen lost unresolved secondary coverage"
+        );
+        assert!(
+            String::from_utf8(frame(&output.view.borrow(), 120, 28))
+                .unwrap()
+                .contains("secondary source interrupted")
+        );
+        output.emit(json!({"type":"history-gap"})).unwrap();
+        output.emit(json!({"type":"history-request"})).unwrap();
+        output
+            .emit(json!({"type":"live-retry","relay":"ws://127.0.0.1:1","attempt":1,"limit":1}))
+            .unwrap();
+        let compact = String::from_utf8(frame(&output.view.borrow(), 80, 28)).unwrap();
+        assert!(compact.contains("primary history pending"));
+        assert!(compact.contains("gaps 1"));
+        assert!(compact.contains("retry 1/1"));
     }
 }
 

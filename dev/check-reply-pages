@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Review a secondary author's older note and replies while the primary feed advances."""
+import argparse
+import asyncio
+import hashlib
+import json
+import time
+from pathlib import Path
+
+import thread_acceptance as ta
+from layout_oracle import full_note_ready
+from terminal_vt import require
+
+FIXTURES = Path(__file__).resolve().parent / 'fixtures'
+
+
+async def trial(command, out, nested):
+    out.mkdir(mode=0o700)
+    bundle = ta.load_bundle()
+    root = bundle['root']
+    data = (FIXTURES / 'pages.jsonl').read_bytes()
+    require(hashlib.sha256(data).hexdigest() == '6b26b8622c5ed4d5aea020b7f0cd67ac457be875e0a834a3582452987fed2b02',
+            'unexpected page fixtures')
+    rows = [json.loads(line) for line in data.splitlines()]
+    primary, arrival = rows[122], rows[-1]
+    secondary = rows[:50] + [root]
+    require(primary['pubkey'] == arrival['pubkey'] != root['pubkey'] and
+            all(note['pubkey'] == root['pubkey'] and note['created_at'] > root['created_at']
+                for note in secondary[:-1]), 'unexpected author or timestamp')
+    bundle['author'] = primary['pubkey']
+    cache, draft = out / 'cache.jsonl', out / 'draft.json'
+    cache.write_text(''.join(json.dumps(note) + '\n' for note in [primary, *secondary]))
+    notes = (FIXTURES / 'nested.json').read_bytes()
+    require(hashlib.sha256(notes).hexdigest() == 'bd65e6b6a9afc0fb31afa73f9926c323dcb34bcdf4ef75379ee748ec59a2c9d2',
+            'unexpected nested fixture')
+    notes = json.loads(notes)
+    author = notes['deep']['pubkey']
+    args = [*command, '--secondary-author', root['pubkey'], '--draft-author', author, '--draft-out', str(draft)]
+    selectors = {
+        'feed': dict(kinds=[1], authors=[primary['pubkey']], limit=50),
+        'profile': dict(kinds=[0], authors=[primary['pubkey']], limit=1),
+        'secondary': dict(kinds=[1], authors=[root['pubkey']], limit=50),
+    }
+    if nested:
+        selectors['thread'] = {'#e': [root['id']], 'kinds': [1], 'limit': 50}
+
+    def classify(message, _):
+        require(len(message) == 3 and type(message[1]) is str and 1 <= len(message[1]) <= 64, 'REQ shape')
+        for role, query in selectors.items():
+            if json.dumps(message[2], sort_keys=True) == json.dumps(query, sort_keys=True):
+                return role
+        raise ValueError('unexpected selection')
+
+    previous = ta.request_role
+    ta.request_role = classify
+    try:
+        async with ta.ThreadCase(args, out / 'pty', cache, bundle) as case:
+            await case.ready([primary['content']])
+            peer, tty = case.relay, case.tty
+            screen = tty.screen.text
+
+            async def visible(*parts):
+                def ready():
+                    footer = tty.screen.row_text(tty.screen.grid[-1]).rstrip()
+                    if parts[0] == 'Full note':
+                        return full_note_ready(tty.screen)
+                    if 'Compose reply' in parts or 'Ctrl-Y save' in parts:
+                        return footer == 'Esc cancel · Ctrl-C quit'
+                    return footer == ('c reply · j/k move · Enter replies · Esc feed · g newest · q quit · v full'
+                                      ' · [/] pages · a author · h history · n nested')[:tty.screen.cols - 1].rstrip()
+
+                await case.wait(lambda: ready() and all(t in screen() for t in parts),
+                                'complete frame with ' + ', '.join(parts))
+
+            require(len(peer.requests) == 2, 'early secondary demand')
+            tty.send(b'a')
+            await case.wait(lambda: peer.by_role('secondary'), 'secondary demand')
+            await visible('secondary author', ' / 51', 'older coverage unknown')
+            tty.send(b'[')
+            await visible('selected ' + root['id'][:12], root['content'], 'older coverage unknown')
+            parent = root
+            if nested:
+                tty.send(b'n')
+                await case.wait(lambda: peer.by_role('thread'), 'nested request from secondary')
+                for key in ('nested', 'direct'):
+                    await peer.deliver('thread', 'EVENT', notes[key])
+                parent = notes['nested']
+                await visible('nested replies', parent['content'], 'reply depth 2')
+                tty.send(b'jj')
+                await visible('selected ' + parent['id'][:12])
+            else:
+                tty.send(b'v')
+                await visible('Full note', root['content'])
+            tty.send(b'c')
+            await visible('Compose reply')
+            text = 'a[hn]gcq café'
+            tty.send(text.encode())
+            # The direct reply belongs to the primary author. It already
+            # advanced that feed when the nested chain became visible.
+            before = int(nested)
+            selected = 'selected ' + parent['id'][:12]
+            await visible(f'Feed: {before} new', 'Compose reply', selected, text)
+            (out / 'before.txt').write_text(screen())
+            await peer.deliver('feed', 'EVENT', arrival)
+            await visible(f'Feed: {before + 1} new', 'Compose reply', selected, text)
+            (out / 'after.txt').write_text(screen())
+            start = int(time.time())
+            tty.send(b'\r\x19')
+            await visible('Ctrl-Y save', 'Root   ' + root['id'], 'Parent ' + parent['id'],
+                          'By     ' + root['pubkey'], 'By     ' + parent['pubkey'], 'Author ' + author, text)
+            ancestry = [row.rstrip() for row in screen().splitlines()
+                        if row.startswith(('Root   ', 'Parent ', 'By     '))]
+            require(ancestry == ['Root   ' + root['id'], 'By     ' + root['pubkey'],
+                                 'Parent ' + parent['id'], 'By     ' + parent['pubkey']],
+                    'wrong ancestry or author order in review')
+            require(not draft.exists(), 'approved before review')
+            if not nested:
+                require('older coverage unknown' in screen(), 'coverage hidden during review')
+            review = screen()
+            (out / 'review.txt').write_text(review)
+            tty.send(b'\x19')
+            await case.finish(quit_key=False)
+            result = json.loads(draft.read_bytes())
+            stamp = result['created_at']
+            require(type(stamp) is int and start <= stamp <= int(time.time()) and
+                    'unix ' + str(stamp) in review, 'timestamp differs from review')
+            tags = [['e', note['id'], '', marker, note['pubkey']]
+                    for marker, note in (('root', root), ('reply', parent))]
+            tags += [['p', key] for key in dict.fromkeys([root['pubkey'], parent['pubkey']])]
+            require(result == dict(pubkey=author, created_at=stamp, kind=1, content=text, tags=tags),
+                    'draft targets a hidden view or differs from review')
+            require(draft.stat().st_mode & 0o777 == 0o600, 'draft mode')
+    finally:
+        ta.request_role = previous
+    require(peer.contacts == 1 and not case.sentinel.contacts, 'wrong destinations')
+    for endpoint in (peer, case.sentinel):
+        require(not endpoint.errors and not endpoint.tasks and not endpoint.retiring and not endpoint.active,
+                'late peer error or outstanding task')
+    require(sorted(peer.roles.values()) == sorted(selectors) and sorted(peer.closes) == sorted(peer.roles),
+            'unexpected demand or missing CLOSE')
+    return dict(case=out.name, passed=True)
+
+
+async def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('command', nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    command = args.command[1:] if args.command[:1] == ['--'] else args.command
+    require(bool(command), 'missing binary')
+    args.out.mkdir(mode=0o700)
+    results = [await trial(command, args.out / mode, mode == 'nested') for mode in ('full-note', 'nested')]
+    print(json.dumps(results))
+
+
+if __name__ == '__main__':
+    asyncio.run(main())

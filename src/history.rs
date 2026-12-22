@@ -76,9 +76,13 @@ pub(super) async fn run(
     mut filter: Filter,
     options: Options,
     timeout: Duration,
-    output: (Sender<Value>, tokio::sync::oneshot::Receiver<()>),
+    output: (
+        Sender<Value>,
+        tokio::sync::oneshot::Receiver<()>,
+        Option<tokio::sync::mpsc::Receiver<()>>,
+    ),
 ) {
-    let (tx, start) = output;
+    let (tx, start, mut manual) = output;
     let started = start.await.is_ok();
     filter.since = Some(options.since);
     filter.until = Some(options.until);
@@ -103,6 +107,24 @@ pub(super) async fn run(
         if Instant::now() >= deadline {
             end = "deadline";
             break;
+        }
+        if let Some(input) = &mut manual {
+            if tx.send(json!({"type":"history-ready","source":"primary","requests":requests,"request_budget":options.requests})).await.is_err() { return; }
+            match wait_permit(input, deadline).await {
+                Permit::Key => {}
+                Permit::Deadline => {
+                    end = "deadline";
+                    break;
+                }
+                Permit::Closed => {
+                    end = "interrupted";
+                    break;
+                }
+            }
+            if Instant::now() >= deadline {
+                end = "deadline";
+                break;
+            }
         }
         requests += 1;
         if tx
@@ -248,5 +270,169 @@ fn tally(counters: &mut BTreeMap<String, u64>, record: &Value) {
         "undecodable",
     ] {
         *counters.entry(key.into()).or_default() += record[key].as_u64().unwrap_or(0);
+    }
+}
+
+// A key while busy is not permission for a later page.
+pub(super) struct Controls {
+    permit: Option<tokio::sync::mpsc::Sender<()>>,
+    state: ControlState,
+}
+#[derive(Clone, Copy)]
+enum ControlState {
+    Starting(bool),
+    Idle,
+    Busy,
+    Done,
+}
+impl Controls {
+    pub(super) fn new(manual: bool) -> (Self, Option<tokio::sync::mpsc::Receiver<()>>) {
+        if manual {
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            (
+                Self {
+                    permit: Some(tx),
+                    state: ControlState::Starting(false),
+                },
+                Some(rx),
+            )
+        } else {
+            (
+                Self {
+                    permit: None,
+                    state: ControlState::Done,
+                },
+                None,
+            )
+        }
+    }
+    pub(super) fn key(&mut self) {
+        match self.state {
+            ControlState::Starting(_) => self.state = ControlState::Starting(true),
+            ControlState::Idle => match self.permit.as_ref().map(|tx| tx.try_send(())) {
+                Some(Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(()))) => {
+                    self.state = ControlState::Busy
+                }
+                _ => self.end(),
+            },
+            ControlState::Busy | ControlState::Done => {}
+        }
+    }
+    pub(super) fn ready(&mut self) {
+        if matches!(self.state, ControlState::Done) {
+            return;
+        }
+        let pending = matches!(self.state, ControlState::Starting(true));
+        self.state = ControlState::Idle;
+        if pending {
+            self.key();
+        }
+    }
+    pub(super) fn end(&mut self) {
+        self.state = ControlState::Done;
+        self.permit.take();
+    }
+}
+#[derive(Debug, PartialEq, Eq)]
+enum Permit {
+    Key,
+    Closed,
+    Deadline,
+}
+async fn wait_permit(rx: &mut tokio::sync::mpsc::Receiver<()>, deadline: Instant) -> Permit {
+    if Instant::now() >= deadline {
+        return Permit::Deadline;
+    }
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(deadline) => Permit::Deadline,
+        key = rx.recv() => if key.is_some() { Permit::Key } else { Permit::Closed },
+    }
+}
+#[cfg(test)]
+mod manual_tests {
+    use super::*;
+    #[test]
+    fn busy_history_keys_do_not_queue_later_pages() {
+        use tokio::sync::mpsc::error::TryRecvError;
+        let (mut control, rx) = Controls::new(true);
+        let mut rx = rx.unwrap();
+        control.key();
+        control.key();
+        assert_eq!(
+            rx.try_recv(),
+            Err(TryRecvError::Empty),
+            "history cannot start before admission readiness"
+        );
+        control.ready();
+        assert_eq!(rx.try_recv(), Ok(()));
+        for _ in 0..1024 {
+            control.key();
+        }
+        assert_eq!(
+            rx.try_recv(),
+            Err(TryRecvError::Empty),
+            "busy h must not become queued work"
+        );
+        control.ready();
+        assert_eq!(
+            rx.try_recv(),
+            Err(TryRecvError::Empty),
+            "discarded busy keys cannot authorize a page after ready"
+        );
+        control.key();
+        assert_eq!(rx.try_recv(), Ok(()));
+        control.end();
+        control.ready();
+        control.key();
+        assert_eq!(
+            rx.try_recv(),
+            Err(TryRecvError::Disconnected),
+            "ended history cannot reopen"
+        );
+    }
+    #[tokio::test(start_paused = true)]
+    async fn manual_history_idle_deadline_wakes_and_precedes_late_key() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let task = tokio::spawn(async move { wait_permit(&mut rx, deadline).await });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(100)).await;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .expect("manual idle deadline must wake without key")
+                .unwrap(),
+            Permit::Deadline
+        );
+        drop(tx);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(()).unwrap();
+        assert_eq!(
+            wait_permit(&mut rx, Instant::now()).await,
+            Permit::Deadline,
+            "expired budget precedes queued key"
+        );
+        assert_eq!(
+            rx.try_recv(),
+            Ok(()),
+            "expired key was not consumed as authorization"
+        );
+    }
+    #[tokio::test]
+    async fn closing_history_controls_releases_idle_wait() {
+        let (mut control, rx) = Controls::new(true);
+        let mut rx = rx.unwrap();
+        control.ready();
+        control.end();
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                wait_permit(&mut rx, Instant::now() + Duration::from_secs(10))
+            )
+            .await
+            .unwrap(),
+            Permit::Closed
+        );
     }
 }
