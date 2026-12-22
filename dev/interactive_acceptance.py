@@ -5,6 +5,7 @@ import thread_acceptance as ta
 from history_checks import close_peers, receipt
 from history_acceptance import retired
 from terminal_vt import require
+from layout_oracle import AUTHOR_HELP, MANUAL_HELP, SECONDARY_HELP, THREAD_HELP
 from layout_oracle import last_row_ready, full_note_ready, warning_ready
 from scroll_checks import reverse_selected
 from interactive_checks import role, controls, fixture_rows, selected, secondary_identity
@@ -27,40 +28,40 @@ async def lifecycle(image,out):
  try:
   async with ta.ThreadCase([image,'--secondary-author',s[0]['pubkey'],'--reconnect-attempts','1'],out/'pty',cache,b) as c:
    stale=get('PAGE_AUTHOR_2_NOTE_006');during=get('PAGE_AUTHOR_2_NOTE_005');after=get('PAGE_AUTHOR_2_NOTE_007');fresh=get('PAGE_AUTHOR_1_NOTE_120');barrier=get('PAGE_AUTHOR_1_NOTE_121');c.forbidden+=(stale['content'],)
-   await c.ready([p[0]['content']]);await c.wait(lambda:last_row_ready(c.tty.screen),'initial primary full frame')
+   await c.ready([p[0]['content']]);await c.wait(lambda:last_row_ready(c.tty.screen, AUTHOR_HELP),'initial primary full frame')
    require(c.relay.by_role('secondary') is None,'configured author followed before explicit key')
    meta_path=ROOT/'fixtures/x6-profiles.json';manifest=json.loads(meta_path.with_name('x6-profiles-manifest.json').read_text());require(hashlib.sha256(meta_path.read_bytes()).hexdigest()==manifest['sha256'],'profile fixture identity')
    metadata=json.loads(meta_path.read_text())['newer'];require(metadata['pubkey']==b['author'],'primary signed profile author')
    await c.relay.deliver('profile','EVENT',metadata);await c.relay.deliver('profile','EOSE')
-   await c.wait(lambda:last_row_ready(c.tty.screen) and r'X6_PROFILE_NEW\u{1b}[2J' in c.tty.screen.text(),'verified primary name before opening another author')
-   c.tty.send(b'a');await c.wait(lambda:last_row_ready(c.tty.screen) and c.relay.by_role('secondary') and selected(c.tty.screen,s[0]) and s[0]['content'] in c.tty.screen.text(),'explicit cached secondary')
+   await c.wait(lambda:last_row_ready(c.tty.screen, AUTHOR_HELP) and r'X6_PROFILE_NEW\u{1b}[2J' in c.tty.screen.text(),'verified primary name before opening another author')
+   c.tty.send(b'a');await c.wait(lambda:last_row_ready(c.tty.screen, SECONDARY_HELP) and c.relay.by_role('secondary') and selected(c.tty.screen,s[0]) and s[0]['content'] in c.tty.screen.text(),'explicit cached secondary')
    secondary_identity(c.tty.screen,s,s[0]['pubkey']);old_secondary=c.relay.by_role('secondary')[1]
    await c.relay.deliver('secondary','EVENT',during)
-   await c.wait(lambda:last_row_ready(c.tty.screen) and during['content'] in c.tty.screen.text(),'real secondary progress')
+   await c.wait(lambda:last_row_ready(c.tty.screen, SECONDARY_HELP) and during['content'] in c.tty.screen.text(),'real secondary progress')
    require(ta.primary_new(c.tty.screen.text())==0,'secondary arrival became primary progress')
    await c.relay.deliver('feed','EVENT',fresh)
-   await c.wait(lambda:last_row_ready(c.tty.screen) and ta.primary_progress(c.tty.screen.text(),1),'fresh primary while secondary stays visible')
+   await c.wait(lambda:last_row_ready(c.tty.screen, SECONDARY_HELP) and ta.primary_progress(c.tty.screen.text(),1),'fresh primary while secondary stays visible')
    require(selected(c.tty.screen,s[0]),'primary arrival changed secondary selection');secondary_identity(c.tty.screen,s+[during],s[0]['pubkey'])
    c.tty.send(b'b')
-   await c.wait(lambda:last_row_ready(c.tty.screen) and old_secondary in c.relay.closes and 'verified feed' in c.tty.screen.text() and fresh['content'] in c.tty.screen.text() and selected(c.tty.screen,p[0]),'secondary closed with primary page/selection intact')
+   await c.wait(lambda:last_row_ready(c.tty.screen, AUTHOR_HELP) and old_secondary in c.relay.closes and 'verified feed' in c.tty.screen.text() and fresh['content'] in c.tty.screen.text() and selected(c.tty.screen,p[0]),'secondary closed with primary page/selection intact')
    old_feed=c.relay.by_role('feed')[1];await c.relay.by_role('feed')[0].frame(struct.pack('!H',1012),opcode=8)
-   await c.wait(lambda:last_row_ready(c.tty.screen) and c.relay.contacts==2 and c.relay.by_role('feed')[1]!=old_feed and 'reconnect used 1/1' in c.tty.screen.text(),'new primary connection and retry outcome')
+   await c.wait(lambda:last_row_ready(c.tty.screen, AUTHOR_HELP) and c.relay.contacts==2 and c.relay.by_role('feed')[1]!=old_feed and 'reconnect used 1/1' in c.tty.screen.text(),'new primary connection and retry outcome')
    require(list(c.relay.roles.values()).count('secondary')==1,'closed secondary retried on primary reconnect')
    ws,_=c.relay.by_role('feed');message=['EVENT',old_secondary,stale];c.relay.events.append(('out',message));await asyncio.wait_for(ws.send(message),2)
    await c.relay.deliver('feed','EVENT',barrier)
-   await c.wait(lambda:last_row_ready(c.tty.screen) and barrier['content'] in c.tty.screen.text() and selected(c.tty.screen,p[0]),'distinct primary barrier after stale old-ID injection')
+   await c.wait(lambda:last_row_ready(c.tty.screen, AUTHOR_HELP) and barrier['content'] in c.tty.screen.text() and selected(c.tty.screen,p[0]),'distinct primary barrier after stale old-ID injection')
    c.tty.send(b'a');reopened=sorted(s+[during],key=lambda e:(-e['created_at'],e['id']))[0]
-   await c.wait(lambda:last_row_ready(c.tty.screen) and c.relay.by_role('secondary')[1]!=old_secondary and selected(c.tty.screen,reopened),'new explicit secondary generation')
+   await c.wait(lambda:last_row_ready(c.tty.screen, SECONDARY_HELP) and c.relay.by_role('secondary')[1]!=old_secondary and selected(c.tty.screen,reopened),'new explicit secondary generation')
    require(list(c.relay.roles.values()).count('secondary')==2,'secondary open count')
    secondary_identity(c.tty.screen,s+[during],s[0]['pubkey'])
    require('primary live' in c.tty.screen.text(),'primary reconnect scope ambiguous in secondary view')
    await c.relay.deliver('secondary','EVENT',after)
-   await c.wait(lambda:last_row_ready(c.tty.screen) and after['content'] in c.tty.screen.text() and selected(c.tty.screen,reopened),'new-generation secondary frame after old-ID barrier')
+   await c.wait(lambda:last_row_ready(c.tty.screen, SECONDARY_HELP) and after['content'] in c.tty.screen.text() and selected(c.tty.screen,reopened),'new-generation secondary frame after old-ID barrier')
    secondary_identity(c.tty.screen,s+[during,after],s[0]['pubkey'])
    c.tty.send(b'v');await c.wait(lambda:full_note_ready(c.tty.screen),'secondary full-note view')
-   c.tty.send(b'b');await c.wait(lambda:last_row_ready(c.tty.screen) and 'secondary author' in c.tty.screen.text(),'back first leaves full note')
+   c.tty.send(b'b');await c.wait(lambda:last_row_ready(c.tty.screen, SECONDARY_HELP) and 'secondary author' in c.tty.screen.text(),'back first leaves full note')
    second_id=c.relay.by_role('secondary')[1];c.tty.send(b'b')
-   await c.wait(lambda:last_row_ready(c.tty.screen) and second_id in c.relay.closes and selected(c.tty.screen,p[0]) and 'verified feed' in c.tty.screen.text(),'second close preserves primary selection')
+   await c.wait(lambda:last_row_ready(c.tty.screen, AUTHOR_HELP) and second_id in c.relay.closes and selected(c.tty.screen,p[0]) and 'verified feed' in c.tty.screen.text(),'second close preserves primary selection')
    await c.finish()
   require(c.relay.contacts==2 and not c.relay.active and not c.relay.tasks and not c.relay.retiring and not c.relay.errors,'secondary final source retirement')
   require(c.sentinel.contacts==0 and not c.sentinel.active and not c.sentinel.errors,'secondary hint scope')
@@ -93,8 +94,8 @@ def complete(case):
     return last_row_ready(case.tty.screen)
 
 
-def primary_frame(case, event, count):
-    return complete(case) and event['content'] in case.tty.screen.text() and bool(
+def primary_frame(case, event, count, expected=None):
+    return last_row_ready(case.tty.screen, expected) and event['content'] in case.tty.screen.text() and bool(
         re.search(r'\b' + str(count) + r' new\b', case.tty.screen.row_text(case.tty.screen.grid[1])))
 
 
@@ -130,7 +131,7 @@ async def repair(image, out):
         case.relay.start = start_repair
         async with case as c:
             await c.ready([primary[0]['content']])
-            await c.wait(lambda: complete(c) and sibling.ready() and 'h next page' in c.tty.screen.text(),
+            await c.wait(lambda: last_row_ready(c.tty.screen, MANUAL_HELP) and sibling.ready() and 'h next page' in c.tty.screen.text(),
                          'manual history ready without demand')
             require(not history(sibling) and not history(c.relay), 'history started before h')
             c.tty.send(b'h')
@@ -144,10 +145,10 @@ async def repair(image, out):
                          'busy-key consumption barrier')
             await sibling.deliver('history', 'EVENT', primary[0])
             await sibling.deliver('history', 'EOSE')
-            await c.wait(lambda: complete(c) and first[1] in sibling.closes and
+            await c.wait(lambda: last_row_ready(c.tty.screen, MANUAL_HELP) and first[1] in sibling.closes and
                          'h next page' in c.tty.screen.text(), 'manual first page ended idle')
             await sibling.deliver('feed', 'EVENT', get('PAGE_AUTHOR_1_NOTE_120'))
-            await c.wait(lambda: primary_frame(c, get('PAGE_AUTHOR_1_NOTE_120'), 1),
+            await c.wait(lambda: primary_frame(c, get('PAGE_AUTHOR_1_NOTE_120'), 1, MANUAL_HELP),
                          'fresh live barrier while manual history idle')
             require(len(history(sibling)) == 1 and not history(c.relay),
                     'busy h queued an unauthorized later page')
@@ -203,7 +204,7 @@ async def terminal_budget(image, out, idle):
                                  out / 'pty', cache, bundle) as c:
             await c.ready([primary[0]['content']])
             if not idle:
-                await c.wait(lambda: complete(c) and 'h next page' in c.tty.screen.text(), 'budget case ready')
+                await c.wait(lambda: last_row_ready(c.tty.screen, MANUAL_HELP) and 'h next page' in c.tty.screen.text(), 'budget case ready')
                 c.tty.send(b'h')
                 await c.wait(lambda: len(history(c.relay)) == 1, 'budget page admission')
                 await c.relay.deliver('history', 'EVENT', primary[0])
@@ -252,12 +253,12 @@ async def read_budget(image,out,count):
     return all(all(peer.by_role(v) for v in roles) for peer in peers)
    await c.ready([primary[0]['content']]);await c.wait(lambda:all_have(('feed','profile')),'all primary feed/profile admissions')
    require(not any(peer.by_role('history') or peer.by_role('secondary') for peer in peers),'manual/secondary demand started without key')
-   c.tty.send(b'a');await c.wait(lambda:last_row_ready(c.tty.screen) and first.by_role('secondary') and second[0]['content'] in c.tty.screen.text(),'configured secondary demand and cached content')
+   c.tty.send(b'a');await c.wait(lambda:last_row_ready(c.tty.screen, SECONDARY_HELP + ' · h history') and first.by_role('secondary') and second[0]['content'] in c.tty.screen.text(),'configured secondary demand and cached content')
    c.tty.send(b'\r');thread='thread:'+second[0]['id']
    await c.wait(lambda:all_have(('feed','profile',thread)),'all root requests while feed/profile pending')
    c.tty.send(b'h')
    try:
-    await c.wait(lambda:last_row_ready(c.tty.screen) and all_have(('feed','profile',thread)) and first.by_role('history'),'all explicit simultaneous reads')
+    await c.wait(lambda:last_row_ready(c.tty.screen, THREAD_HELP) and all_have(('feed','profile',thread)) and first.by_role('history'),'all explicit simultaneous reads')
    except BaseException as body:
     (out/'before-failure.json').write_text(json.dumps({'reason':str(body),'phase':'before stop or fixture cleanup','peers':[receipt(p) for p in peers]},indent=2)+'\n')
     try:await c.finish()
@@ -268,7 +269,7 @@ async def read_budget(image,out,count):
    require(sum(len(p.requests) for p in peers)==count*3+2,'actual simultaneous read count differs')
    (out/'overlap.json').write_text(json.dumps({'requests':count*3+2,'peer_roles':[list(p.roles.values()) for p in peers]},indent=2)+'\n')
    await first.deliver('feed','EVENT',fresh)
-   await c.wait(lambda:last_row_ready(c.tty.screen) and ta.primary_progress(c.tty.screen.text(),1),'fresh primary progress at full read overlap')
+   await c.wait(lambda:last_row_ready(c.tty.screen, THREAD_HELP) and ta.primary_progress(c.tty.screen.text(),1),'fresh primary progress at full read overlap')
    await c.finish()
    for peer in siblings:await retired(peer)
    require(all(not p.active and not p.errors for p in peers),'source active/error before fixture cleanup')
@@ -296,15 +297,15 @@ async def rapid_reopen(image, out):
         async with ta.ThreadCase([image, '--secondary-author', secondary[0]['pubkey']],
                                  out / 'pty', cache, bundle) as case:
             await case.ready([primary[0]['content']])
-            await case.wait(lambda: last_row_ready(case.tty.screen), 'complete primary before aba')
+            await case.wait(lambda: last_row_ready(case.tty.screen, AUTHOR_HELP), 'complete primary before aba')
             case.tty.send(b'a')
-            await case.wait(lambda: last_row_ready(case.tty.screen) and
+            await case.wait(lambda: last_row_ready(case.tty.screen, SECONDARY_HELP) and
                             case.relay.by_role('secondary') and
                             selected(case.tty.screen, secondary[0]),
                             'first secondary wire identity before rapid reopen')
             old = case.relay.by_role('secondary')[1]
             case.tty.send(b'abaj')
-            await case.wait(lambda: last_row_ready(case.tty.screen) and
+            await case.wait(lambda: last_row_ready(case.tty.screen, SECONDARY_HELP) and
                             case.relay.by_role('secondary') and
                             case.relay.by_role('secondary')[1] != old and old in case.relay.closes and
                             selected(case.tty.screen, secondary[1]) and
@@ -316,18 +317,18 @@ async def rapid_reopen(image, out):
             current = case.relay.by_role('secondary')[1]
             fresh = get('PAGE_AUTHOR_2_NOTE_005')
             await case.relay.deliver('secondary', 'EVENT', fresh)
-            await case.wait(lambda: last_row_ready(case.tty.screen) and
+            await case.wait(lambda: last_row_ready(case.tty.screen, SECONDARY_HELP) and
                             fresh['content'] in case.tty.screen.text() and
                             selected(case.tty.screen, secondary[1]),
                             'new secondary progresses after stalled reopen')
             secondary_identity(case.tty.screen, secondary + [fresh], secondary[0]['pubkey'])
             await case.relay.deliver('feed', 'EVENT', get('PAGE_AUTHOR_1_NOTE_120'))
-            await case.wait(lambda: last_row_ready(case.tty.screen) and
+            await case.wait(lambda: last_row_ready(case.tty.screen, SECONDARY_HELP) and
                             ta.primary_progress(case.tty.screen.text(), 1),
                             'primary progress after rapid secondary reopen')
             require(selected(case.tty.screen, secondary[1]), 'primary progress moved rapid secondary selection')
             case.tty.send(b'b')
-            await case.wait(lambda: last_row_ready(case.tty.screen) and
+            await case.wait(lambda: last_row_ready(case.tty.screen, AUTHOR_HELP) and
                             current in case.relay.closes and
                             'verified feed' in case.tty.screen.text() and
                             selected(case.tty.screen, primary[0]),

@@ -2,8 +2,8 @@
 from terminal_vt import require
 
 FEED_HELP = {
-    120: 'j/k ↑/↓ move · Enter replies · Esc feed · g newest · q quit · v full · [/] pages · a author · h history',
-    80: 'q quit b back j/k move [/] pages t replies g newest v full a author h history',
+    120: 'j/k ↑/↓ move · Enter replies · n nested · g newest · q quit · v full · [/] pages',
+    80: 'q quit j/k move [/] pages t replies n nested g newest v full',
     20: 'q quit · j/k move',
     13: 'q quit · j/k',
     8: 'q quit',
@@ -11,8 +11,14 @@ FEED_HELP = {
 }
 
 
-def last_row_ready(screen):
-    return screen.row_text(screen.grid[-1]).rstrip() == FEED_HELP.get(screen.cols)
+THREAD_HELP = 'j/k ↑/↓ move · b/Esc back · g newest · q quit · v full'
+SECONDARY_HELP = 'j/k ↑/↓ move · b/Esc back · Enter replies · n nested · g newest · q quit · v full · [/] pages'
+AUTHOR_HELP = FEED_HELP[120] + ' · a author'
+MANUAL_HELP = FEED_HELP[120] + ' · h history'
+
+
+def last_row_ready(screen, expected=None):
+    return screen.row_text(screen.grid[-1]).rstrip() == (expected or FEED_HELP.get(screen.cols))
 
 
 def full_note_ready(screen):
@@ -20,8 +26,8 @@ def full_note_ready(screen):
     return screen.row_text(screen.grid[-1]).rstrip() == footer
 
 
-def status_ready(screen, status):
-    return last_row_ready(screen) and ('Status: ' + status) in screen.text()
+def status_ready(screen, status, expected=None):
+    return last_row_ready(screen, expected) and ('Status: ' + status) in screen.text()
 
 
 def warning_ready(screen, prefix):

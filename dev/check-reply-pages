@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 import thread_acceptance as ta
-from layout_oracle import full_note_ready
+from layout_oracle import SECONDARY_HELP, THREAD_HELP, full_note_ready
 from terminal_vt import require
 
 FIXTURES = Path(__file__).resolve().parent / 'fixtures'
@@ -59,15 +59,14 @@ async def trial(command, out, nested):
             peer, tty = case.relay, case.tty
             screen = tty.screen.text
 
-            async def visible(*parts):
+            async def visible(*parts, summary=SECONDARY_HELP):
                 def ready():
                     footer = tty.screen.row_text(tty.screen.grid[-1]).rstrip()
                     if parts[0] == 'Full note':
                         return full_note_ready(tty.screen)
                     if 'Compose reply' in parts or 'Ctrl-Y save' in parts:
                         return footer == 'Esc cancel · Ctrl-C quit'
-                    return footer == ('c reply · j/k move · Enter replies · b back · g newest · q quit · v full'
-                                      ' · [/] pages · a author · h history · n nested')
+                    return footer == 'c reply · ' + summary
 
                 await case.wait(lambda: ready() and all(t in screen() for t in parts),
                                 'complete frame with ' + ', '.join(parts))
@@ -85,9 +84,9 @@ async def trial(command, out, nested):
                 for key in ('nested', 'direct'):
                     await peer.deliver('thread', 'EVENT', notes[key])
                 parent = notes['nested']
-                await visible('nested replies', parent['content'], 'reply depth 2')
+                await visible('nested replies', parent['content'], 'reply depth 2', summary=THREAD_HELP)
                 tty.send(b'jj')
-                await visible('selected ' + parent['id'][:12])
+                await visible('selected ' + parent['id'][:12], summary=THREAD_HELP)
             else:
                 tty.send(b'v')
                 await visible('Full note', root['content'])

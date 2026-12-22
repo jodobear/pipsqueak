@@ -7,7 +7,7 @@ import struct
 from pathlib import Path
 from thread_acceptance import ThreadCase, load_bundle
 from terminal_vt import require
-from layout_oracle import narrow_root, verified_feed, status_ready, warning_ready
+from layout_oracle import THREAD_HELP, last_row_ready, narrow_root, verified_feed, status_ready, warning_ready
 
 
 async def identity(command, out, bundle, cache):
@@ -53,7 +53,10 @@ async def thread(command, out, bundle, cache):
         await case.wait(lambda: case.relay.by_role(root['id']), 'root demand')
         await case.relay.deliver(root['id'], 'EVENT', reply)
         await case.wait(lambda: reply['content'] in case.tty.screen.text(), 'reply content')
-        text = case.tty.screen.text()
+        await case.wait(lambda: last_row_ready(case.tty.screen, THREAD_HELP), 'complete direct thread shortcuts')
+        case.tty.resize(24, 80)
+        await case.wait(lambda: case.tty.screen.drawn_after_resize and last_row_ready(case.tty.screen, THREAD_HELP),
+                        'thread shortcuts after resize')
         header = case.tty.screen.row_text(case.tty.screen.grid[0])
         require('depth 1' in header and 'root ' + root['id'][:12] in header, 'direct root/depth context missing')
         require('selected ' + root['id'][:12] in case.tty.screen.row_text(case.tty.screen.grid[1]), 'reply arrival moved root selection')
@@ -70,6 +73,7 @@ async def thread(command, out, bundle, cache):
         # Close receipt supplies an input-consumption barrier after Enter on reply.
         case.tty.send(b'\rb')
         await case.wait(lambda: ident in case.relay.closes and 'verified feed' in case.tty.screen.text(), 'close after reply Enter')
+        await case.wait(lambda: last_row_ready(case.tty.screen), 'feed shortcuts restored')
         require(len(case.relay.requests) == count, 'reply Enter broadened demand')
         case.primary_open()
         await case.relay.deliver('feed', 'EVENT', bundle['unrelated'])

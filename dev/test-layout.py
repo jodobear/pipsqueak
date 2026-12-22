@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Challenge the complete-row checker without launching an application."""
 import unittest
-from layout_oracle import narrow_root, verified_feed, status_ready, warning_ready, full_note_ready
+from layout_oracle import THREAD_HELP, last_row_ready, narrow_root, verified_feed, status_ready, warning_ready, full_note_ready
 from terminal_vt import Cell, Failure, Screen
 
 
@@ -14,9 +14,9 @@ class LayoutTests(unittest.TestCase):
             2: '> by bbbbbbbbbbbb  ·  unix 1700003200',
             3: '  Signed fixture',
             height - 2: 'Status: live eose ws://127.0.0.1:12345',
-            height - 1: ('q quit b back j/k move [/] pages t replies g newest v full a author h history'
+            height - 1: ('q quit j/k move [/] pages t replies n nested g newest v full'
                          if cols == 80 else
-                         'j/k ↑/↓ move · Enter replies · Esc feed · g newest · q quit · v full · [/] pages · a author · h history'),
+                         'j/k ↑/↓ move · Enter replies · n nested · g newest · q quit · v full · [/] pages'),
         }
         for row, text in rows.items():
             for column, char in enumerate(text):
@@ -118,6 +118,16 @@ class LayoutTests(unittest.TestCase):
     def test_split_after_live_status_waits_for_final_row(self):
         self.split_frame(self.screen(), b'Status: live eose',
                          lambda s: status_ready(s, 'live eose'), self.check)
+
+    def test_thread_waits_for_its_own_complete_shortcuts(self):
+        screen = self.screen()
+        self.assertFalse(last_row_ready(screen, THREAD_HELP))
+        screen.grid[-1] = [Cell() for _ in range(screen.cols)]
+        for column, char in enumerate('j/k ↑/↓ move · b/Esc back · g newest · q quit · v full'):
+            screen.grid[-1][column] = Cell(char)
+        self.split_frame(screen, b'Status: live eose',
+                         lambda s: last_row_ready(s, THREAD_HELP),
+                         lambda s: self.assertFalse(last_row_ready(s)))
 
     def test_compact_feed_waits_for_complete_shortcuts(self):
         screen = self.screen(80, 24)
