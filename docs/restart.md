@@ -1,6 +1,6 @@
 # Local restart checkpoints
 
-Unix callers may restore a local SDK checkpoint instead of importing kind-1
+Unix loopback callers may restore a local SDK checkpoint instead of importing kind-1
 JSONL cache. Default cache behavior remains unchanged. Choose exactly one input:
 
 ```sh

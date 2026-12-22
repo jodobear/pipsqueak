@@ -7,10 +7,11 @@ use applecider::{
     Filter,
     client::{FetchEnd, RelayFetch},
     event::{Event, VerifiedEvent},
-    relay::{PooledRelayError, RelayOperationError, WebSocketPool, WebSocketRelayFactory},
+    relay::{PoolConfig, PooledRelayError, ReadRelayFactory, RelayOperationError, RelayPool},
     sdk::WebSocketClient,
     store::{EventStore, Timeline},
     streams::Capacity,
+    transport::{ConnectionConfig, WebSocketConfig},
 };
 use futures::{StreamExt, stream::FuturesUnordered};
 pub use output::run_stdout;
@@ -39,8 +40,41 @@ const MAX_CACHE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 256 * 1024;
 const STORE_EVENTS: usize = 65_536;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadMode {
+    Loopback,
+    Public,
+}
+
+impl ReadMode {
+    fn canonical(self, input: &str) -> Result<String> {
+        match self {
+            Self::Loopback => validate_relay(input),
+            Self::Public => Ok(ReadRelayFactory::validate_public(input)?
+                .as_str()
+                .to_owned()),
+        }
+    }
+
+    fn pool_config(self) -> PoolConfig {
+        match self {
+            Self::Loopback => PoolConfig::default(),
+            Self::Public => PoolConfig::default().with_connection_config(ConnectionConfig {
+                websocket: WebSocketConfig {
+                    max_message_size: 65_536,
+                    max_frame_size: 65_536,
+                    close_timeout: Duration::from_millis(250),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Config {
+    mode: ReadMode,
     tui: bool,
     draft: Option<compose::Options>,
     manual_history: bool,
@@ -65,6 +99,7 @@ impl Config {
         let (mut secondary, mut reconnect_attempts) = (None, None);
         let (mut checkpoint_in, mut checkpoint_out) = (None, None);
         let mut relays = Vec::new();
+        let mut mode = None;
         let mut history_options = std::collections::BTreeMap::new();
         let mut seen = HashSet::new();
         while let Some(flag) = args.next() {
@@ -111,9 +146,16 @@ impl Config {
                     }
                     reconnect_attempts = Some(n);
                 }
-                "--relay" => {
-                    let relay = validate_relay(&value)?;
-                    if !seen.insert(relay.clone()) {
+                "--relay" | "--public-read" => {
+                    let requested = if flag == "--public-read" {
+                        ReadMode::Public
+                    } else {
+                        ReadMode::Loopback
+                    };
+                    if *mode.get_or_insert(requested) != requested {
+                        return Err("--relay and --public-read cannot be combined".into());
+                    }
+                    if !seen.insert(requested.canonical(&value)?) {
                         return Err("duplicate relay".into());
                     }
                     relays.push(value);
@@ -142,14 +184,24 @@ impl Config {
                 return Err("secondary author must differ from primary".into());
             }
         }
-        if relays.is_empty() {
-            return Err("at least one --relay required".into());
-        }
-        let history = history::Options::parse(history_options, &relays)?;
+        let mode = mode.ok_or("at least one --relay or --public-read required")?;
+        let history = history::Options::parse(history_options, &relays, mode)?;
         if manual_history && (!tui || history.is_none()) {
             return Err("--history-manual requires --tui and complete history options".into());
         }
-        if cache.is_some() == checkpoint_in.is_some() {
+        if mode == ReadMode::Public {
+            if cache.is_some()
+                || checkpoint_in.is_some()
+                || checkpoint_out.is_some()
+                || draft_author.is_some()
+                || draft_out.is_some()
+            {
+                return Err("--public-read requires an empty session without cache, checkpoint or draft options".into());
+            }
+            if reconnect_attempts.unwrap_or(0) != 0 {
+                return Err("--public-read does not retry connections".into());
+            }
+        } else if cache.is_some() == checkpoint_in.is_some() {
             return Err("exactly one of --cache or --checkpoint-in required".into());
         }
         let draft = compose::Options::parse(tui, draft_author, draft_out)?;
@@ -157,6 +209,7 @@ impl Config {
             draft.check_destination(checkpoint)?;
         }
         Ok(Self {
+            mode,
             tui,
             draft,
             manual_history,
@@ -175,6 +228,11 @@ impl Config {
     /// Whether the CLI should open the interactive terminal feed.
     pub fn tui(&self) -> bool {
         self.tui
+    }
+
+    /// Whether this session uses only explicitly granted public WSS relays.
+    pub fn public_read(&self) -> bool {
+        self.mode == ReadMode::Public
     }
 
     fn filter(&self, kind: u64, limit: usize) -> Filter {
@@ -286,12 +344,21 @@ fn fresh_file(path: &std::path::Path, purpose: &str) -> Result<()> {
     Ok(())
 }
 
+fn fresh_store() -> Result<EventStore> {
+    Ok(EventStore::new().with_event_capacity(Capacity::new(STORE_EVENTS)?))
+}
+
 /// Load verified JSONL or a bounded trusted checkpoint before starting either driver.
+/// Public reads use a fresh in-memory store. Every run entry point discards
+/// any supplied store in this mode before reading snapshots or opening relays.
 /// Also validates checkpoint destinations. With checkpoint options, callers must
 /// use `Config::parse`, then `load_cache(&config)`, then a `run*` entry point.
 /// Supplying an unrelated store bypasses startup validation and is unsupported
 /// for checkpoint configurations. Save rechecks the private parent as well.
 pub fn load_cache(config: &Config) -> Result<EventStore> {
+    if config.public_read() {
+        return fresh_store();
+    }
     if let Some(path) = &config.checkpoint_out {
         fresh_file(path, "checkpoint")?;
     }
@@ -308,7 +375,7 @@ pub fn load_cache(config: &Config) -> Result<EventStore> {
         return Err("cache exceeds 16 MiB".into());
     }
     let mut reader = BufReader::new(file);
-    let mut store = EventStore::new().with_event_capacity(Capacity::new(STORE_EVENTS)?);
+    let mut store = fresh_store()?;
     let mut row = Vec::new();
     let mut total = 0_u64;
     let mut number = 0;
@@ -425,12 +492,16 @@ pub async fn run_with_commands(
 
 async fn run_inner(
     config: Config,
-    store: EventStore,
+    mut store: EventStore,
     out: &mut impl output::Output,
     stop: impl Future<Output = Result<()>>,
     mut close_secondary: tokio::sync::oneshot::Receiver<()>,
     cache_ready: impl Future<Output = Result<()>>,
 ) -> Result<EventStore> {
+    // Library callers can inject a store. Even an empty one may retain private rank history.
+    if config.public_read() {
+        store = fresh_store()?;
+    }
     tokio::pin!(stop);
     let mut ui_commands = out.ui_commands();
     // Config's flag selects the CLI entry point. Public callers select their
@@ -511,7 +582,11 @@ async fn run_inner(
             }
         }
     }
-    let (pool, network) = WebSocketPool::new(WebSocketRelayFactory, Default::default())?;
+    let factory = match config.mode {
+        ReadMode::Public => ReadRelayFactory::public(&config.relays)?,
+        ReadMode::Loopback => ReadRelayFactory::loopback(),
+    };
+    let (pool, network) = RelayPool::new(factory, config.mode.pool_config())?;
     let relays = config
         .relays
         .iter()
@@ -839,6 +914,16 @@ async fn admit<'a>(
 #[cfg(test)]
 mod interactive_tests {
     use super::*;
+    #[test]
+    fn public_read_has_bounded_frames_messages_and_no_pool_retries() {
+        let pool = ReadMode::Public.pool_config();
+        let ws = &pool.connection_config().websocket;
+        assert_eq!(ws.max_frame_size, 65_536);
+        assert_eq!(ws.max_message_size, 65_536);
+        assert_eq!(ws.close_timeout, Duration::from_millis(250));
+        assert_eq!(pool.retry_attempts(), 0);
+    }
+
     fn arguments(relay: String) -> Vec<String> {
         let event: Event =
             serde_json::from_str(include_str!("../tests/fixtures/nip13.jsonl").trim()).unwrap();

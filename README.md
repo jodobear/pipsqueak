@@ -7,7 +7,8 @@ Cargo.toml; Cargo.lock committed. No SDK internals used.
 
 ## Run
 
-Rust 1.100.1 via rust-toolchain.toml. Cache must exist; empty file allowed.
+Rust 1.100.1 via rust-toolchain.toml. Use `--help` for source options and exit controls.
+For loopback reads, supply an existing cache (empty allowed) or a trusted checkpoint.
 Each UTF-8 JSONL row must be signed kind-1 event. Entire cache verified before
 network contact. Invalid row, invalid selector, invalid URL: stderr + exit 1.
 
@@ -20,23 +21,45 @@ cargo run --locked -- \
   --timeout-ms 2000
 ```
 
-Explicit ws:// loopback IPs only: IPv4 127.0.0.0/8 or IPv6 ::1.
-No DNS names, credentials, fragments, redirects or implicit relays.
+`--relay` accepts explicit ws:// loopback IPs only, IPv4 127.0.0.0/8 or IPv6 ::1.
+No credentials, fragments, redirects or implicit relays.
 Retries disabled by default. [Secondary view, reconnect and JSONL schema](docs/resilience.md).
 Repeat --relay for up to eight distinct endpoints. Timeout 1..=3600000 ms.
 Author must be exact lowercase 64-character hex. Duplicate options rejected,
-except --relay. Canonically duplicate relays rejected.
+except repeated source options. Canonically duplicate relays rejected.
 
 Type `stop` then Enter, or close stdin. Other lines ignored; lines over 1024
 bytes fail. Silent stdin does not block stop/shutdown. Runtime cancels active
 reads, awaits SDK + pool drivers. Normal exit 0; final record `{"type":"stopped"}`.
 
+## Public reads
+
+Replace `--cache FILE --relay URL` with `--public-read wss://relay.example.org/`
+using a relay you authorize. Keep `--author` and `--timeout-ms`. Add `--tui`
+to browse the feed. Each selected relay learns your IP, author selector and
+queries, including opened threads. Review relay policies before connecting.
+
+Repeat `--public-read` for up to eight distinct lowercase DNS names. Use WSS
+on port 443 with a trailing slash and no explicit port, credentials, query or
+fragment. Every DNS answer must be public. The SDK connects to a checked
+address and verifies TLS against the requested hostname. Message and frame
+limits are 64 KiB each. The client sends only REQ and CLOSE. It never follows
+relay hints, authenticates or automatically retries public reads.
+
+Public mode rejects loopback sources, cache, checkpoint and draft options.
+Every run starts with a fresh in-memory store, even when a library caller
+supplies a populated one. The initial cache snapshot is empty. The same
+session serves feed, profile, thread and optional history reads. Repair
+requires an explicitly configured second source. Stop the session to revoke
+access. The live feed stays open beyond the finite request timeout.
+The CLI waits up to 250 ms for outstanding resolver work after driver shutdown.
+
 ## Terminal feed
 
-Add `--tui` to Run command above. Requires terminal stdin/stdout. Same cache,
-author, relay and timeout flags; same verified ingestion and canonical ordering.
+Add `--tui` to either source mode. Requires terminal stdin/stdout. Both use
+the same verified ingestion and canonical ordering.
 Initially shows up to 50 newest retained notes.
-Entire cache verifies before terminal setup. Cached note text reaches terminal
+For loopback reads, cache verification precedes terminal setup. Cached note text reaches terminal
 before first network contact. Headless invocation and JSONL stay available
 without `--tui`.
 
@@ -107,7 +130,7 @@ the primary page and selection. No secondary profile is requested or borrowed
 from the primary author. Reopen explicitly after interruption. Only primary
 feeds reconnect automatically when configured.
 
-Opt in to primary-feed reconnect with `--reconnect-attempts 1`, up to 3.
+For loopback reads, opt in to primary-feed reconnect with `--reconnect-attempts 1`, up to 3.
 Default 0 disables reconnect. The same typed interruption policy and lifetime
 budget as headless mode apply. Cached rows and selection remain local across
 reconnect; replay does not prove gap coverage. A persistent continuity footer
@@ -162,7 +185,7 @@ timeline, so large stores can add update work. JSONL keeps its newest-50 view.
 
 ## Export an unsigned reply
 
-Add `--draft-author HEX --draft-out FILE` to the `--tui` command. Use your
+Add `--draft-author HEX --draft-out FILE` to the loopback `--tui` command. Use your
 public key in lowercase hex and a fresh filename inside a trusted private
 directory. Choose a different path for checkpoint output.
 

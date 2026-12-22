@@ -102,20 +102,46 @@ fn read_regular(
     }
 }
 
-#[tokio::main(worker_threads = 2)]
-async fn main() {
-    let tui_requested = std::env::args().skip(1).any(|arg| arg == "--tui");
-    let result: Result<()> = async {
-        let config = Config::parse(std::env::args().skip(1))?;
-        let store = load_cache(&config)?;
+const HELP: &str = "\
+applecider-timeline --author HEX --timeout-ms N [--tui] SOURCE...
+  --relay ws://IP:PORT/       Loopback only. Use --cache FILE or --checkpoint-in FILE.
+  --public-read wss://host.name/   Lowercase DNS name, root path, no explicit port.
+Repeat one source option up to eight times. No mixing, redirects or implicit relays.
+Public reads send REQ and CLOSE only. No AUTH, retries, cache, checkpoints or drafts.
+HEX is a 64-character lowercase public key. N is 1..=3600000 for finite reads.
+Live feed runs until stop or EOF on stdin. In --tui press q to quit.
+";
+
+fn execute(args: Vec<String>) -> Result<()> {
+    if matches!(args.as_slice(), [flag] if flag == "--help" || flag == "-h") {
+        std::io::stdout().write_all(HELP.as_bytes())?;
+        return Ok(());
+    }
+    let config = Config::parse(args)?;
+    let store = load_cache(&config)?;
+    let public = config.public_read();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(async {
         if config.tui() {
             return applecider_timeline::run_tui(config, store).await;
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
         run_stdout(config, store, stop_input(tx), rx).await
+    });
+    if public {
+        // Both drivers have joined. A cancelled system resolver can still be blocking.
+        runtime.shutdown_timeout(std::time::Duration::from_millis(250));
     }
-    .await;
-    if let Err(error) = result {
+    result
+}
+
+fn main() {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let tui_requested = args.iter().any(|arg| arg == "--tui");
+    if let Err(error) = execute(args) {
         let diagnostic = format!(
             "applecider-timeline: {}\n",
             applecider_timeline::terminal_text(&error.to_string(), 2048)

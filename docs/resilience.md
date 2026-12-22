@@ -2,7 +2,7 @@
 
 E2c extends E1/E2a/E2b. Same cache-first output, one verified SDK store, ordered
 newest-50 headless primary projection. Terminal retained pages do not change
-the headless output contract. SDK pin is `05cc0b07cb87b203b96392d89ec9dac5ee3df776`.
+the headless output contract. SDK pin is `5113dc914dfa5c5e1181ebd6e5bb910323332387`.
 
 ## CLI
 
@@ -43,7 +43,7 @@ for admitted live demand; primary follow continues on same socket after EOSE.
 over pending close acknowledgement. CLI consumes one close signal; repeated lines
 cannot queue notifications, including through regular-file stdin.
 
-`--reconnect-attempts N` accepts 0..=3; default 0. Each configured primary-author
+Loopback `--reconnect-attempts N` accepts 0..=3. [Public reads](../README.md#public-reads) require the default 0. Each configured primary-author
 live source gets independent lifetime budget. EOSE never resets budget. Retry
 backoff is 100, 200, then 400 ms. Stop/EOF cancels timers and pending admissions.
 Other sources and local observations keep progressing during backoff.

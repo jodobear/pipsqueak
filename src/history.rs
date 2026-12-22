@@ -1,4 +1,4 @@
-use super::{Result, report, validate_relay};
+use super::{ReadMode, Result, report};
 use applecider::{
     Filter,
     relay::{Nip01Codec, PooledRelay},
@@ -20,7 +20,11 @@ pub(super) struct Options {
     repair: Option<usize>,
 }
 impl Options {
-    pub fn parse(mut values: BTreeMap<String, String>, relays: &[String]) -> Result<Option<Self>> {
+    pub fn parse(
+        mut values: BTreeMap<String, String>,
+        relays: &[String],
+        mode: ReadMode,
+    ) -> Result<Option<Self>> {
         if values.is_empty() {
             return Ok(None);
         }
@@ -45,12 +49,12 @@ impl Options {
         let repair = values
             .remove("--repair-relay")
             .map(|url| -> Result<usize> {
-                let canonical = validate_relay(&url)?;
+                let canonical = mode.canonical(&url)?;
                 relays
                     .iter()
                     .enumerate()
                     .skip(1)
-                    .find(|(_, r)| validate_relay(r).is_ok_and(|r| r == canonical))
+                    .find(|(_, r)| mode.canonical(r).is_ok_and(|r| r == canonical))
                     .map(|(i, _)| i)
                     .ok_or_else(|| {
                         "repair relay must equal a distinct configured non-primary relay".into()
