@@ -51,28 +51,62 @@ impl Gaps {
             gaps.load(dir, checkpoint, revision)
                 .map_err(|e| format!("cannot restore history gaps: {e}"))?;
         }
+        if let Some((second, _, _)) = config.history.as_ref().and_then(|h| h.selected)
+            && !gaps.seconds.contains(&second)
+        {
+            return Err("requested second is not a restored gap".into());
+        }
         Ok(Some(gaps))
     }
 
-    pub fn report(&self, out: &mut impl crate::output::Output, relay: &str) -> Result<()> {
+    pub fn report(
+        &self,
+        out: &mut impl crate::output::Output,
+        urls: &[String],
+        scope: crate::history::Options,
+    ) -> Result<Option<crate::history::GapRepair>> {
         let mut work = Vec::new();
+        let mut retry = None;
         for &second in &self.seconds {
-            let pending = Filter {
+            let mut pending = Filter {
                 since: Some(second),
                 until: Some(second),
                 ..self.query.clone()
             };
-            let job = json!({"second":second,"primary_relay":relay,"resolved":false,
-                "repair_relay":null,"pending":pending,"status":"restored"});
+            let mut target = None;
+            if let Some((chosen, size, i)) = scope.selected
+                && chosen == second
+            {
+                let gap = HistoryGap::new(self.primary.clone(), self.query.clone(), second)?;
+                pending = gap.filter(size);
+                target = Some(&urls[i]);
+                retry = Some((work.len(), i, size, pending.clone()));
+            }
+            let job = json!({"second":second,"primary_relay":urls[0],"resolved":false,
+                "repair_relay":target,"pending":pending,"status":if target.is_some() {"pending"} else {"restored"}});
             crate::emit(out, json!({"type":"history-gap","work":job}))?;
             work.push(job);
         }
+        if let Some((index, target, size, query)) = retry {
+            return Ok(Some(crate::history::GapRepair {
+                primary: urls[0].clone(),
+                target,
+                url: urls[target].clone(),
+                query,
+                size,
+                work,
+                index,
+                budget: scope.requests,
+                duration: scope.deadline,
+            }));
+        }
         crate::emit(
             out,
-            json!({"type":"history-end","relay":relay,"end":"restored",
+            json!({"type":"history-end","relay":urls[0],"end":"restored",
             "requests":0,"request_budget":0,"counters":{},"counters_complete":true,
             "primary_pending":null,"unresolved_repairs":work,"complete":false}),
-        )
+        )?;
+        Ok(None)
     }
 
     fn index(&self, path: &Path, revision: u64) -> Result<Vec<u8>> {

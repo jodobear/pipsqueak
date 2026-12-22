@@ -1505,6 +1505,13 @@ fn history_cli_rejects_partial_scope_and_unauthorized_repair() {
         input.drain(i..i + 2);
         assert!(Config::parse(input).is_err());
     }
+    // URL parsing collapses the final dot. The SDK keeps the two routes distinct.
+    let route = format!("{}/feed/.", urls[1]);
+    let mut path = history_args(&cache, &[urls[0].clone(), route.clone()], AUTHOR, 4, 1000);
+    path.extend(["--repair-relay".into(), route]);
+    assert!(Config::parse(path.clone()).is_ok());
+    *path.last_mut().unwrap() = format!("{}/feed/", urls[1]);
+    assert!(Config::parse(path).is_err());
     for repair in [
         "ws://127.0.0.1:1/",
         "ws://127.0.0.1:3",
@@ -4030,6 +4037,7 @@ impl GapRestart {
             finite(timeout(Duration::from_secs(3), r).await.unwrap().unwrap()),
             [(100, 100), (99, 99)]
         );
+        assert_eq!(end["requests"], 6);
         let work = end["unresolved_repairs"].as_array().unwrap();
         assert_eq!(work.len(), 2);
         for (job, second) in work.iter().zip([100, 99]) {
@@ -4511,4 +4519,182 @@ async fn checkpoint_history_gaps_ready_stop_reports_before_stopped_without_conta
         rows[3]["unresolved_repairs"],
         json!([rows[1]["work"], rows[2]["work"]])
     );
+}
+
+#[tokio::test]
+async fn checkpoint_history_gaps_retry_only_the_granted_second() {
+    use tokio::sync::oneshot;
+    // Match the whole request and signal a withheld repair only once it reaches the wire.
+    async fn serve(
+        socket: TcpListener,
+        mut expected: Vec<Value>,
+        stall: bool,
+        ready: oneshot::Sender<()>,
+    ) {
+        let mut ready = Some(ready);
+        let (stream, _) = socket.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let msg: Value = serde_json::from_str(&text).unwrap();
+            if msg[0] == "CLOSE" {
+                continue;
+            }
+            assert_eq!(msg[0], "REQ");
+            assert_eq!(msg.as_array().unwrap().len(), 3);
+            let i = expected.iter().position(|q| *q == msg[2]).unwrap();
+            expected.swap_remove(i);
+            if !stall || !msg[2]["since"].is_number() {
+                let eose = json!(["EOSE", msg[1]]).to_string();
+                ws.send(Message::Text(eose.into())).await.unwrap();
+            }
+            if expected.is_empty() {
+                ready.take().unwrap().send(()).unwrap();
+            }
+        }
+        assert!(expected.is_empty());
+    }
+
+    let wait = Duration::from_secs(3);
+    let case = GapRestart::saved().await;
+    let prior = || {
+        ["state", "gaps/index.json", "gaps/99.json", "gaps/100.json"]
+            .map(|name| std::fs::read(case.directory.0.join(name)).unwrap())
+    };
+    let before = prior();
+    let (socket, target) = listener().await;
+    let socket = socket.into_std().unwrap();
+    let unused = || {
+        use std::io::ErrorKind::WouldBlock;
+        case.no_contact();
+        assert_eq!(socket.accept().unwrap_err().kind(), WouldBlock);
+    };
+    let grant = |second: &str, size: &str, relay: &str| {
+        let mut args = case.restore.clone();
+        let i = args.iter().position(|s| s == "--timeout-ms").unwrap();
+        args[i + 1] = "15000".into();
+        for (key, val) in [
+            ("--relay", target.as_str()),
+            ("--repair-relay", relay),
+            ("--repair-gap", second),
+            ("--repair-page-size", size),
+            ("--history-requests", "3"),
+            ("--history-deadline-ms", "10000"),
+        ] {
+            args.extend([key.to_owned(), val.to_owned()]);
+        }
+        args
+    };
+    let start = case.restore.len();
+    let args = grant("100", "2", &target);
+    let config = Config::parse(args.clone()).unwrap();
+    let store = load_cache(&config).unwrap();
+    let mut out = Vec::new();
+    applecider_timeline::run(config, store, &mut out, async { Ok(()) })
+        .await
+        .unwrap();
+    unused();
+    let summary = std::str::from_utf8(&out)
+        .unwrap()
+        .lines()
+        .map(|row| serde_json::from_str::<Value>(row).unwrap())
+        .find(|row| row["type"] == "history-end")
+        .unwrap();
+    assert_eq!(summary["requests"], 0);
+    assert_eq!(summary["end"], "interrupted");
+    assert_eq!(summary["unresolved_repairs"][1]["status"], "interrupted");
+    for i in (start..args.len()).step_by(2) {
+        let mut missing = args.clone();
+        missing.drain(i..i + 2);
+        case.refused(&missing).await;
+    }
+    let old = format!("ws://{}", case.repair.local_addr().unwrap());
+    for size in ["0", "1001"] {
+        case.refused(&grant("100", size, &target)).await;
+    }
+    let mut changed_path = grant("100", "2", &format!("{target}/feed/"));
+    changed_path[start + 1] = format!("{target}/feed/.");
+    assert!(Config::parse(changed_path.clone()).is_err());
+    case.refused(&changed_path).await;
+    let alias = format!("{}//", case.url());
+    let mut same = grant("100", "2", &alias);
+    same[start + 1] = alias;
+    case.refused(&same).await;
+    case.refused(&grant("101", "2", &target)).await;
+    case.refused(&grant("100", "2", &old)).await;
+    case.refused(&grant("100", "2", &case.url())).await;
+    unused();
+    assert_eq!(prior(), before);
+    let author = &case.rows[0]["pubkey"];
+    for (second, sibling, size, limit, until) in [
+        (100, 99, "2", 2, "history-end"),
+        (99, 100, "7", 4, "history-request"),
+    ] {
+        let stall = until == "history-request";
+        let args = grant(&second.to_string(), size, &target);
+        let mut queries = vec![
+            json!({"authors":[author],"kinds":[0],"limit":1}),
+            json!({"authors":[author],"kinds":[1],"limit":50}),
+        ];
+        let (p, r) = (GapRestart::peer(&case.primary), GapRestart::peer(&socket));
+        let (tx, a) = oneshot::channel();
+        let primary = tokio::spawn(serve(p, queries.clone(), false, tx));
+        let exact =
+            json!({"authors":[author],"kinds":[1],"since":second,"until":second,"limit":limit});
+        queries.push(exact.clone());
+        let (tx, b) = oneshot::channel();
+        let repair = tokio::spawn(serve(r, queries, stall, tx));
+        let mut app = App::start(&args);
+        let mut rows = Vec::new();
+        while rows.last().is_none_or(|r: &Value| r["type"] != until) {
+            rows.push(app.next().await);
+        }
+        for signal in [a, b] {
+            timeout(wait, signal).await.unwrap().unwrap();
+        }
+        rows.extend(app.finish(true).await);
+        for task in [primary, repair] {
+            timeout(wait, task).await.unwrap().unwrap();
+        }
+        unused();
+        assert_eq!(prior(), before);
+        let one = |kind: &str| {
+            let mut found = rows.iter().filter(|r| r["type"] == kind);
+            let row = found.next().unwrap();
+            assert!(found.next().is_none());
+            row
+        };
+        let request = one("history-request");
+        assert_eq!(request["source"], "repair");
+        assert_eq!(request["relay"], target);
+        assert_eq!(request["requested"], exact);
+        let announced = rows.iter().take_while(|r| r["type"] != "history-request");
+        assert!(announced.filter(|r| r["type"] == "history-gap").any(|r| {
+            let w = &r["work"];
+            w["status"] == "pending" && w["second"] == second && w["pending"] == exact
+        }));
+        let end = one("history-end");
+        assert_eq!(end["requests"], 1);
+        assert_eq!(end["request_budget"], 3);
+        assert_eq!(end["complete"], false);
+        assert_eq!(end["primary_pending"], Value::Null);
+        let jobs = end["unresolved_repairs"].as_array().unwrap();
+        assert_eq!(jobs.len(), 2);
+        let job = jobs.iter().find(|j| j["second"] == second).unwrap();
+        let other = jobs.iter().find(|j| j["second"] == sibling).unwrap();
+        assert_eq!(other["status"], "restored");
+        assert_eq!(other["repair_relay"], Value::Null);
+        assert_eq!(job["repair_relay"], target);
+        assert_eq!(job["pending"], exact);
+        assert!(jobs.iter().all(|j| j["resolved"] == false));
+        if stall {
+            assert_eq!(job["status"], "interrupted");
+            assert_eq!(end["end"], "interrupted");
+        } else {
+            assert_eq!(end["end"], "attempted");
+            assert_eq!(job["status"], "attempted");
+            assert_eq!(job["progress"]["kind"], "empty");
+            assert_eq!(one("history-page")["end"], "eose");
+            assert_eq!(one("history-page")["accepted"], 0);
+        }
+    }
 }

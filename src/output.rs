@@ -955,6 +955,13 @@ mod tests {
                 rule["properties"]["end"]["enum"]
                     .as_array()
                     .unwrap()
+                    .contains(&serde_json::json!("attempted")),
+                "{kind}"
+            );
+            assert!(
+                rule["properties"]["end"]["enum"]
+                    .as_array()
+                    .unwrap()
                     .contains(&end["end"]),
                 "{kind}"
             );
