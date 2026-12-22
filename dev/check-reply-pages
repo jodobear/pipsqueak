@@ -66,8 +66,8 @@ async def trial(command, out, nested):
                         return full_note_ready(tty.screen)
                     if 'Compose reply' in parts or 'Ctrl-Y save' in parts:
                         return footer == 'Esc cancel · Ctrl-C quit'
-                    return footer == ('c reply · j/k move · Enter replies · Esc feed · g newest · q quit · v full'
-                                      ' · [/] pages · a author · h history · n nested')[:tty.screen.cols - 1].rstrip()
+                    return footer == ('c reply · j/k move · Enter replies · b back · g newest · q quit · v full'
+                                      ' · [/] pages · a author · h history · n nested')
 
                 await case.wait(lambda: ready() and all(t in screen() for t in parts),
                                 'complete frame with ' + ', '.join(parts))

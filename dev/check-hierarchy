@@ -38,6 +38,10 @@ async def identity(command, out, bundle, cache):
         await case.relay.deliver('feed', 'EOSE')
         await case.wait(lambda: status_ready(case.tty.screen, 'live eose'), 'complete live frame')
         verified_feed(case.tty.screen, root, case.relay.url)
+        case.tty.resize(24, 80)
+        await case.wait(lambda: case.tty.screen.drawn_after_resize and status_ready(case.tty.screen, 'live eose'),
+                        'complete 80x24 feed after resize')
+        verified_feed(case.tty.screen, root, case.relay.url, (80, 24))
         await case.finish()
 
 

@@ -807,6 +807,68 @@ fn frame(view: &View, columns: usize, rows: usize) -> Vec<u8> {
     render(view, view.active_child(), columns, rows)
 }
 
+fn shortcuts(editor: Option<&Editor>, full_note: bool, width: usize) -> String {
+    use unicode_width::UnicodeWidthStr;
+
+    let first_fit = |choices: &[&str]| {
+        choices
+            .iter()
+            .copied()
+            .find(|text| text.width() <= width)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    if editor.is_some_and(Editor::active) {
+        return first_fit(&["Esc cancel · Ctrl-C quit", "Esc cancel", "Esc"]);
+    }
+    if full_note {
+        return first_fit(&[
+            "Full note · J/K scroll · v/b/Esc back · q quit",
+            "Full note q quit b back J/K scroll",
+            "Full note q quit b back",
+            "Full note q quit",
+            "Full note",
+            "b back",
+            "b",
+        ]);
+    }
+
+    let wide = if editor.is_some() {
+        "c reply · j/k move · Enter replies · b back · g newest · q quit · v full · [/] pages · a author · h history · n nested"
+    } else {
+        "j/k ↑/↓ move · Enter replies · Esc feed · g newest · q quit · v full · [/] pages · a author · h history"
+    };
+    if wide.width() <= width {
+        return wide.into();
+    }
+
+    let mut row = if editor.is_some() {
+        first_fit(&["q quit c reply b back", "q quit c reply", "q quit", "q"])
+    } else if width < "q quit b back j/k move".len() {
+        return first_fit(&["q quit · j/k move", "q quit · j/k", "q quit", "q"]);
+    } else {
+        String::from("q quit b back")
+    };
+    let groups = [
+        "j/k move",
+        "[/] pages",
+        "t replies",
+        "g newest",
+        "v full",
+        "a author",
+        "h history",
+    ];
+    for group in groups.into_iter().chain(editor.map(|_| "n nested")) {
+        // Reserve one cell for the separating space.
+        if row.width() + group.width() >= width {
+            break;
+        }
+        row.push(' ');
+        row.push_str(group);
+    }
+    row
+}
+
 fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Vec<u8> {
     let view = thread.unwrap_or(feed);
     let is_secondary = thread.is_some() && view.root_id.is_none();
@@ -1049,7 +1111,7 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             } else {
                 "Small screen"
             };
-            if columns > notice.len() + " · q quit".chars().count() {
+            if rows < footer && columns > notice.len() + " · q quit".chars().count() {
                 format!("{notice} · q quit")
             } else {
                 notice.into()
@@ -1060,15 +1122,11 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
     ));
     lines.push((
         false,
-        if feed.editor.as_ref().is_some_and(Editor::active) {
-            "Esc cancel · Ctrl-C quit".into()
-        } else if view.full_note {
-            "Full note · J/K scroll · v/b/Esc back · q quit".into()
-        } else if feed.editor.is_some() {
-            "c reply · j/k move · Enter replies · Esc feed · g newest · q quit · v full · [/] pages · a author · h history · n nested".into()
-        } else {
-            "j/k ↑/↓ move · Enter replies · Esc feed · g newest · q quit · v full · [/] pages · a author · h history".into()
-        },
+        shortcuts(
+            feed.editor.as_ref(),
+            view.full_note,
+            columns.saturating_sub(1),
+        ),
     ));
     let mut out = String::from("\x1b[H\x1b[2J");
     use std::fmt::Write;
@@ -2342,6 +2400,79 @@ mod tests {
     }
 
     #[test]
+    fn shortcuts_keep_whole_groups_and_distinguish_full_notes() {
+        let mut view = View::default();
+        for (cols, summary, full) in [
+            (2, "q", "b"),
+            (6, "q", "b"),
+            (7, "q quit", "b back"),
+            (8, "q quit", "b back"),
+            (10, "q quit", "Full note"),
+            (13, "q quit · j/k", "Full note"),
+            (20, "q quit · j/k move", "Full note q quit"),
+            (22, "q quit · j/k move", "Full note q quit"),
+            (23, "q quit b back j/k move", "Full note q quit"),
+            (24, "q quit b back j/k move", "Full note q quit b back"),
+            (32, "q quit b back j/k move", "Full note q quit b back"),
+            (
+                33,
+                "q quit b back j/k move [/] pages",
+                "Full note q quit b back",
+            ),
+        ] {
+            for (full_note, expected) in [(false, summary), (true, full)] {
+                view.full_note = full_note;
+                let text = String::from_utf8(frame(&view, cols, 8)).unwrap();
+                assert!(
+                    text.ends_with(&format!("\x1b[8;1H{expected}\x1b[0m")),
+                    "{cols}: {text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shortcuts_show_quit_once_even_when_only_status_fits() {
+        let mut view = View::default();
+        for (cols, rows, expected) in [
+            (21, 1, "Small screen"),
+            (22, 1, "Small screen · q quit"),
+            (31, 1, "Small screen · q quit"),
+            (31, 2, "q quit b back j/k move"),
+            (31, 8, "q quit b back j/k move"),
+        ] {
+            let text = String::from_utf8(frame(&view, cols, rows)).unwrap();
+            assert!(text.ends_with(&format!("{expected}\x1b[0m")));
+            assert_eq!(text.matches("q quit").count(), usize::from(cols >= 22));
+        }
+        view.continuity = "coverage unresolved".into();
+        view.retry_exhausted = true;
+        let warning = String::from_utf8(frame(&view, 31, 1)).unwrap();
+        assert!(warning.ends_with("coverage unresolved\x1b[0m"));
+        let text = String::from_utf8(frame(&view, 31, 2)).unwrap();
+        assert!(text.contains("coverage unresolved"));
+        assert!(text.ends_with("Retry limit · q quit\x1b[0m"));
+    }
+
+    #[test]
+    fn narrow_draft_shortcuts_follow_edit_and_cancel() {
+        let mut view = View {
+            cached: true,
+            editor: Some(draft_editor()),
+            ..Default::default()
+        };
+        view.timeline(&page(&notes()));
+        let mut keys = Keys::default();
+        keys.consume(b"c", &mut view);
+        let editing = String::from_utf8(frame(&view, 22, 8)).unwrap();
+        assert!(editing.ends_with("\x1b[8;1HEsc cancel\x1b[0m"));
+        keys.consume(b"\x1b", &mut view);
+        keys.escape(&mut view);
+        let cancelled = String::from_utf8(frame(&view, 22, 8)).unwrap();
+        assert!(cancelled.ends_with("\x1b[8;1Hq quit c reply b back\x1b[0m"));
+    }
+
+    #[test]
     fn narrow_coverage_warning_is_distinct_from_selection_and_has_priority() {
         let mut view = View::default();
         view.timeline(&page(&notes()));
@@ -2411,9 +2542,9 @@ mod tests {
         assert!(idle.contains("Small screen"));
         for (columns, rows, expected) in [
             (21, 8, "Small screen"),
-            (22, 8, "Small screen · q quit"),
-            (34, 7, "Small screen · q quit"),
-            (35, 6, "Small screen · q quit"),
+            (22, 8, "Small screen"),
+            (34, 7, "Small screen"),
+            (35, 6, "Small screen"),
             (35, 7, "Status: "),
         ] {
             let screen = String::from_utf8(frame(&output.view.borrow(), columns, rows)).unwrap();
