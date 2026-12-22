@@ -2426,6 +2426,7 @@ mod tests {
             (22, "q quit · j/k move", "Full note q quit"),
             (23, "q quit · j/k move", "Full note q quit"),
             (24, "q quit · j/k move", "Full note q quit b back"),
+            (26, "q quit j/k move [/] pages", "Full note q quit b back"),
             (32, "q quit j/k move [/] pages", "Full note q quit b back"),
             (33, "q quit j/k move [/] pages", "Full note q quit b back"),
         ] {
@@ -2447,6 +2448,11 @@ mod tests {
             secondary_author: Some(AUTHOR.into()),
             ..Default::default()
         };
+        assert_eq!(shortcuts(&feed, &feed, 20), "q quit [/] pages");
+        assert_eq!(
+            shortcuts(&feed, &feed, 119),
+            "g newest · q quit · [/] pages · a author · h history"
+        );
         let page = page(&notes());
         feed.timeline(&page);
         for nested in [false, true] {
@@ -2459,8 +2465,19 @@ mod tests {
                 "j/k ↑/↓ move · b/Esc back · g newest · q quit · v full · a author · h history"
             );
             assert_eq!(shortcuts(&feed, thread, 22), "q quit b back j/k move");
+            assert_eq!(
+                shortcuts(&feed, thread, 40),
+                "q quit b back j/k move g newest v full"
+            );
             feed.back();
         }
+        feed.open_secondary();
+        let secondary = feed.active_child().unwrap();
+        assert_eq!(
+            shortcuts(&feed, secondary, 119),
+            "b/Esc back · g newest · q quit · [/] pages · h history"
+        );
+        feed.back();
         feed.history = "pending".into();
         assert!(!shortcuts(&feed, &feed, 119).contains("h history"));
         feed.history = "ready · h next page".into();
