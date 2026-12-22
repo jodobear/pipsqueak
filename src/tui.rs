@@ -904,14 +904,15 @@ fn note_heading(selected: bool, author: &str, second: u64, width: usize) -> Stri
 }
 
 fn interrupted_warning(primary: &str, secondary: &str, width: usize) -> String {
-    use unicode_width::UnicodeWidthStr;
+    // The clipper counts each character, even within an emoji sequence.
+    let fits = |text: &str| clipped(text, width) == text;
 
     if !primary.is_empty() {
         let detail = secondary
             .strip_prefix("coverage unresolved · ")
             .unwrap_or(secondary);
         let full = format!("{primary} · {detail}");
-        if full.width() <= width {
+        if fits(&full) {
             return full;
         }
         // The source URL must not push the secondary failure off screen.
@@ -919,12 +920,12 @@ fn interrupted_warning(primary: &str, secondary: &str, width: usize) -> String {
             .split_once(" · last source ")
             .map_or(primary, |(s, _)| s);
         let short = format!("{summary} · secondary interrupted");
-        if short.width() <= width {
+        if fits(&short) {
             return short;
         }
         let compact = summary.replace(" · ", " ");
         let both = format!("{compact} · secondary ended");
-        if both.width() <= width {
+        if fits(&both) {
             return both;
         }
         let brief = compact
@@ -932,11 +933,11 @@ fn interrupted_warning(primary: &str, secondary: &str, width: usize) -> String {
             .replace("budget exhausted", "no retries")
             .replace(" h next page", "");
         let both = format!("{brief} 2nd ended");
-        if both.width() <= width {
+        if fits(&both) {
             return both;
         }
     }
-    if secondary.width() <= width {
+    if fits(secondary) {
         return secondary.to_owned();
     }
     if width >= "coverage unresolved 2nd ended".len() {
@@ -3745,6 +3746,29 @@ mod tests {
             assert!(text.contains(outcome), "default feed outcome lost: {text}");
         }
     }
+    #[test]
+    fn secondary_interruption_survives_wide_characters_in_the_primary_url() {
+        let notes = notes();
+        let mut output = Projection::default();
+        output.timeline(&page(&notes)).unwrap();
+        output.view.borrow_mut().secondary_author = Some(notes[0].as_event().pubkey.clone());
+        output.secondary_timeline(0, &page(&notes)).unwrap();
+        output.view.borrow_mut().open_secondary();
+        output.emit(json!({"type":"secondary-live-ended"})).unwrap();
+        for (repeats, columns) in [(7, 132), (21, 160)] {
+            let relay = format!("ws://127.0.0.1:1234/{}", "👍🏽".repeat(repeats));
+            output
+                .emit(json!({"type":"live-exhausted","relay":relay}))
+                .unwrap();
+            let wide = String::from_utf8(frame(&output.view.borrow(), 240, 28)).unwrap();
+            assert!(wide.contains(&format!(
+                "last source {relay} · secondary source interrupted"
+            )));
+            let narrow = String::from_utf8(frame(&output.view.borrow(), columns, 28)).unwrap();
+            assert!(narrow.contains("primary live budget exhausted · secondary interrupted"));
+        }
+    }
+
     #[test]
     fn secondary_failure_scope_survives_reopen_without_marking_primary_failed() {
         let primary = notes();
