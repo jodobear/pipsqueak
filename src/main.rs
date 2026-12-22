@@ -111,7 +111,9 @@ Public reads send REQ and CLOSE only. No AUTH, retries, cache, checkpoints or dr
 HEX is a 64-character lowercase public key. N is 1..=3600000 for finite reads.
 Loopback only. Pair --history-gaps-out DIR with --checkpoint-out FILE and history.
 Restore with --history-gaps-in DIR, --checkpoint-in FILE and original
---history-since, --history-until and --history-page-size. No history replay.
+--history-since, --history-until and --history-page-size. No automatic replay.
+For one restored second, also pass --repair-gap SECOND, --repair-page-size SIZE,
+--repair-relay URL, --history-requests N and --history-deadline-ms N.
 Live feed runs until stop or EOF on stdin. In --tui press q to quit.
 ";
 

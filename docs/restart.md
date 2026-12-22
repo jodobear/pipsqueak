@@ -79,12 +79,12 @@ applecider-timeline --checkpoint-in state-1 --history-gaps-in gaps-1 \
   --history-since 99 --history-until 101 --history-page-size 4
 ```
 
-Restore reports each unresolved second as `history-gap` with status `restored`
+Restore without a repair grant reports each unresolved second as `history-gap` with status `restored`
 and the original exact-second filter. The `history-end` record has end
 `restored`, zero history requests, no primary cursor and `complete: false`.
 The TUI shows the unresolved count. Only current live and profile grants
 apply at startup. Omit manual traversal, repair, request and deadline options
-on restore. To carry the seconds forward again, add both output options with
+for a read-only restore. To carry the seconds forward again, add both output options with
 fresh names. A store checkpoint alone carries no gap records.
 
 Each observed gap survives empty repair responses and event eviction.
@@ -104,6 +104,42 @@ checkpoint, then the index. These steps commit separately. A failure can
 leave a partial directory or published checkpoint. Keep the prior pair,
 inspect the error and files, and use fresh destinations for any later save.
 No automatic retry, cleanup or rollback. The pipe deadline still applies.
+Restore queues gap announcements and the summary together. With many gaps
+and long relay URLs these may exceed the 1 MiB queue even with an active
+reader. Use regular-file output for large reports.
+
+### Request one missing second
+
+After inspecting restored gaps, choose one reported second and a currently
+approved non-primary relay. For example, if second 100 was unresolved, run
+
+```sh
+applecider-timeline --checkpoint-in state-1 --history-gaps-in gaps-1 \
+  --author "$AUTHOR_HEX" --relay ws://127.0.0.1:8080 --timeout-ms 2000 \
+  --history-since 99 --history-until 101 --history-page-size 4 \
+  --relay ws://127.0.0.1:8081 --repair-relay ws://127.0.0.1:8081 \
+  --repair-gap 100 --repair-page-size 2 \
+  --history-requests 1 --history-deadline-ms 4000
+```
+
+Each `--relay` still grants live and profile reads. Only the explicit repair
+target gets the finite request for the chosen author and second. The saved
+primary and original query must match. No primary traversal, sibling repair
+or automatic retry follows. The saved index grants no permission.
+
+All five repair and budget flags in the last three lines are required.
+The repair size must be 1 through 1,000. The smaller of the current and
+original sizes is the wire hint. The relay may ignore it. Normal request
+and deadline limits apply, including the per-page timeout. A larger request
+budget still allows just one repair. This command works with `--tui`.
+The command line grants that attempt. Omit `--history-manual`.
+
+The chosen job starts `pending`. The summary reports `attempted` after a clean
+page, or an `interrupted` job on stop, deadline or incomplete response.
+The page's SDK cursor can be empty. The job keeps its exact pending filter
+and remains unresolved even after EOSE or new admissions. Other seconds stay
+`restored`. To save events and unresolved work again, add both fresh outputs.
+Any future attempt needs a new grant.
 
 ## Executable acceptance
 

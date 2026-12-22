@@ -271,7 +271,9 @@ cargo run --locked -- \
 For loopback recovery, pair `--history-gaps-out DIR` with `--checkpoint-out FILE`.
 [Restore unresolved seconds](docs/restart.md#carry-unresolved-history-across-restarts)
 with `--history-gaps-in DIR`, `--checkpoint-in FILE` and the original query.
-Restore alone sends no history requests.
+Restore alone sends no history requests. To [request one missing second](docs/restart.md#request-one-missing-second),
+add `--repair-gap SECOND`, `--repair-page-size SIZE`, a configured
+`--repair-relay` and fresh request and deadline limits.
 
 With `--tui`, add `--history-manual` to wait for `h` before each finite primary
 page. The same complete five-option history grant is required. Busy `h` presses
@@ -310,7 +312,7 @@ Additional flushed JSONL records:
 | history-request | Attempt number, source primary/repair, relay, exact requested SDK filter. Attempt record does not prove wire delivery or admission. |
 | history-page | Same identity and requested bounds, SDK counters/end, progress kind overlap/gap/empty/interrupted, optional second, exact pending filter. |
 | history-gap | Nested `work`: primary gap second, authorized repair relay or null, exact `pending` repair filter, resolved false. |
-| history-end | End traversal-ended/budget/deadline/interrupted/restored, total requests/request_budget, aggregate counters, counters_complete, primary_pending, unresolved_repairs, complete false. |
+| history-end | End traversal-ended/budget/deadline/interrupted/restored/attempted, total requests/request_budget, aggregate counters, counters_complete, primary_pending, unresolved_repairs, complete false. |
 
 SDK page reports preserve invalid/unmatched/future-dated/undecodable/dropped
 counts. Admission errors remain interrupted records with detail. Overall deadline

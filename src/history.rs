@@ -14,8 +14,9 @@ use tokio::{sync::mpsc::Sender, time::Instant};
 pub(super) struct Options {
     pub query: Filter,
     size: usize,
-    requests: usize,
-    deadline: Duration,
+    pub requests: usize,
+    pub deadline: Duration,
+    pub selected: Option<(u64, Capacity, usize)>,
     repair: Option<usize>,
 }
 impl Options {
@@ -38,10 +39,26 @@ impl Options {
         let since = number(&mut values, "--history-since")?;
         let until = number(&mut values, "--history-until")?;
         let size = number(&mut values, "--history-page-size")?;
-        if restore && !values.is_empty() {
-            return Err("restoring history gaps accepts only the original history scope".into());
-        }
-        let (requests, deadline) = if restore {
+        let selection = if values.contains_key("--repair-gap")
+            || values.contains_key("--repair-page-size")
+        {
+            if !restore {
+                return Err("--repair-gap and --repair-page-size require --history-gaps-in".into());
+            }
+            let second = number(&mut values, "--repair-gap")?;
+            let cap = number(&mut values, "--repair-page-size")?;
+            if !(1..=1000).contains(&cap) {
+                return Err("--repair-page-size requires 1..=1000".into());
+            }
+            Some((second, Capacity::new(cap as usize)?))
+        } else {
+            None
+        };
+        let read_only = restore && selection.is_none();
+        let (requests, deadline) = if read_only {
+            if !values.is_empty() {
+                return Err("restoring history gaps requires a full repair grant or the original scope alone".into());
+            }
             (0, 0)
         } else {
             (
@@ -51,7 +68,7 @@ impl Options {
         };
         if since > until
             || !(1..=1000).contains(&size)
-            || (!restore
+            || (!read_only
                 && (!(1..=1000).contains(&requests) || !(1..=3_600_000).contains(&deadline)))
         {
             return Err("history requires since <= until, page size/requests 1..=1000, deadline 1..=3600000 ms".into());
@@ -71,7 +88,18 @@ impl Options {
                     })
             })
             .transpose()?;
+        let selected = if let Some((second, cap)) = selection {
+            let target = repair.ok_or("--repair-gap requires --repair-relay")?;
+            let identity = applecider::relay::RelayIdentity::try_new(&relays[target])?;
+            if identity == applecider::relay::RelayIdentity::try_new(&relays[0])? {
+                return Err("repair relay aliases the primary".into());
+            }
+            Some((second, cap, target))
+        } else {
+            None
+        };
         Ok(Some(Self {
+            selected,
             query: Filter {
                 since: Some(since),
                 until: Some(until),
@@ -198,40 +226,28 @@ pub(super) async fn run(
             if let Some(i) = options.repair {
                 work["status"] = json!("budget");
                 if requests < options.requests && Instant::now() < deadline {
-                    let mut repair = client.history(&relays[i], second.clone(), size);
                     requests += 1;
-                    if tx
-                        .send(
-                            json!({"type":"history-request","source":"repair","relay":urls[i],
-                        "request":requests,"requested":second}),
-                        )
-                        .await
-                        .is_err()
-                    {
+                    let Some(record) = repair_page(
+                        client.history(&relays[i], second, size),
+                        &urls[i],
+                        requests,
+                        deadline,
+                        timeout,
+                        &tx,
+                    )
+                    .await
+                    else {
                         return;
-                    }
-                    let result = tokio::time::timeout_at(deadline, repair.next_page(timeout)).await;
-                    let mut record = match result {
-                        Ok(Ok(Some(page))) => {
-                            let mut r = report("history-page", &urls[i], &page.report);
-                            r["progress"] = progress_json(page.progress);
-                            work["status"] = json!("attempted");
-                            work["progress"] = progress_json(page.progress);
-                            r
-                        }
-                        other => {
-                            work["status"] = json!("interrupted");
-                            json!({"type":"history-page","relay":urls[i],"end":"interrupted",
-                                "progress":{"kind":"interrupted"},"counters_known":false,"detail":format!("{other:?}")})
-                        }
                     };
+                    if record["counters_known"] == false {
+                        work["status"] = json!("interrupted");
+                    } else {
+                        work["status"] = json!("attempted");
+                        work["progress"] = record["progress"].clone();
+                    }
                     counters_complete &= record["counters_known"] != false;
                     tally(&mut counters, &record);
-                    work["pending"] = json!(repair.pending());
-                    record["source"] = json!("repair");
-                    record["request"] = json!(requests);
-                    record["requested"] = json!(second);
-                    record["pending"] = json!(repair.pending());
+                    work["pending"] = record["pending"].clone();
                     let interrupted = record["progress"]["kind"] == "interrupted"
                         || record["counters_known"] == false;
                     if tx.send(record).await.is_err() {
@@ -269,6 +285,110 @@ pub(super) async fn run(
         "requests":requests,"request_budget":options.requests,"counters":counters,"counters_complete":counters_complete,
         "primary_pending":primary.pending(),"unresolved_repairs":repairs,"complete":false}))
         .await;
+}
+
+// One authorized request. The cursor can finish while its second stays unresolved.
+async fn repair_page(
+    mut repair: applecider::sdk::History<'_, crate::Socket>,
+    url: &str,
+    number: usize,
+    deadline: Instant,
+    timeout: Duration,
+    tx: &Sender<Value>,
+) -> Option<Value> {
+    let requested = repair.pending()?.clone();
+    tx.send(
+        json!({"type":"history-request","source":"repair","relay":url,
+        "request":number,"requested":requested}),
+    )
+    .await
+    .ok()?;
+    // Output backpressure can consume the remaining budget.
+    let mut record = if Instant::now() >= deadline {
+        json!({"type":"history-page","relay":url,"end":"interrupted",
+            "progress":{"kind":"interrupted"},"counters_known":false,
+            "detail":"deadline elapsed before repair admission"})
+    } else {
+        match tokio::time::timeout_at(deadline, repair.next_page(timeout)).await {
+            Ok(Ok(Some(page))) => {
+                let mut r = report("history-page", url, &page.report);
+                r["progress"] = progress_json(page.progress);
+                r
+            }
+            other => json!({"type":"history-page","relay":url,"end":"interrupted",
+            "progress":{"kind":"interrupted"},"counters_known":false,"detail":format!("{other:?}")}),
+        }
+    };
+    record["source"] = json!("repair");
+    record["request"] = json!(number);
+    record["requested"] = json!(requested);
+    record["pending"] = json!(repair.pending());
+    Some(record)
+}
+
+pub(crate) struct GapRepair {
+    pub primary: String,
+    pub target: usize,
+    pub url: String,
+    pub query: Filter,
+    pub size: Capacity,
+    pub work: Vec<Value>,
+    pub index: usize,
+    pub budget: usize,
+    pub duration: Duration,
+}
+
+impl GapRepair {
+    fn summary(&mut self, end: &str, page: Option<&Value>) -> Value {
+        let mut counters = BTreeMap::new();
+        if let Some(record) = page {
+            tally(&mut counters, record);
+            self.work[self.index]["progress"] = record["progress"].clone();
+        }
+        self.work[self.index]["status"] = json!(if end == "attempted" {
+            "attempted"
+        } else {
+            "interrupted"
+        });
+        json!({"type":"history-end","relay":self.primary,"end":end,
+            "requests":usize::from(page.is_some()),"request_budget":self.budget,"counters":counters,
+            "counters_complete":page.is_none_or(|r|r["counters_known"] != false),
+            "primary_pending":null,"unresolved_repairs":self.work,"complete":false})
+    }
+
+    pub fn interrupted(mut self) -> Value {
+        self.summary("interrupted", None)
+    }
+
+    pub async fn run(
+        mut self,
+        client: WebSocketClient,
+        relays: Vec<PooledRelay<crate::Socket>>,
+        timeout: Duration,
+        tx: Sender<Value>,
+        start: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        if start.await.is_err() {
+            let _ = tx.send(self.interrupted()).await;
+            return;
+        }
+        let deadline = Instant::now() + self.duration;
+        let cursor = client.history(&relays[self.target], self.query.clone(), self.size);
+        let Some(record) = repair_page(cursor, &self.url, 1, deadline, timeout, &tx).await else {
+            return;
+        };
+        let end = if record["progress"]["kind"] != "interrupted" {
+            "attempted"
+        } else if Instant::now() >= deadline {
+            "deadline"
+        } else {
+            "interrupted"
+        };
+        let summary = self.summary(end, Some(&record));
+        if tx.send(record).await.is_ok() {
+            let _ = tx.send(summary).await;
+        }
+    }
 }
 
 fn progress_json(progress: PageProgress) -> Value {

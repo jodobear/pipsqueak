@@ -174,6 +174,8 @@ impl Config {
                 | "--history-page-size"
                 | "--history-requests"
                 | "--history-deadline-ms"
+                | "--repair-gap"
+                | "--repair-page-size"
                 | "--repair-relay" => {
                     if history_options.insert(flag.clone(), value).is_some() {
                         return Err(format!("repeated option: {flag}").into());
@@ -644,11 +646,13 @@ async fn run_inner(
             json!({"type":"secondary-snapshot","phase":"cache","ids":secondary_ids}),
         )?;
     }
-    if let Some(state) = gaps.as_ref().filter(|g| g.restored) {
-        state.report(out, &config.relays[0])?;
-        // The original query identifies the records. It grants no traversal.
-        config.history = None;
-    }
+    let retry = if let Some(state) = gaps.as_ref().filter(|g| g.restored) {
+        // Take the original query out of the traversal path, even during repair.
+        let scope = config.history.take().ok_or("missing history scope")?;
+        state.report(out, &config.relays, scope)?
+    } else {
+        None
+    };
     let mut thread_commands = out.thread_commands();
     let mut pending_thread = None;
     tokio::pin!(cache_ready);
@@ -658,7 +662,13 @@ async fn run_inner(
     loop {
         tokio::select! {
             biased;
-            result = &mut stop => { result?; return Ok(Recovered {store, gaps}); }
+            result = &mut stop => {
+                result?;
+                if let Some(retry) = retry {
+                    emit(out, retry.interrupted())?;
+                }
+                return Ok(Recovered {store, gaps});
+            }
             result = &mut cache_ready => { result?; break; }
             command = async { ui_commands.as_mut().unwrap().recv().await }, if ui_commands.is_some() => {
                 match command {
@@ -735,7 +745,17 @@ async fn run_inner(
     let history_urls = config.relays.clone();
     let history_timeout = config.timeout;
     let history_task = tokio::spawn(async move {
-        if let Some(options) = config.history {
+        if let Some(retry) = retry {
+            retry
+                .run(
+                    history_client,
+                    history_relays,
+                    history_timeout,
+                    history_tx,
+                    history_start_rx,
+                )
+                .await;
+        } else if let Some(options) = config.history {
             history::run(
                 history_client,
                 history_relays,
