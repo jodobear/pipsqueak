@@ -997,7 +997,12 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             }
         }
         if page.events.is_empty() {
-            lines.push((false, "No cached notes. Waiting for live feed…".into()));
+            let empty = if view.cached {
+                "No notes to display."
+            } else {
+                "No cached notes."
+            };
+            lines.push((false, empty.into()));
         }
     }
     if let Some((preview, _)) = feed
@@ -2335,6 +2340,17 @@ mod tests {
         }
         let text = String::from_utf8(frame(&view, 13, 1)).unwrap();
         assert!(text.starts_with("\x1b[H\x1b[2J\x1b[1;1H\x1b[1m! unresolved"));
+    }
+
+    #[test]
+    fn ended_empty_feed_never_promises_more_notes() {
+        let mut projection = Projection::default();
+        projection.timeline(&page(&[])).unwrap();
+        projection.view.borrow_mut().cached = true;
+        projection.emit(json!({"type":"live-ended","relay":"wss://relay.example.org/","detail":"CLOSED blocked: denied"})).unwrap();
+        let screen = String::from_utf8(frame(&projection.view.borrow(), 100, 12)).unwrap();
+        assert!(screen.contains("live-ended") && screen.contains("blocked: denied"));
+        assert!(!screen.contains("Waiting for live feed"), "{screen:?}");
     }
 
     #[test]

@@ -102,6 +102,9 @@ Retry record precedes backoff/admission; proves intent, not wire delivery.
 `attempt` counts replacements, excluding initial follow. `live-exhausted` follows
 interruption without remaining budget, including attempts=0/limit=0 by default.
 Terminal policy/CLOSED produces status/error/end records without retry records.
+When available, `live-ended`, `secondary-live-ended` and `live-exhausted` include
+the final relay or transport reason in `detail`. The terminal escapes peer text.
+An empty feed makes no prediction about future arrivals.
 Counters belong to each SDK lease, reset on replacement. Snapshot IDs remain
 store-wide deduplicated; accepted counts can include replay duplicates.
 

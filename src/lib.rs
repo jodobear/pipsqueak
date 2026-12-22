@@ -644,10 +644,11 @@ async fn run_inner(
                             }
                         }
                         changed = async { secondary_live.as_mut().unwrap().changed().await }, if secondary_live.is_some() => {
-                            emit_report(out, "secondary-live", &config.relays[0], &secondary_live.as_ref().unwrap().report())?;
+                            let report = secondary_live.as_ref().unwrap().report();
+                            emit_report(out, "secondary-live", &config.relays[0], &report)?;
                             if changed.is_err() {
                                 secondary_live.take();
-                                emit(out, json!({"type":"secondary-live-ended","relay":config.relays[0]}))?;
+                                emit(out, json!({"type":"secondary-live-ended","relay":config.relays[0],"detail":live_end(&report).0}))?;
                             }
                         }
                         page = async { secondary_snapshots.as_mut().unwrap().next().await }, if secondary_snapshots.is_some() => {
@@ -690,12 +691,13 @@ async fn run_inner(
                             }
                         }
                         Some((url, lease, changed)) = live.next(), if !live.is_empty() => {
-                            emit_report(out, "live", url, &lease.report())?;
+                            let report = lease.report();
+                            emit_report(out, "live", url, &report)?;
                             if changed.is_ok() { live.push(watch_live(url, lease)); }
                             else {
-                                let interrupted = transport_interruption(&lease.report());
+                                let (detail, interrupted) = live_end(&report);
                                 drop(lease);
-                                emit(out, json!({"type":"live-ended","relay":url,"detail":"report stream ended"}))?;
+                                emit(out, json!({"type":"live-ended","relay":url,"detail":detail}))?;
                                 if interrupted {
                                     let used = retries.entry(url).or_default();
                                     emit(out, json!({"type":"live-interrupted","relay":url,"scope":"primary-live","coverage":"unresolved"}))?;
@@ -706,7 +708,7 @@ async fn run_inner(
                                         let index = config.relays.iter().position(|r| r == url).expect("configured source");
                                         follows.push(admit(url, client.clone(), &relays[index], filter.clone(), delay));
                                     } else {
-                                        emit(out, json!({"type":"live-exhausted","relay":url,"scope":"primary-live","attempts":*used,"limit":config.reconnect_attempts,"coverage":"unresolved"}))?;
+                                        emit(out, json!({"type":"live-exhausted","relay":url,"detail":detail,"scope":"primary-live","attempts":*used,"limit":config.reconnect_attempts,"coverage":"unresolved"}))?;
                                     }
                                 }
                             }
@@ -793,15 +795,18 @@ async fn watch_live<E: Clone>(
     (url, lease, changed)
 }
 
-fn transport_interruption(r: &RelayFetch<applecider::client::FetchError<Socket>>) -> bool {
+// Report the final cause and decide retryability from the same typed outcome.
+fn live_end(r: &RelayFetch<applecider::client::FetchError<Socket>>) -> (String, bool) {
     use applecider::transport::{ConnectionError, ConnectionEvent, ManagedSocketEvent};
-    let Some(FetchEnd::Failed(PooledRelayError::Relay(RelayOperationError::Transport(
-        ManagedSocketEvent::Connection(ConnectionEvent::Disconnected { cause, .. }),
-    )))) = &r.end
-    else {
-        return false;
+    let cause = match &r.end {
+        Some(FetchEnd::Failed(PooledRelayError::Relay(RelayOperationError::Transport(
+            ManagedSocketEvent::Connection(ConnectionEvent::Disconnected { cause, .. }),
+        )))) => cause,
+        Some(FetchEnd::Closed { message }) => return (format!("CLOSED {message}"), false),
+        Some(FetchEnd::Failed(error)) => return (error.to_string(), false),
+        _ => return ("report stream ended".into(), false),
     };
-    match cause.as_ref() {
+    let interrupted = match cause.as_ref() {
         ConnectionError::Read(_)
         | ConnectionError::Write(_)
         | ConnectionError::RemoteClosed(_)
@@ -811,7 +816,8 @@ fn transport_interruption(r: &RelayFetch<applecider::client::FetchError<Socket>>
         }
         // Handshake rejection can be policy. Never infer retryability from diagnostic text.
         _ => false,
-    }
+    };
+    (cause.to_string(), interrupted)
 }
 
 async fn admit<'a>(
