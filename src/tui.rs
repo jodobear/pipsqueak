@@ -1,6 +1,9 @@
-//! Read-only terminal projection of the same verified SDK timeline and runtime.
+//! Verified timeline projection with optional local draft export.
+#[path = "editor.rs"]
+mod editor;
 use crate::{Config, Result, output::Output};
 use applecider::store::{EventStore, Timeline};
+use editor::Editor;
 use rustix::{
     fs::OFlags,
     termios::{self, OptionalActions, Termios},
@@ -52,6 +55,7 @@ struct ProfileLabel {
 
 #[derive(Default)]
 struct View {
+    editor: Option<Editor>,
     page: Option<Timeline>,
     selected: Option<String>,
     root_id: Option<String>,
@@ -229,6 +233,13 @@ impl View {
             self.generation += 1;
         }
     }
+    fn recheck_editor(&mut self) {
+        if let Some(mut editor) = self.editor.take() {
+            editor.recheck(self);
+            self.editor = Some(editor);
+        }
+    }
+
     fn timeline(&mut self, page: &Timeline) {
         if let Some(old) = &self.page {
             self.updates = self.updates.saturating_add(
@@ -253,6 +264,7 @@ impl View {
             self.note_layout.get_mut().take();
             self.selected = page.events.first().map(|e| e.as_event().id.clone());
         }
+        self.recheck_editor();
         self.generation += 1;
     }
 }
@@ -318,6 +330,7 @@ impl Output for Projection {
             }
             crate::thread::Update::Status(_, status) => thread.status = terminal_text(&status, 256),
         }
+        view.recheck_editor();
         view.generation += 1;
         self.changed.notify_one();
         Ok(())
@@ -401,6 +414,7 @@ struct Terminal {
     input: AsyncFd<File>,
     output: AsyncFd<File>,
     original: Termios,
+    paste: bool,
     restore_output: bool,
     restore_attrs: bool,
 }
@@ -427,6 +441,7 @@ impl Terminal {
             input,
             output,
             original,
+            paste: false,
             restore_output: true,
             restore_attrs: true,
         };
@@ -435,10 +450,18 @@ impl Terminal {
         termios::tcsetattr(terminal.input.get_ref(), OptionalActions::Now, &raw)?;
         Ok(terminal)
     }
+    fn restore_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        if self.paste {
+            bytes.extend_from_slice(b"\x1b[?2004l");
+        }
+        bytes.extend_from_slice(RESTORE);
+        bytes
+    }
     async fn restore(&mut self) -> Result<()> {
         let output = tokio::time::timeout_at(
             Instant::now() + Duration::from_millis(200),
-            self.write(RESTORE),
+            self.write(&self.restore_bytes()),
         )
         .await;
         if matches!(&output, Ok(Ok(()))) {
@@ -477,7 +500,7 @@ impl Drop for Terminal {
     fn drop(&mut self) {
         // Best effort fallback for cancellation/panic. Normal exit checks both results.
         if self.restore_output {
-            let _ = self.output.get_ref().write(RESTORE);
+            let _ = self.output.get_ref().write(&self.restore_bytes());
         }
         if self.restore_attrs {
             let _ = termios::tcsetattr(self.input.get_ref(), OptionalActions::Now, &self.original);
@@ -737,6 +760,14 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             lines.push((false, "No cached notes. Waiting for live feed…".into()));
         }
     }
+    if let Some((preview, _)) = feed
+        .editor
+        .as_ref()
+        .and_then(|e| e.lines(feed, (columns, rows)))
+    {
+        lines.truncate(2);
+        lines.extend(preview.into_iter().map(|s| (false, s)));
+    }
     lines.truncate(rows.saturating_sub(footer));
     while lines.len() < rows.saturating_sub(footer) {
         lines.push((false, String::new()));
@@ -753,7 +784,9 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
     }
     lines.push((
         false,
-        if columns < 35 || rows < 7 {
+        if feed.editor.as_ref().is_some_and(Editor::active) {
+            "Editing unsigned reply".into()
+        } else if columns < 35 || rows < 7 {
             "Small terminal · q quit".into()
         } else {
             format!("Status: {}", view.status)
@@ -761,8 +794,12 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
     ));
     lines.push((
         false,
-        if view.full_note {
+        if feed.editor.as_ref().is_some_and(Editor::active) {
+            "Esc cancel · Ctrl-C quit".into()
+        } else if view.full_note {
             "Full note · J/K scroll · v/b/Esc back · q quit".into()
+        } else if feed.editor.is_some() {
+            "c reply · j/k move · Enter replies · Esc feed · g newest · q quit · v full".into()
         } else {
             "j/k ↑/↓ move · Enter replies · Esc feed · g newest · q quit · v full".into()
         },
@@ -791,6 +828,11 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
 struct Keys(u8);
 impl Keys {
     fn escape(&mut self, view: &mut View) {
+        if view.editor.as_mut().is_some_and(Editor::escape) {
+            view.generation += 1;
+            self.0 = 0;
+            return;
+        }
         if self.0 == 1 {
             if !view.leave_active_note() {
                 view.close_thread();
@@ -813,6 +855,20 @@ impl Keys {
     }
     fn consume_batch(&mut self, bytes: &[u8], view: &mut View, columns: usize) -> bool {
         for &byte in bytes {
+            if !matches!(byte, 3 | 4)
+                && let Some(mut editor) = view.editor.take()
+            {
+                let was_active = editor.active();
+                let handled = editor.key(view, byte, self.0 == 0);
+                if handled || was_active != editor.active() {
+                    view.generation += 1;
+                }
+                view.editor = Some(editor);
+                if handled {
+                    self.0 = 0;
+                    continue;
+                }
+            }
             // Stop keys work even after incomplete/unknown escape sequences.
             if matches!(byte, b'q' | 3 | 4) {
                 view.pending_scroll.clear();
@@ -908,7 +964,11 @@ async fn interact(
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut rendered = None;
     // Tag the concrete cache frame, never infer readiness from a prior draw.
-    let mut pending = Some((b"\x1b[?1049h\x1b[?25l\x1b[?7l".to_vec(), false));
+    let mut enter = b"\x1b[?1049h\x1b[?25l\x1b[?7l".to_vec();
+    if projection.view.borrow().editor.is_some() {
+        enter.extend_from_slice(b"\x1b[?2004h");
+    }
+    let mut pending = Some((enter, false));
     loop {
         {
             let write = async {
@@ -933,7 +993,23 @@ async fn interact(
                     biased;
                     n = terminal.read(&mut bytes[..available]), if read_first && available > 0 => {
                         let n = n?;
-                        if n == 0 || keys.consume_sized(&bytes[..n], &mut projection.view.borrow_mut(), terminal.size()?.0) { return Ok(()); }
+                        if n == 0 { return Ok(()); }
+                        let size = terminal.size()?;
+                        // Confirm only after the exact review frame drained.
+                        // A resize or coalesced input needs another confirmation.
+                        if bytes[..n] == [25] && pending.is_none() {
+                            let mut view = projection.view.borrow_mut();
+                            if rendered == Some((size, view.generation))
+                                && let Some(mut editor) = view.editor.take()
+                            {
+                                let approved = editor.approve(&view, size);
+                                view.editor = Some(editor);
+                                if approved { return Ok(()); }
+                            }
+                        }
+                        if keys.consume_sized(&bytes[..n], &mut projection.view.borrow_mut(), size.0) {
+                            return Ok(());
+                        }
                         read_last = true;
                         tokio::task::yield_now().await;
                     }
@@ -985,10 +1061,12 @@ async fn interact(
 /// Open a raw alternate-screen feed. Cache must already have passed `load_cache`.
 /// Reuses the headless runtime's verified ingestion, driver ownership and shutdown.
 /// Frames coalesce; terminal writes never block the runtime. Exit drains for 200 ms.
-pub async fn run_tui(config: Config, store: EventStore) -> Result<()> {
+pub async fn run_tui(mut config: Config, store: EventStore) -> Result<()> {
     let mut signals = Signals::open()?;
     let mut terminal = Terminal::open(&signals)?;
     let projection = Projection::default();
+    terminal.paste = config.draft.is_some();
+    projection.view.borrow_mut().editor = config.draft.take().map(Editor::new);
     let (commands_tx, commands_rx) = tokio::sync::mpsc::channel(256);
     projection.view.borrow_mut().commands = Some(commands_tx);
     *projection.commands.borrow_mut() = Some(commands_rx);
@@ -1022,7 +1100,11 @@ pub async fn run_tui(config: Config, store: EventStore) -> Result<()> {
     let restored = terminal.restore().await;
     let store = runtime?;
     restored?;
-    crate::save_checkpoint(checkpoint, store).await
+    crate::save_checkpoint(checkpoint, store).await?;
+    if let Some(editor) = projection.view.borrow_mut().editor.take() {
+        editor.finish()?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1062,6 +1144,142 @@ mod tests {
             })
             .collect()
     }
+
+    const AUTHOR: &str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+
+    fn draft_editor() -> Editor {
+        Editor::new(crate::compose::Options::test_only(AUTHOR))
+    }
+
+    #[test]
+    fn timed_escape_cannot_turn_split_paste_into_draft_approval() {
+        let events = notes();
+        for prefix in 1..6 {
+            let mut view = View {
+                cached: true,
+                editor: Some(draft_editor()),
+                ..Default::default()
+            };
+            view.timeline(&page(&events));
+            let mut keys = Keys::default();
+            let opener = b"\x1b[200~";
+            keys.consume(b"c", &mut view);
+            keys.consume(&opener[..prefix], &mut view);
+            keys.escape(&mut view);
+            keys.consume(&opener[prefix..], &mut view);
+            keys.consume(b"cpasted text\r", &mut view);
+            let display = String::from_utf8(frame(&view, 120, 28)).unwrap();
+            let mut editor = view.editor.take().unwrap();
+            assert!(
+                !editor.approve(&view, (120, 28)),
+                "split after {prefix} bytes"
+            );
+            assert!(!display.contains("pasted text"));
+            view.editor = Some(editor);
+            keys.consume(b"\x19\x1b[201~", &mut view);
+            keys.consume(b"\x07cintentional\r", &mut view);
+            let display = String::from_utf8(frame(&view, 120, 28)).unwrap();
+            assert!(display.contains("intentional") && display.contains("Ctrl-Y save"));
+            assert!(view.editor.take().unwrap().approve(&view, (120, 28)));
+        }
+    }
+
+    #[test]
+    fn draft_review_binds_selection_content_and_escape() {
+        let events = notes();
+        let mut view = View {
+            cached: true,
+            editor: Some(draft_editor()),
+            ..Default::default()
+        };
+        view.timeline(&page(&events));
+        let mut keys = Keys::default();
+        let sized = (120, 28);
+        for bad in [
+            vec![],
+            vec![b'a'; 257],
+            vec![0xff],
+            "a\u{202e}b".as_bytes().to_vec(),
+        ] {
+            keys.consume(b"c", &mut view);
+            keys.consume(&bad, &mut view);
+            keys.consume(b"\r", &mut view);
+            let mut editor = view.editor.take().unwrap();
+            assert!(!editor.approve(&view, sized));
+            view.editor = Some(editor);
+            keys.consume(b"\x07", &mut view);
+        }
+        keys.consume(b"cwith spaces  \r", &mut view);
+        let screen = String::from_utf8(frame(&view, 120, 28)).unwrap();
+        assert!(screen.contains("\"with spaces  \""));
+        keys.consume(b"\x1b\x19", &mut view);
+        assert!(!view.editor.as_ref().unwrap().active());
+        assert!(keys.consume(b"ctext\r\x1bq", &mut view));
+        assert!(!view.editor.as_ref().unwrap().active());
+        keys.consume(b"c", &mut view);
+        keys.consume(&[b'a'; 256], &mut view);
+        keys.consume(b"\r", &mut view);
+        assert!(
+            String::from_utf8(frame(&view, 120, 28))
+                .unwrap()
+                .contains("Ctrl-Y save")
+        );
+        view.timeline(&page(&[]));
+        view.timeline(&page(&events));
+        let mut editor = view.editor.take().unwrap();
+        assert!(!editor.approve(&view, sized));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn draft_approval_waits_for_a_complete_current_review_frame() {
+        for stop in [vec![], vec![3], vec![4]] {
+            let mut projection = Projection::default();
+            projection.view.borrow_mut().editor = Some(draft_editor());
+            projection.timeline(&page(&notes())).unwrap();
+            let (frames, mut emitted) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let terminal = ScriptedTerminal {
+                frames,
+                writes: tokio::sync::Semaphore::new(2),
+                input: tokio::sync::Mutex::new(rx),
+                size: (120, 28).into(),
+            };
+            let mut signals = Signals::open().unwrap();
+            let ui = interact(&terminal, &projection, &mut signals);
+            tokio::pin!(ui);
+            for _ in 0..4 {
+                assert!(futures::poll!(ui.as_mut()).is_pending());
+            }
+            assert!(projection.view.borrow().cached);
+            tx.send(b"cReview me\r".to_vec()).unwrap();
+            // Input updates coalesce until the next paint tick. Advance the
+            // paused clock by driving both the UI and its actual frame observer.
+            let review = async {
+                while let Some(bytes) = emitted.recv().await {
+                    if String::from_utf8(bytes).unwrap().contains("Ctrl-Y save") {
+                        return;
+                    }
+                }
+                panic!("frame observer closed");
+            };
+            tokio::select! {
+                result=&mut ui=>panic!("premature UI exit {result:?}"),
+                result=tokio::time::timeout(Duration::from_secs(1),review)=>result.expect("review frame never started"),
+            }
+            tx.send(vec![25]).unwrap();
+            for _ in 0..4 {
+                assert!(futures::poll!(ui.as_mut()).is_pending());
+            }
+            assert!(projection.view.borrow().editor.as_ref().unwrap().active());
+            tx.send(stop).unwrap();
+            tokio::time::timeout(Duration::from_secs(1), ui)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(projection.view.borrow().editor.as_ref().unwrap().active());
+        }
+    }
+
     struct ScriptedTerminal {
         frames: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
         writes: tokio::sync::Semaphore,
@@ -1622,6 +1840,7 @@ mod tests {
             output: output.map_err(|e| e.into_parts().1).unwrap(),
             original: original.clone(),
             restore_attrs: true,
+            paste: false,
             restore_output: true,
         };
         {

@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Unsigned reply export. Require review and a later, separate approval."""
+import argparse
+import asyncio
+import json
+import time
+from pathlib import Path
+
+from thread_acceptance import ThreadCase, load_bundle
+from terminal_vt import require
+
+
+async def trial(binary, out, mode):
+    b = load_bundle()
+    root = b['root']
+    parent = root
+    author = 'c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5'
+    cache = out / 'cache.jsonl'
+    cache.write_text(json.dumps(root) + '\n')
+    draft = out / 'draft.json'
+    args = [binary, '--draft-author', author, '--draft-out', str(draft)]
+    body = 'Thanks café  '
+    async with ThreadCase(args, out / 'pty', cache, b) as c:
+        await c.ready([root['content']])
+        screen = c.tty.screen.text
+        peer = c.relay
+        if mode == 'full-note':
+            c.tty.send(b'v')
+            await c.wait(lambda: 'Full note' in screen(), 'full-note selection')
+        c.tty.send(b'c')
+        await c.wait(lambda: 'Compose reply' in screen(), 'open editor')
+        c.tty.send(b'\x1b[200~ignored\r\x19\x1b[201~')
+        await peer.deliver('feed', 'EVENT', b['unrelated'])
+        await c.wait(lambda: '1 new' in screen(), 'feed while editing')
+        require('ignored' not in screen() and not draft.exists(), 'paste approved or edited')
+        if mode == 'split-paste':
+            c.tty.send(b'\x1b')
+            await c.wait(lambda: 'Compose reply' not in screen() and 'c reply' in screen(),
+                         'timed Escape before paste continuation')
+            before = c.tty.screen.mutations
+            c.tty.send(b'[200~cpasted text\r')
+            await c.wait(lambda: c.tty.screen.mutations > before and
+                         ('Ctrl-Y save' in screen() or 'c reply' in screen()),
+                         'split paste after frame drain')
+            before = c.tty.screen.mutations
+            c.tty.send(b'\x19')
+            await c.wait(lambda: c.tty.screen.mutations > before and 'c reply' in screen(),
+                         'standalone approval inside paste ignored')
+            c.tty.send(b'\x1b[201~c')
+            await c.wait(lambda: 'Compose reply' in screen() and 'Ctrl-Y save' not in screen(),
+                         'editor after paste terminator')
+            require('pasted text' not in screen() and not draft.exists(), 'paste produced a draft')
+        if mode == 'nested':
+            c.tty.send(b'\x07n')
+            await c.wait(lambda: peer.by_role(root['id']), 'thread demand')
+            parent = b['thread']['events']['cross']
+            await peer.deliver(root['id'], 'EVENT', parent)
+            await c.wait(lambda: parent['content'] in screen(), 'verified parent')
+            c.tty.send(b'jc')
+            await c.wait(lambda: 'Compose reply' in screen(), 'edit nested reply')
+        start = int(time.time())
+        c.tty.send(body.encode() + b'!\x7f\r\x19')
+        await c.wait(lambda: 'Ctrl-Y save' in screen(), 'review')
+        require(not draft.exists(), 'approval before displayed review')
+        for value in (author, root['id'], parent['id'], root['pubkey'], parent['pubkey'], body):
+            require(value in screen(), 'missing review field ' + value)
+        require('"Thanks caf\\u{e9}  "' in screen(), 'review omits exact trailing spaces')
+        (out / 'review.txt').write_text(screen())
+        if mode == 'cancel':
+            c.tty.resize(8, 22)
+            await c.wait(lambda: 'Resize' in screen(), 'approval unavailable')
+            before = c.tty.screen.mutations
+            c.tty.send(b'\x19')
+            await c.wait(lambda: c.tty.screen.mutations > before and 'Resize' in screen()
+                         and 'Esc cancel' in screen(), 'narrow refusal repaint')
+            require(not draft.exists(), 'narrow review approved')
+            c.tty.send(b'\x1b')
+            await c.wait(lambda: root['content'][:14] in screen() and 'c reply' in screen(), 'cancelled')
+            c.tty.resize(28, 120)
+            await c.wait(lambda: c.tty.screen.drawn_after_resize and 'verified feed' in screen()
+                         and root['content'] in screen() and 'Compose reply' not in screen(), 'restored feed')
+            await c.finish()
+            require(not draft.exists(), 'cancel wrote draft')
+        elif mode in ('interrupt', 'end', 'escape-quit'):
+            c.tty.send({'interrupt': b'\x03', 'end': b'\x04', 'escape-quit': b'\x1bq'}[mode])
+            await c.finish(quit_key=False)
+            require(not draft.exists(), 'cancelled editor exported draft')
+        else:
+            if mode == 'conflict':
+                draft.write_bytes(b'keep')
+            c.tty.send(b'\x19')
+            await c.finish(expected=int(mode == 'conflict'), quit_key=False)
+            if mode == 'conflict':
+                require(draft.read_bytes() == b'keep', 'overwrote existing destination')
+            else:
+                result = json.loads(draft.read_bytes())
+                stamp = result['created_at']
+                require(start <= stamp <= int(time.time()) and str(stamp) in (out / 'review.txt').read_text(), 'changed timestamp')
+                tags = [['e', note['id'], '', role, note['pubkey']]
+                        for note, role in ((root, 'root'), (parent, 'reply'))]
+                tags += [['p', key] for key in dict.fromkeys([root['pubkey'], parent['pubkey']])]
+                require(result == dict(pubkey=author, created_at=stamp, kind=1, tags=tags,
+                                       content=body), 'draft differs from review')
+                require(draft.stat().st_mode & 0o777 == 0o600, 'draft permissions')
+    require(b'pasted text' not in c.tty.raw and b'ignored' not in c.tty.raw,
+            'paste reached the editor in a prior frame')
+    trace = bytes(c.tty.raw)
+    enable, disable = b'\x1b[?2004h', b'\x1b[?2004l'
+    require(trace.count(enable) == trace.count(disable) == 1 and
+            trace.index(enable) < trace.index(disable), 'bracketed paste restoration')
+    require(not peer.errors and not peer.active and peer.contacts == 1, 'peer retirement')
+    for endpoint in (peer, c.sentinel):
+        require(not endpoint.errors and not endpoint.tasks and not endpoint.retiring,
+                'late error or outstanding peer task')
+    require(not c.sentinel.contacts and not c.sentinel.active, 'hint contact')
+    require(sorted(peer.roles.values()) == sorted(['feed', 'profile'] + ([root['id']] if mode == 'nested' else [])),
+            'additional requests')
+    require(sorted(peer.closes) == sorted(peer.roles), 'missing CLOSE')
+    return {'case': mode, 'passed': True}
+
+
+async def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('binary')
+    args = parser.parse_args()
+    args.out.mkdir(mode=0o700)
+    rows = []
+    for mode in ('direct', 'cancel', 'conflict', 'nested', 'interrupt', 'end', 'escape-quit', 'split-paste', 'full-note'):
+        out = args.out / mode
+        out.mkdir(mode=0o700)
+        rows.append(await trial(args.binary, out, mode))
+    print(json.dumps(rows))
+
+
+if __name__ == '__main__':
+    asyncio.run(main())

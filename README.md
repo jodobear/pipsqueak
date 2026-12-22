@@ -1,6 +1,6 @@
 # applecider-timeline
 
-Read-only Rust timeline client, E1 + E2a + E2b + E2c, plus terminal feed and selected direct replies.
+Rust timeline client with a terminal feed, conversations and optional unsigned reply export.
 Linux native CLI; opt-in `--tui` with bounded startup history.
 SDK owns verification, storage, sorting, relay pool. Exact SDK rev pinned in
 Cargo.toml; Cargo.lock committed. No SDK internals used.
@@ -43,11 +43,12 @@ Raw alternate screen separates `by` author prefix and `unix` timestamp metadata
 from note content. The summary identifies the selected event with a 12-character
 ID preview; `Status:` labels the source-status footer. Arrival counts stay visible. Default terminal colors, bold title,
 reverse-video selection. `j`/Down moves older; `k`/Up moves newer; `g` selects
-newest feed and clears arrival count. Enter opens selected root with direct replies;
-The thread title retains the opened root ID preview and maximum depth 1. Root
+newest feed and clears arrival count. Enter opens the selected root with direct replies.
+The direct thread title retains the opened root ID preview and maximum depth 1. Root
 metadata labels depth 0, direct replies depth 1 with indented content. Enter within
 this direct-only view does not recursively open another level. Escape returns
-to feed. `t`/`b` provide alternate open/close keys. `q`, Ctrl-C or Ctrl-D quits without Enter.
+to feed. `t`/`b` provide alternate open/close keys. Outside the editor, `q` quits.
+Ctrl-C and Ctrl-D quit even while editing.
 SIGINT, SIGTERM and SIGHUP also request shutdown. Handlers register before raw
 mode entry. Resize uses the existing 50 ms poll when output drains; full-note reflow adds
 work proportional to the accepted note size. Small terminals
@@ -137,6 +138,31 @@ output can prevent restoration escapes from reaching terminal; failed
 restoration exits nonzero. Pipe/device stderr writes remain nonblocking, so
 saturated stderr may omit diagnostic. Regular-file stderr keeps inherited
 append mode and shared offset. No cache writes.
+
+## Export an unsigned reply
+
+Add `--draft-author HEX --draft-out FILE` to the `--tui` command. Use your
+public key in lowercase hex and a fresh filename inside a trusted private
+directory. Choose a different path for checkpoint output.
+
+Select a top-level note or a reply in its original conversation and press
+`c`. Enter one line of up to 256 UTF-8 bytes. Blank text, unsafe terminal
+characters and invalid UTF-8 prevent approval. Backspace edits the text.
+Escape or Ctrl-G cancels. While editing, `q` inserts a letter. Use a terminal
+with bracketed paste support. The editor ignores bracketed paste. Unmarked
+input is indistinguishable from typing.
+
+Press Enter to review the exact author, time, kind, original root, immediate
+parent and text. The quoted escaped copy shows trailing spaces. Enlarge the
+terminal if the review does not fit. A changed selection invalidates the draft.
+After the entire review appears, press Ctrl-Y separately to save and exit.
+
+After shutdown and successful terminal restoration, Timeline writes a private
+JSON line containing `pubkey`, `created_at`, `kind`, `tags` and `content`.
+The file requires a filesystem that supports hard links. Existing files are
+never replaced. A directory sync or staging cleanup error can leave a visible
+draft. Inspect the path before trying again. This command neither signs nor
+publishes. A separate host must verify the intent and obtain fresh approval.
 
 ## Output
 
