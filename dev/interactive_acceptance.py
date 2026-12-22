@@ -297,11 +297,18 @@ async def rapid_reopen(image, out):
                                  out / 'pty', cache, bundle) as case:
             await case.ready([primary[0]['content']])
             await case.wait(lambda: last_row_ready(case.tty.screen), 'complete primary before aba')
-            case.tty.send(b'aba')
+            case.tty.send(b'a')
             await case.wait(lambda: last_row_ready(case.tty.screen) and
                             case.relay.by_role('secondary') and
-                            selected(case.tty.screen, secondary[0]) and
-                            secondary[0]['content'] in case.tty.screen.text(),
+                            selected(case.tty.screen, secondary[0]),
+                            'first secondary wire identity before rapid reopen')
+            old = case.relay.by_role('secondary')[1]
+            case.tty.send(b'abaj')
+            await case.wait(lambda: last_row_ready(case.tty.screen) and
+                            case.relay.by_role('secondary') and
+                            case.relay.by_role('secondary')[1] != old and old in case.relay.closes and
+                            selected(case.tty.screen, secondary[1]) and
+                            secondary[1]['content'] in case.tty.screen.text(),
                             'new secondary after one aba input batch')
             secondary_identity(case.tty.screen, secondary, secondary[0]['pubkey'])
             require('secondary-closed' not in case.tty.screen.text(),
@@ -311,14 +318,14 @@ async def rapid_reopen(image, out):
             await case.relay.deliver('secondary', 'EVENT', fresh)
             await case.wait(lambda: last_row_ready(case.tty.screen) and
                             fresh['content'] in case.tty.screen.text() and
-                            selected(case.tty.screen, secondary[0]),
+                            selected(case.tty.screen, secondary[1]),
                             'new secondary progresses after stalled reopen')
             secondary_identity(case.tty.screen, secondary + [fresh], secondary[0]['pubkey'])
             await case.relay.deliver('feed', 'EVENT', get('PAGE_AUTHOR_1_NOTE_120'))
             await case.wait(lambda: last_row_ready(case.tty.screen) and
                             ta.primary_progress(case.tty.screen.text(), 1),
                             'primary progress after rapid secondary reopen')
-            require(selected(case.tty.screen, secondary[0]), 'primary progress moved rapid secondary selection')
+            require(selected(case.tty.screen, secondary[1]), 'primary progress moved rapid secondary selection')
             case.tty.send(b'b')
             await case.wait(lambda: last_row_ready(case.tty.screen) and
                             current in case.relay.closes and
@@ -328,7 +335,7 @@ async def rapid_reopen(image, out):
             await case.finish()
         roles = list(case.relay.roles.values())
         require(roles.count('feed') == roles.count('profile') == 1 and
-                roles.count('secondary') in (1, 2) and
+                roles.count('secondary') == 2 and
                 len(roles) == 2 + roles.count('secondary'), 'rapid reopen demand bound')
         require(case.relay.contacts == 1 and not case.relay.active and not case.relay.tasks and
                 not case.relay.retiring and not case.relay.errors, 'rapid reopen peer cleanup')

@@ -375,7 +375,9 @@ existing four hierarchy case names. Its nine process cases cover:
 - Unconfigured author/history keys create no extra demand.
 - Explicit secondary open, signed primary profile isolation, independent live
   progress, close, primary reconnect, old-ID injection and fresh reopen.
-- Rapid `aba` reopen while secondary data is withheld, followed by real progress.
+- Rapid `aba` reopen while secondary data is withheld. Require the old CLOSE,
+  a different new request ID and selection after a trailing `j` before releasing
+  fresh secondary data. A native batch control also covers `aba` from the feed.
 - The same signed-profile and secondary lifecycle through public `run_tui` with
   no TUI routing flag in its parsed config, using the library example.
 - Six and eight sources admit every feed, profile and root read while the first
