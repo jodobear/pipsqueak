@@ -4048,7 +4048,7 @@ impl GapRestart {
         case
     }
 
-    async fn refused(&self, options: &[String]) {
+    async fn refused(&self, options: &[String]) -> String {
         let output = timeout(
             Duration::from_secs(3),
             Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
@@ -4062,6 +4062,7 @@ impl GapRestart {
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty() && !output.stderr.is_empty());
         self.no_contact();
+        String::from_utf8(output.stderr).unwrap()
     }
 }
 
@@ -4219,6 +4220,13 @@ async fn checkpoint_history_gaps_reject_stale_state_and_scope_before_contact() {
     // Both records independently satisfy the original query.
     fs::copy(dir.join("gaps/100.json"), dir.join("gaps/99.json")).unwrap();
     case.refused(args).await;
+    let mut tui = args.clone();
+    tui.push("--tui".into());
+    assert!(
+        case.refused(&tui)
+            .await
+            .contains("wrong history gap second")
+    );
 }
 
 #[tokio::test]
@@ -4252,6 +4260,26 @@ async fn checkpoint_history_gaps_save_conflict_preserves_prior_generation() {
     assert!(!next.exists());
     assert_eq!(fs::read(conflict.join("index.json")).unwrap(), b"keep");
     assert_eq!(fs::read_dir(conflict).unwrap().count(), 1);
+
+    let partial = dir.join("partial");
+    *args.last_mut().unwrap() = partial.to_str().unwrap().into();
+    let config = Config::parse(args).unwrap();
+    let store = load_cache(&config).unwrap();
+    fs::write(dir.join("next.tmp"), b"occupied").unwrap();
+    let mut out = Vec::new();
+    let error = applecider_timeline::run(config, store, &mut out, async { Ok(()) })
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("history gaps written without index")
+    );
+    assert!(!String::from_utf8(out).unwrap().contains("stopped"));
+    assert!(!next.exists() && !partial.join("index.json").exists());
+    assert!(partial.join("99.json").is_file() && partial.join("100.json").is_file());
+    assert_eq!(fs::read(dir.join("next.tmp")).unwrap(), b"occupied");
+    case.no_contact();
     assert_eq!(fs::read(dir.join("state")).unwrap(), original);
 }
 
@@ -4448,4 +4476,39 @@ async fn checkpoint_history_gaps_survive_eviction_of_every_tied_note() {
             })
         );
     }
+}
+
+#[tokio::test]
+async fn checkpoint_history_gaps_ready_stop_reports_before_stopped_without_contact() {
+    let case = GapRestart::saved().await;
+    let config = Config::parse(case.restore.clone()).unwrap();
+    let store = load_cache(&config).unwrap();
+    let mut output = Vec::new();
+    applecider_timeline::run(config, store, &mut output, async { Ok(()) })
+        .await
+        .unwrap();
+    case.no_contact();
+    let rows: Vec<Value> = std::str::from_utf8(&output)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(
+        rows.iter()
+            .map(|v| v["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "snapshot",
+            "history-gap",
+            "history-gap",
+            "history-end",
+            "stopped"
+        ]
+    );
+    assert_eq!(rows[3]["end"], "restored");
+    assert_eq!(rows[3]["requests"], 0);
+    assert_eq!(
+        rows[3]["unresolved_repairs"],
+        json!([rows[1]["work"], rows[2]["work"]])
+    );
 }

@@ -360,6 +360,13 @@ struct Recovered {
     gaps: Option<gaps::Gaps>,
 }
 
+impl Recovered {
+    fn start(config: &Config, store: EventStore) -> Result<Self> {
+        let gaps = gaps::Gaps::start(config, store.revision())?;
+        Ok(Self { store, gaps })
+    }
+}
+
 async fn save_checkpoint(path: Option<PathBuf>, recovered: Recovered) -> Result<()> {
     if let Some(path) = path {
         tokio::task::spawn_blocking(move || -> Result<()> {
@@ -560,6 +567,7 @@ pub async fn run_with_commands(
 ) -> Result<()> {
     let checkpoint = config.checkpoint_out.clone();
     let mut writer = output::Sync(out);
+    let store = Recovered::start(&config, store)?;
     let store = run_inner(config, store, &mut writer, stop, close_secondary, async {
         Ok(())
     })
@@ -569,8 +577,11 @@ pub async fn run_with_commands(
 }
 
 async fn run_inner(
-    config: Config,
-    mut store: EventStore,
+    mut config: Config,
+    Recovered {
+        mut store,
+        mut gaps,
+    }: Recovered,
     out: &mut impl output::Output,
     stop: impl Future<Output = Result<()>>,
     mut close_secondary: tokio::sync::oneshot::Receiver<()>,
@@ -588,7 +599,6 @@ async fn run_inner(
     if config.manual_history && !interactive {
         return Err("manual history requires interactive terminal".into());
     }
-    let mut gaps = gaps::Gaps::start(&config, store.revision())?;
     let (mut history_controls, manual_receiver) = history::Controls::new(config.manual_history);
     let mut pending_secondary = None;
     let size = Capacity::new(50)?;
@@ -633,6 +643,11 @@ async fn run_inner(
             out,
             json!({"type":"secondary-snapshot","phase":"cache","ids":secondary_ids}),
         )?;
+    }
+    if let Some(state) = gaps.as_ref().filter(|g| g.restored) {
+        state.report(out, &config.relays[0])?;
+        // The original query identifies the records. It grants no traversal.
+        config.history = None;
     }
     let mut thread_commands = out.thread_commands();
     let mut pending_thread = None;

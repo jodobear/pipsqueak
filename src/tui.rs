@@ -1495,6 +1495,7 @@ async fn interact(
 /// Reuses the headless runtime's verified ingestion, driver ownership and shutdown.
 /// Frames coalesce; terminal writes never block the runtime. Exit drains for 200 ms.
 pub async fn run_tui(mut config: Config, store: EventStore) -> Result<()> {
+    let store = crate::Recovered::start(&config, store)?;
     let mut signals = Signals::open()?;
     let mut terminal = Terminal::open(&signals)?;
     let projection = Projection::default();
@@ -2206,6 +2207,7 @@ mod tests {
         let mut output = projection.clone();
         let (stop_tx, stop_rx) = oneshot::channel();
         let (_, close_rx) = oneshot::channel();
+        let store = crate::Recovered::start(&config, store).unwrap();
         let runtime = crate::run_inner(
             config,
             store,
@@ -3294,7 +3296,14 @@ mod tests {
         let (_, rx) = oneshot::channel();
         tokio::time::timeout(
             Duration::from_secs(1),
-            crate::run_inner(config, store, &mut output, stop, rx, std::future::pending()),
+            crate::run_inner(
+                config,
+                crate::Recovered { store, gaps: None },
+                &mut output,
+                stop,
+                rx,
+                std::future::pending(),
+            ),
         )
         .await
         .unwrap()
@@ -3397,6 +3406,7 @@ mod tests {
             }
         };
         let (_, rx) = oneshot::channel();
+        let store = crate::Recovered::start(&config, store).unwrap();
         let runtime = crate::run_inner(config, store, &mut output, stop, rx, async { Ok(()) });
         tokio::time::timeout(Duration::from_secs(3), async {
             let (result, ()) = tokio::join!(runtime, server);

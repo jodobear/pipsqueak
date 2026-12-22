@@ -54,6 +54,27 @@ impl Gaps {
         Ok(Some(gaps))
     }
 
+    pub fn report(&self, out: &mut impl crate::output::Output, relay: &str) -> Result<()> {
+        let mut work = Vec::new();
+        for &second in &self.seconds {
+            let pending = Filter {
+                since: Some(second),
+                until: Some(second),
+                ..self.query.clone()
+            };
+            let job = json!({"second":second,"primary_relay":relay,"resolved":false,
+                "repair_relay":null,"pending":pending,"status":"restored"});
+            crate::emit(out, json!({"type":"history-gap","work":job}))?;
+            work.push(job);
+        }
+        crate::emit(
+            out,
+            json!({"type":"history-end","relay":relay,"end":"restored",
+            "requests":0,"request_budget":0,"counters":{},"counters_complete":true,
+            "primary_pending":null,"unresolved_repairs":work,"complete":false}),
+        )
+    }
+
     fn index(&self, path: &Path, revision: u64) -> Result<Vec<u8>> {
         let meta = fs::symlink_metadata(path)?;
         if !meta.is_file() {
@@ -148,7 +169,7 @@ impl Gaps {
                     Ok(()) => "matching record present".to_owned(),
                     Err(reason) => format!("record not confirmed: {reason}"),
                 };
-                return Err(format!("second {second}: {e} ({state})").into());
+                return Err(record_error(second, e, &state).into());
             }
         }
         Ok(())
@@ -171,5 +192,28 @@ impl Gaps {
         )?
         .sync_all()?;
         Ok(())
+    }
+}
+
+fn record_error(second: u64, error: applecider::store::CheckpointError, state: &str) -> String {
+    let detail = match error {
+        applecider::store::CheckpointError::Published(e) => {
+            format!("gap record published but finalization failed: {e}")
+        }
+        e => e.to_string(),
+    };
+    format!("second {second}: {detail} ({state})")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn published_gap_record_does_not_imply_checkpoint_publication() {
+        let error =
+            applecider::store::CheckpointError::Published(std::io::Error::other("sync failed"));
+        assert_eq!(
+            super::record_error(99, error, "matching record present"),
+            "second 99: gap record published but finalization failed: sync failed (matching record present)"
+        );
     }
 }

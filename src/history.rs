@@ -102,34 +102,6 @@ pub(super) async fn run(
     let (tx, start, mut manual) = output;
     let started = start.await.is_ok();
     let filter = options.query;
-    if let Some(state) = gaps.as_ref().filter(|g| g.restored) {
-        let mut work = Vec::new();
-        for &second in &state.seconds {
-            let pending = Filter {
-                since: Some(second),
-                until: Some(second),
-                ..filter.clone()
-            };
-            let job = json!({"second":second,"primary_relay":urls[0],"resolved":false,
-                "repair_relay":null,"pending":pending,"status":"restored"});
-            if tx
-                .send(json!({"type":"history-gap","work":job}))
-                .await
-                .is_err()
-            {
-                return;
-            }
-            work.push(job);
-        }
-        let _ = tx
-            .send(
-                json!({"type":"history-end","relay":urls[0],"end":"restored",
-            "requests":0,"request_budget":0,"counters":{},"counters_complete":true,
-            "primary_pending":null,"unresolved_repairs":work,"complete":false}),
-            )
-            .await;
-        return;
-    }
     let size = Capacity::new(options.size).expect("validated history size");
     let mut primary = client.history(&relays[0], filter.clone(), size);
     let deadline = Instant::now() + options.deadline;

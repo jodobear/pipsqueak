@@ -426,6 +426,7 @@ pub async fn run_stdout(
             shared.stopping();
             result
         };
+        let store = crate::Recovered::start(&config, store)?;
         let store = crate::run_inner(
             config,
             store,
@@ -922,6 +923,44 @@ mod tests {
         let work = serde_json::json!({"second":100,"primary_relay":"ws://127.0.0.1:12345","repair_relay":null,"resolved":false,"pending":{"authors":["a".repeat(64)],"kinds":[1],"limit":1,"since":100,"until":100},"status":"unauthorized"});
         serde_json::json!({"type":"history-end","end":"budget","requests":32,"request_budget":32,"relay":"ws://127.0.0.1:12345","counters":{},"counters_complete":true,"primary_pending":null,"unresolved_repairs":vec![work;16],"complete":false})
     }
+    #[test]
+    fn restored_history_terminals_match_the_documented_end_values() {
+        let schema: Value =
+            serde_json::from_str(include_str!("../docs/output.schema.json")).unwrap();
+        for (count, kind) in [(1, "history-end"), (16, "history-end-parts")] {
+            let mut summary = large_history();
+            summary["end"] = "restored".into();
+            summary["requests"] = 0.into();
+            summary["request_budget"] = 0.into();
+            let work = summary["unresolved_repairs"].as_array_mut().unwrap();
+            work.truncate(count);
+            for (i, job) in work.iter_mut().enumerate() {
+                let i = 1_700_000_000 + i;
+                job["status"] = "restored".into();
+                job["second"] = i.into();
+                job["pending"]["since"] = i.into();
+                job["pending"]["until"] = i.into();
+            }
+            let rows = records(summary, BUFFER_BYTES).unwrap();
+            let end: Value = serde_json::from_slice(rows.last().unwrap()).unwrap();
+            assert_eq!(end["type"], kind);
+            assert_eq!(end["end"], "restored");
+            let rule = schema["oneOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|rule| rule["properties"]["type"]["const"] == kind)
+                .unwrap();
+            assert!(
+                rule["properties"]["end"]["enum"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&end["end"]),
+                "{kind}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn continuation_pressure_leaves_incomplete_group_without_terminal_or_stopped() {
         let (mut reader, file) = pipe();

@@ -622,6 +622,7 @@
         },
         "end": {
           "enum": [
+            "restored",
             "traversal-ended",
             "budget",
             "deadline",
@@ -735,6 +736,7 @@
         },
         "end": {
           "enum": [
+            "restored",
             "traversal-ended",
             "budget",
             "deadline",
