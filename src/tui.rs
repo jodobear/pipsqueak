@@ -75,6 +75,7 @@ struct View {
     #[cfg(test)]
     note_builds: std::cell::Cell<usize>,
     depths: Option<Vec<usize>>,
+    thread_notice: Option<crate::thread::Notice>,
     status: String,
     ended_sources: BTreeSet<String>,
     retry_exhausted: bool,
@@ -469,7 +470,7 @@ impl Output for Projection {
         let mut view = self.view.borrow_mut();
         let generation = match &update {
             crate::thread::Update::Page(g, _)
-            | crate::thread::Update::Nested(g, _, _)
+            | crate::thread::Update::Nested(g, _, _, _)
             | crate::thread::Update::Status(g, _) => *g,
         };
         if generation != view.thread_generation {
@@ -480,7 +481,8 @@ impl Output for Projection {
         };
         match update {
             crate::thread::Update::Page(_, page) => thread.timeline(&page),
-            crate::thread::Update::Nested(_, page, depths) => {
+            crate::thread::Update::Nested(_, page, depths, notice) => {
+                thread.thread_notice = notice;
                 thread.depths = Some(depths);
                 thread.timeline(&page);
             }
@@ -1079,6 +1081,21 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             view.pages.start + count,
             view.pages.total()
         ));
+    }
+    if let Some(notice) = view.thread_notice {
+        use crate::thread::Notice;
+        let (detail, brief) = match notice {
+            Notice::MissingParent => ("Missing parent in these results", "Missing parent"),
+            Notice::BoundedPage => ("Bounded page · parent unknown", "Bounded page"),
+            Notice::BoundedView => ("Bounded view · 50 notes", "Bounded view"),
+        };
+        let status = &mut lines[1].1;
+        if status.chars().count() + 3 + detail.chars().count() < columns {
+            status.push_str(" · ");
+            status.push_str(detail);
+        } else if let Some(id) = &view.selected {
+            *status = format!("{count} notes · {brief} · selected {}", &id[..12]);
+        }
     }
     let body_rows = rows.saturating_sub(footer + 2);
     if let Some(page) = &view.page {
@@ -3422,6 +3439,137 @@ mod tests {
         use super::*;
         use crate::thread::Update;
 
+        #[tokio::test(start_paused = true)]
+        async fn nested_view_distinguishes_missing_parent_from_bounded_page() {
+            use nostr::prelude::{EventBuilder, FinalizeEvent, Kind, Tag, Timestamp};
+
+            async fn snapshot(
+                output: &mut Projection,
+                selected: &VerifiedEvent,
+                notes: &[VerifiedEvent],
+                expected: usize,
+            ) -> String {
+                let mut store = EventStore::new();
+                for note in notes {
+                    store.insert(note.clone(), None, u64::MAX);
+                }
+                let generation = output.view.borrow().thread_generation;
+                let (client, owner) = applecider::sdk::WebSocketClient::open(
+                    store,
+                    Capacity::new(1).unwrap(),
+                    || 2_000_000_000,
+                );
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                // Drive the actual local snapshot without granting a relay.
+                let read = async {
+                    let worker = crate::thread::run(
+                        client,
+                        vec![],
+                        selected.clone(),
+                        generation,
+                        true,
+                        Duration::from_secs(1),
+                        tx,
+                    );
+                    tokio::select! {
+                        update = rx.recv() => update.unwrap(),
+                        () = worker => panic!("nested view ended before its first snapshot"),
+                    }
+                };
+                let (update, _) = tokio::time::timeout(Duration::from_secs(2), async {
+                    tokio::join!(read, owner)
+                })
+                .await
+                .unwrap();
+                output.thread_update(update).unwrap();
+                output
+                    .thread_update(Update::Status(generation, "Reply refresh ended".into()))
+                    .unwrap();
+                let text = String::from_utf8(frame(&output.view.borrow(), 120, 28)).unwrap();
+                let id = &selected.as_event().id[..12];
+                assert!(text.contains(&format!("nested replies · root {id}")));
+                assert!(text.contains(&format!("\x1b[2;1H{expected} notes ")));
+                assert!(text.contains(&format!("selected {id}")));
+                assert!(text.contains("Reply refresh ended"));
+                text.to_ascii_lowercase()
+            }
+
+            let root = verified(&fixtures().0["root"]);
+            let input: Value =
+                serde_json::from_str(include_str!("../dev/fixtures/nested.json")).unwrap();
+            let parent = verified(&input["direct"]);
+            let child = verified(&input["nested"]);
+            let signer = nostr::prelude::Keys::generate();
+            let mention = |i: u64| {
+                let event = EventBuilder::new(Kind::TextNote, "Mention only")
+                    .tag(Tag::parse(["e", &root.as_event().id, "", "mention"]).unwrap())
+                    .custom_created_at(Timestamp::from_secs(1_700_004_000 + i))
+                    .finalize(&signer)
+                    .unwrap();
+                verified(&serde_json::to_value(event).unwrap())
+            };
+            let mut output = Projection::default();
+            let mut keys = Keys::default();
+            output.timeline(&page(std::slice::from_ref(&root))).unwrap();
+            command(&mut keys, &output, b"n");
+
+            for unrelated in [verified(&input["broken"]), mention(0)] {
+                let text = snapshot(&mut output, &root, &[unrelated], 1).await;
+                assert!(!text.contains("missing"));
+            }
+
+            let descendant = |id: &str| {
+                let event = EventBuilder::new(Kind::TextNote, "Other branch")
+                    .tag(Tag::parse(["e", &root.as_event().id, "", "root"]).unwrap())
+                    .tag(Tag::parse(["e", id, "", "reply"]).unwrap())
+                    .tag(Tag::parse(["e", &parent.as_event().id, "", "mention"]).unwrap())
+                    .finalize(&signer)
+                    .unwrap();
+                verified(&serde_json::to_value(event).unwrap())
+            };
+            let invalid = verified(&input["broken"]);
+            let indirect = descendant(&invalid.as_event().id);
+            let text = snapshot(&mut output, &root, &[invalid, indirect.clone()], 1).await;
+            assert!(!text.contains("missing") && !text.contains("bounded"));
+
+            let mut replies = vec![child.clone(), verified(&input["deep"]), child.clone()];
+            let text = snapshot(&mut output, &root, &replies, 1).await;
+            assert!(!text.contains("second level"));
+            assert!(text.contains("missing parent in these results"));
+            let compact = String::from_utf8(frame(&output.view.borrow(), 56, 8)).unwrap();
+            assert!(compact.contains(&format!(
+                "Missing parent · selected {}",
+                &root.as_event().id[..12]
+            )));
+            assert!(!text.contains("bounded"));
+
+            replies.push(parent.clone());
+            let text = snapshot(&mut output, &root, &replies, 4).await;
+            assert!(text.contains("reply depth 3"));
+            assert!(text.contains("third level") && !text.contains("missing"));
+
+            let mut edge = vec![child.clone()];
+            edge.extend((0..48).map(mention));
+            let text = snapshot(&mut output, &root, &edge, 1).await;
+            assert!(text.contains("missing parent") && !text.contains("bounded"));
+
+            // The child and 49 newer mentions push the cached parent off this page.
+            let mut crowded = vec![parent.clone(), child.clone()];
+            crowded.extend((0..49).map(mention));
+            let text = snapshot(&mut output, &root, &crowded, 1).await;
+            assert!(text.contains("bounded page · parent unknown"));
+            assert!(!text.contains("missing"));
+
+            command(&mut keys, &output, b"b");
+            output
+                .timeline(&page(std::slice::from_ref(&parent)))
+                .unwrap();
+            command(&mut keys, &output, b"n");
+            let text = snapshot(&mut output, &parent, &[child, indirect], 2).await;
+            assert!(text.contains("reply depth 1"));
+            assert!(text.contains("second level") && !text.contains("missing"));
+        }
+
         #[test]
         fn nested_view_orders_verified_parents_and_keeps_stale_pages_out() {
             let (bundle, _) = fixtures();
@@ -3435,11 +3583,11 @@ mod tests {
                 store.insert(verified(&input[name]), None, u64::MAX);
             }
             let mut pending = store.timeline(&query, size);
-            assert_eq!(crate::thread::conversation(&root, &mut pending), [0, 1]);
+            assert_eq!(crate::thread::conversation(&root, &mut pending).0, [0, 1]);
             assert_eq!(pending.events[1].as_event().id, input["single"]["id"]);
             store.insert(verified(&input["direct"]), None, u64::MAX);
             let mut page = store.timeline(&query, size);
-            let depths = crate::thread::conversation(&root, &mut page);
+            let (depths, notice) = crate::thread::conversation(&root, &mut page);
             assert_eq!(depths, [0, 1, 1, 2, 3]);
             let ids = page
                 .events
@@ -3461,7 +3609,7 @@ mod tests {
             let mut keys = Keys::default();
             command(&mut keys, &projection, b"n");
             let generation = projection.view.borrow().thread_generation;
-            let callback = Update::Nested(generation, page, depths);
+            let callback = Update::Nested(generation, page, depths, notice);
             projection.thread_update(callback.clone()).unwrap();
             let screen = String::from_utf8(frame(&projection.view.borrow(), 120, 28)).unwrap();
             assert!(screen.contains("reply depth 3") && screen.contains("Third level"));
@@ -3498,7 +3646,7 @@ mod tests {
                 let query = crate::thread::filter(&selected.as_event().id);
                 let mut page = store.timeline(&query, Capacity::new(50).unwrap());
                 assert_eq!(page.events.len(), 2);
-                assert_eq!(crate::thread::conversation(&selected, &mut page), [0, 1]);
+                assert_eq!(crate::thread::conversation(&selected, &mut page).0, [0, 1]);
                 assert_eq!(page.events[1].as_event().id, child.as_event().id);
                 assert!(crate::thread::direct(&child, &selected));
                 assert!(!crate::thread::direct(&conflict, &selected));
@@ -3527,7 +3675,24 @@ mod tests {
                 &crate::thread::filter(&root.as_event().id),
                 Capacity::new(50).unwrap(),
             );
-            let depths = crate::thread::conversation(&root, &mut page);
+            let mut exact = page.clone();
+            exact.events.truncate(49);
+            assert_eq!(crate::thread::conversation(&root, &mut exact).1, None);
+            // The last visible sibling can itself have a child beyond the limit.
+            let parent = &exact.events.last().unwrap().as_event().id;
+            let reply = EventBuilder::new(Kind::TextNote, "Beyond the window")
+                .tag(Tag::parse(["e", &root.as_event().id, "", "root"]).unwrap())
+                .tag(Tag::parse(["e", parent, "", "reply"]).unwrap())
+                .finalize(&keys)
+                .unwrap();
+            let mut branch = page.clone();
+            branch.events[49] = verified(&serde_json::to_value(reply).unwrap());
+            assert_eq!(
+                crate::thread::conversation(&root, &mut branch).1,
+                Some(crate::thread::Notice::BoundedView)
+            );
+            let (depths, notice) = crate::thread::conversation(&root, &mut page);
+            assert_eq!(notice, Some(crate::thread::Notice::BoundedView));
             assert_eq!(depths.len(), 50);
             assert_eq!(depths[0], 0);
             assert_eq!(&depths[1..], &[1; 49]);

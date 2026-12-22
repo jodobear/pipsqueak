@@ -130,6 +130,13 @@ window and shows the root plus at most 49 replies. Missing parents hide their
 descendants. Ambiguous and unmarked ancestry stays out of both views. No
 additional lookups or permissions come from the thread.
 
+When you open a top-level note, `Missing parent` means a marked reply names
+a parent absent from these results. On a full page, `Bounded page` means
+the parent may fall outside the window. A mention of a selected reply
+alone cannot place a missing branch below it. `Bounded view` means the
+50 displayed notes leave out at least one connected reply. Refreshing the
+view updates these notices. Coverage can still be incomplete when no notice appears.
+
 History and explicit repair options also work with `--tui`. Paging runs alongside
 feed and reply views. Its persistent footer reports pending work, gaps and
 the final outcome. Coverage remains unknown.

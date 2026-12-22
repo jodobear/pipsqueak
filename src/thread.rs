@@ -24,14 +24,16 @@ pub(crate) enum Command {
 #[derive(Clone)]
 pub(crate) enum Update {
     Page(u64, Timeline),
-    Nested(u64, Timeline, Vec<usize>),
+    Nested(u64, Timeline, Vec<usize>, Option<Notice>),
     Status(u64, String),
 }
+
+const WINDOW: usize = 50;
 
 pub(crate) fn filter(root: &str) -> Filter {
     let mut filter = Filter {
         kinds: Some(vec![1]),
-        limit: Some(50),
+        limit: Some(WINDOW),
         ..Default::default()
     };
     filter.tags.insert("#e".into(), vec![root.into()]);
@@ -73,10 +75,20 @@ pub(crate) fn direct(event: &VerifiedEvent, selected: &VerifiedEvent) -> bool {
     original(selected).and_then(|root| parent_in_thread(event, id, root)) == Some(id.as_str())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Notice {
+    MissingParent,
+    BoundedPage,
+    BoundedView,
+}
+
 // Reachability from the selected root, not an e-tag match, determines visibility.
 // One bounded page, no extra lookups. Keep sibling order from the SDK and
 // visit parents first so a truncated page never strands a child.
-pub(crate) fn conversation(root: &VerifiedEvent, page: &mut Timeline) -> Vec<usize> {
+pub(crate) fn conversation(
+    root: &VerifiedEvent,
+    page: &mut Timeline,
+) -> (Vec<usize>, Option<Notice>) {
     let root_id = &root.as_event().id;
     let original = original(root);
     let mut children = std::collections::HashMap::<&str, Vec<&VerifiedEvent>>::new();
@@ -87,13 +99,34 @@ pub(crate) fn conversation(root: &VerifiedEvent, page: &mut Timeline) -> Vec<usi
             children.entry(parent).or_default().push(note);
         }
     }
+    // A mention of a selected reply cannot establish that an absent
+    // parent belongs below it. Only the original root scopes the whole tree.
+    let ids: std::collections::HashSet<_> = page
+        .events
+        .iter()
+        .map(|note| note.as_event().id.as_str())
+        .collect();
+    let missing = original == Some(root_id.as_str())
+        && children
+            .keys()
+            .any(|&parent| parent != root_id && !ids.contains(parent));
+    let mut notice = if !missing {
+        None
+    } else if page.events.len() == WINDOW {
+        Some(Notice::BoundedPage)
+    } else {
+        Some(Notice::MissingParent)
+    };
     let mut events = Vec::new();
     let mut depths = Vec::new();
     let mut stack = vec![(root, 0)];
     while let Some((note, depth)) = stack.pop() {
         events.push(note.clone());
         depths.push(depth);
-        if events.len() == 50 {
+        if events.len() == WINDOW {
+            if !stack.is_empty() || children.contains_key(note.as_event().id.as_str()) {
+                notice = Some(Notice::BoundedView);
+            }
             break;
         }
         if let Some(replies) = children.remove(note.as_event().id.as_str()) {
@@ -101,7 +134,7 @@ pub(crate) fn conversation(root: &VerifiedEvent, page: &mut Timeline) -> Vec<usi
         }
     }
     page.events = events;
-    depths
+    (depths, notice)
 }
 
 pub(crate) fn run<S: TypedRelaySocket>(
@@ -118,8 +151,10 @@ where
 {
     Box::pin(async move {
         let filter = filter(&root.as_event().id);
-        let mut snapshots =
-            client.observe(filter.clone(), Capacity::new(50).expect("positive bound"));
+        let mut snapshots = client.observe(
+            filter.clone(),
+            Capacity::new(WINDOW).expect("positive bound"),
+        );
         let mut requests = FuturesUnordered::new();
         for relay in relays {
             let client = client.clone();
@@ -131,13 +166,13 @@ where
                 page = snapshots.next() => {
                     match page {
                         Some(Ok(mut page)) if nested => {
-                            let depths = conversation(&root, &mut page);
-                            if tx.send(Update::Nested(generation, page, depths)).is_err() { break; }
+                            let (depths, notice) = conversation(&root, &mut page);
+                            if tx.send(Update::Nested(generation, page, depths, notice)).is_err() { break; }
                             Ok(())
                         }
                         Some(Ok(mut page)) => {
                             page.events.retain(|event| direct(event, &root));
-                            page.events.truncate(49);
+                            page.events.truncate(WINDOW - 1);
                             page.events.insert(0, root.clone());
                             if tx.send(Update::Page(generation, page)).is_err() { break; }
                             Ok(())
