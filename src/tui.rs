@@ -1030,10 +1030,12 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
         // Keep counts whole. Drop separators before dropping a field.
         let mut warning = parts.join(" · ");
         if interruption.is_none() && warning.chars().count() >= columns {
-            warning = parts.join(" ");
+            // Drop the paging hint before losing a gap count or a live outcome.
+            let compact = |parts: &[String]| parts.join(" ").replace(" · h next page", "");
+            warning = compact(&parts);
             while parts.len() > 1 && warning.chars().count() >= columns {
                 parts.pop();
-                warning = parts.join(" ");
+                warning = compact(&parts);
             }
         } else if !source.is_empty() {
             warning.push_str(" · last source ");
@@ -3777,6 +3779,35 @@ mod tests {
             assert!(text.contains(outcome), "default feed outcome lost: {text}");
         }
     }
+
+    #[test]
+    fn primary_retry_exhaustion_outweighs_the_history_hint() {
+        let notes = notes();
+        let mut output = Projection::default();
+        output.timeline(&page(&notes)).unwrap();
+        output.view.borrow_mut().manual_history = true;
+        output.view.borrow_mut().secondary_author = Some(notes[0].as_event().pubkey.clone());
+        output.secondary_timeline(0, &page(&notes)).unwrap();
+        output.view.borrow_mut().open_secondary();
+        output
+            .emit(json!({"type":"live-exhausted","relay":"ws://127.0.0.1:2"}))
+            .unwrap();
+        for _ in 0..10 {
+            output.emit(json!({"type":"history-gap"})).unwrap();
+        }
+        output.emit(json!({"type":"history-ready"})).unwrap();
+        let view = output.view.borrow();
+        let at = |cols| String::from_utf8(frame(&view, cols, 28)).unwrap();
+        let wide = at(120);
+        assert!(wide.contains("primary history ready · h next page · gaps 10 · budget exhausted"));
+        let compact = at(80);
+        assert!(
+            compact.contains("coverage unresolved primary history ready gaps 10 budget exhausted")
+        );
+        assert!(!compact.contains("secondary interrupted"));
+        assert!(at(56).contains("primary history ready gaps 10"));
+    }
+
     #[test]
     fn secondary_interruption_survives_wide_characters_in_the_primary_url() {
         let notes = notes();
