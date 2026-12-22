@@ -75,6 +75,7 @@ struct View {
     note_builds: std::cell::Cell<usize>,
     depths: Option<Vec<usize>>,
     status: String,
+    source_notice: Option<&'static str>,
     updates: usize,
     generation: u64,
     cached: bool,
@@ -505,6 +506,10 @@ impl Output for Projection {
         if kind != "snapshot" && kind != "secondary-snapshot" && kind != "stopped" {
             let mut view = self.view.borrow_mut();
             match kind {
+                // A profile can finish after its feed has disconnected.
+                "live-ended" => view.source_notice = Some("Source ended"),
+                "live-retry" => view.source_notice = None,
+                "live-exhausted" => view.source_notice = Some("Retry limit"),
                 "history-request" => view.history = "pending".into(),
                 "history-ready" => view.history = "ready · h next page".into(),
                 "history-gap" => {
@@ -531,14 +536,19 @@ impl Output for Projection {
                     256,
                 );
             }
+            let detail = match (value["end"].as_str(), value["detail"].as_str()) {
+                (Some("eose"), Some("Some(Eose)")) => "",
+                (_, detail) => detail.unwrap_or(""),
+            };
             let status = terminal_text(
-                &format!(
+                format!(
                     "{} {} {} {}",
                     kind,
                     value["end"].as_str().unwrap_or(""),
                     value["relay"].as_str().unwrap_or(""),
-                    value["detail"].as_str().unwrap_or("")
-                ),
+                    detail
+                )
+                .trim_end(),
                 256,
             );
             if kind.starts_with("secondary-")
@@ -1032,7 +1042,12 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
         if feed.editor.as_ref().is_some_and(Editor::active) {
             "Editing unsigned reply".into()
         } else if columns < 35 || rows < 7 {
-            "Small terminal · q quit".into()
+            let notice = view.source_notice.unwrap_or("Small screen");
+            if columns > notice.len() + " · q quit".chars().count() {
+                format!("{notice} · q quit")
+            } else {
+                notice.into()
+            }
         } else {
             format!("Status: {}", view.status)
         },
@@ -2344,6 +2359,33 @@ mod tests {
         }
         let text = String::from_utf8(frame(&view, 13, 1)).unwrap();
         assert!(text.starts_with("\x1b[H\x1b[2J\x1b[1;1H\x1b[1m! unresolved"));
+    }
+
+    #[test]
+    fn compact_status_keeps_source_failure_after_profile_completion() {
+        let mut output = Projection::default();
+        let idle = String::from_utf8(frame(&output.view.borrow(), 13, 8)).unwrap();
+        assert!(idle.contains("Small screen"));
+        output
+            .emit(json!({
+                "type": "live", "end": "eose", "detail": "Some(Eose)", "relay": "ws://127.0.0.1:1"
+            }))
+            .unwrap();
+        let wide = String::from_utf8(frame(&output.view.borrow(), 120, 8)).unwrap();
+        assert!(wide.contains("Status: live eose ws://127.0.0.1:1\x1b[0m"));
+        for (kind, hint) in [
+            ("live-ended", "Source ended"),
+            ("live-exhausted", "Retry limit"),
+        ] {
+            output
+                .emit(json!({"type":kind,"detail":"CLOSED blocked: denied"}))
+                .unwrap();
+            output
+                .emit(json!({"type":"profile","end":"eose","detail":"Some(Eose)"}))
+                .unwrap();
+            let narrow = String::from_utf8(frame(&output.view.borrow(), 13, 8)).unwrap();
+            assert!(narrow.contains(hint), "{narrow:?}");
+        }
     }
 
     #[test]
