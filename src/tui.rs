@@ -928,9 +928,10 @@ fn interrupted_warning(primary: &str, secondary: &str, width: usize) -> String {
             return both;
         }
         let brief = compact
+            .replace("traversal-ended", "ended")
             .replace("budget exhausted", "no retries")
             .replace(" h next page", "");
-        let both = format!("{brief} · 2nd ended");
+        let both = format!("{brief} 2nd ended");
         if both.width() <= width {
             return both;
         }
@@ -973,6 +974,10 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             "Applecider / verified feed".into()
         },
     )];
+    let interruption = feed
+        .secondary
+        .as_ref()
+        .filter(|child| !child.continuity.is_empty());
     let mut continuity = if feed.history.is_empty() && feed.history_gaps == 0 {
         if feed.secondary.is_some() && !feed.continuity.is_empty() {
             let detail = feed
@@ -1015,7 +1020,7 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
         }
         // Keep counts whole. Drop separators before dropping a field.
         let mut warning = parts.join(" · ");
-        if warning.chars().count() >= columns {
+        if interruption.is_none() && warning.chars().count() >= columns {
             warning = parts.join(" ");
             while parts.len() > 1 && warning.chars().count() >= columns {
                 parts.pop();
@@ -1027,9 +1032,7 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
         }
         warning
     };
-    if let Some(child) = &feed.secondary
-        && !child.continuity.is_empty()
-    {
+    if let Some(child) = interruption {
         continuity = interrupted_warning(&continuity, &child.continuity, columns.saturating_sub(1));
     }
     if view.pages.used || view.pages.total() > crate::pages::SIZE {
@@ -2779,7 +2782,10 @@ mod tests {
         let compact = String::from_utf8(frame(&projection.view.borrow(), 77, 28)).unwrap();
         assert!(compact.contains("reconnect used 1/1 · history interrupted · gaps 1"));
         projection.view.borrow_mut().history_gaps = 12;
-        for columns in [72, 73] {
+        let brief = "coverage unresolved reconnect used 1/1 history interrupted gaps 12";
+        let clipped = String::from_utf8(frame(&projection.view.borrow(), brief.len(), 28)).unwrap();
+        assert!(!clipped.contains("gaps 1"));
+        for columns in [brief.len() + 1, 72, 73] {
             let row = String::from_utf8(frame(&projection.view.borrow(), columns, 28)).unwrap();
             assert!(
                 row.contains("gaps 12"),
@@ -3799,6 +3805,47 @@ mod tests {
             output
                 .emit(json!({"type":"live-exhausted","relay":"ws://127.0.0.1:1"}))
                 .unwrap();
+        }
+
+        for (history, label) in [
+            ("traversal-ended", "ended"),
+            ("interrupted", "interrupted"),
+            ("budget", "budget"),
+            ("deadline", "deadline"),
+            ("pending", "pending"),
+            ("ready · h next page", "ready"),
+        ] {
+            for gaps in [0, 1000] {
+                {
+                    let mut view = output.view.borrow_mut();
+                    view.history = history.into();
+                    view.history_gaps = gaps;
+                }
+                for (event, retry) in [
+                    (
+                        json!({"type":"live-retry","attempt":3,"limit":3}),
+                        "retry 3/3",
+                    ),
+                    (json!({"type":"live-exhausted"}), "no retries"),
+                ] {
+                    output.emit(event).unwrap();
+                    let row = String::from_utf8(frame(&output.view.borrow(), 80, 28)).unwrap();
+                    assert!(
+                        row.contains(&format!("primary history {label}")),
+                        "{history} {gaps} {retry}"
+                    );
+                    assert!(row.contains(&format!("gaps {gaps}")));
+                    assert!(
+                        row.contains(retry)
+                            || (retry == "no retries" && row.contains("budget exhausted"))
+                    );
+                    assert!(
+                        row.contains("2nd ended")
+                            || row.contains("secondary ended")
+                            || row.contains("secondary interrupted")
+                    );
+                }
+            }
         }
     }
 }
