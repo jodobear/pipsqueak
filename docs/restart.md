@@ -53,6 +53,8 @@ and diagnostics separately. Opt-out runtime and output behavior remain unchanged
 Save failure exits nonzero and emits no successful `stopped`. A `checkpoint
 published but finalization failed` error means the destination may already exist;
 inspect it before choosing a new generation. Never blindly retry or overwrite.
+If the pipe also fails, stderr reports the pipe failure followed by the
+checkpoint error. The process still exits nonzero without `stopped`.
 Owner/transport failure before recovered-state delivery skips save. Later output
 failure does not undo a published generation. No promise of persistence after abrupt kill,
 machine sleep, host-grant suspension, power loss before successful save, or
