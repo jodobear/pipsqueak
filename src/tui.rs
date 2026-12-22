@@ -1,6 +1,9 @@
-//! Read-only terminal projection of the same verified SDK timeline and runtime.
+//! Verified timeline projection with optional local draft export.
+#[path = "editor.rs"]
+mod editor;
 use crate::{Config, Result, output::Output};
 use applecider::store::{EventStore, Timeline};
+use editor::Editor;
 use rustix::{
     fs::OFlags,
     termios::{self, OptionalActions, Termios},
@@ -52,6 +55,7 @@ struct ProfileLabel {
 
 #[derive(Default)]
 struct View {
+    editor: Option<Editor>,
     page: Option<Timeline>,
     selected: Option<String>,
     root_id: Option<String>,
@@ -61,6 +65,7 @@ struct View {
     pending_scroll: Vec<isize>,
     #[cfg(test)]
     note_builds: std::cell::Cell<usize>,
+    depths: Option<Vec<usize>>,
     status: String,
     updates: usize,
     generation: u64,
@@ -91,6 +96,9 @@ impl View {
         }
     }
     fn open_thread(&mut self) {
+        self.open_replies(false);
+    }
+    fn open_replies(&mut self, nested: bool) {
         if self.thread.is_some() {
             return;
         }
@@ -106,13 +114,20 @@ impl View {
         self.generation += 1;
         self.thread = Some(Box::new(View {
             root_id: Some(root.as_event().id.clone()),
-            status: "Loading direct replies…".into(),
+            depths: nested.then(Vec::new),
+            status: if nested {
+                "Loading nested replies…"
+            } else {
+                "Loading direct replies…"
+            }
+            .into(),
             ..Default::default()
         }));
         if let Some(tx) = &self.commands
             && let Err(error) = tx.try_send(crate::thread::Command::Open {
                 generation: self.thread_generation,
                 root,
+                nested,
             })
         {
             assert!(
@@ -218,6 +233,13 @@ impl View {
             self.generation += 1;
         }
     }
+    fn recheck_editor(&mut self) {
+        if let Some(mut editor) = self.editor.take() {
+            editor.recheck(self);
+            self.editor = Some(editor);
+        }
+    }
+
     fn timeline(&mut self, page: &Timeline) {
         if let Some(old) = &self.page {
             self.updates = self.updates.saturating_add(
@@ -242,6 +264,7 @@ impl View {
             self.note_layout.get_mut().take();
             self.selected = page.events.first().map(|e| e.as_event().id.clone());
         }
+        self.recheck_editor();
         self.generation += 1;
     }
 }
@@ -289,7 +312,9 @@ impl Output for Projection {
     fn thread_update(&mut self, update: crate::thread::Update) -> Result<()> {
         let mut view = self.view.borrow_mut();
         let generation = match &update {
-            crate::thread::Update::Page(g, _) | crate::thread::Update::Status(g, _) => *g,
+            crate::thread::Update::Page(g, _)
+            | crate::thread::Update::Nested(g, _, _)
+            | crate::thread::Update::Status(g, _) => *g,
         };
         if generation != view.thread_generation {
             return Ok(());
@@ -299,8 +324,13 @@ impl Output for Projection {
         };
         match update {
             crate::thread::Update::Page(_, page) => thread.timeline(&page),
+            crate::thread::Update::Nested(_, page, depths) => {
+                thread.depths = Some(depths);
+                thread.timeline(&page);
+            }
             crate::thread::Update::Status(_, status) => thread.status = terminal_text(&status, 256),
         }
+        view.recheck_editor();
         view.generation += 1;
         self.changed.notify_one();
         Ok(())
@@ -384,6 +414,7 @@ struct Terminal {
     input: AsyncFd<File>,
     output: AsyncFd<File>,
     original: Termios,
+    paste: bool,
     restore_output: bool,
     restore_attrs: bool,
 }
@@ -410,6 +441,7 @@ impl Terminal {
             input,
             output,
             original,
+            paste: false,
             restore_output: true,
             restore_attrs: true,
         };
@@ -418,10 +450,18 @@ impl Terminal {
         termios::tcsetattr(terminal.input.get_ref(), OptionalActions::Now, &raw)?;
         Ok(terminal)
     }
+    fn restore_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        if self.paste {
+            bytes.extend_from_slice(b"\x1b[?2004l");
+        }
+        bytes.extend_from_slice(RESTORE);
+        bytes
+    }
     async fn restore(&mut self) -> Result<()> {
         let output = tokio::time::timeout_at(
             Instant::now() + Duration::from_millis(200),
-            self.write(RESTORE),
+            self.write(&self.restore_bytes()),
         )
         .await;
         if matches!(&output, Ok(Ok(()))) {
@@ -460,7 +500,7 @@ impl Drop for Terminal {
     fn drop(&mut self) {
         // Best effort fallback for cancellation/panic. Normal exit checks both results.
         if self.restore_output {
-            let _ = self.output.get_ref().write(RESTORE);
+            let _ = self.output.get_ref().write(&self.restore_bytes());
         }
         if self.restore_attrs {
             let _ = termios::tcsetattr(self.input.get_ref(), OptionalActions::Now, &self.original);
@@ -582,7 +622,13 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
     let view = thread.unwrap_or(feed);
     let mut lines: Vec<(bool, String)> = vec![(
         false,
-        if thread.is_some() {
+        if view.depths.is_some() {
+            format!(
+                "Applecider / nested replies · root {} · Feed: {} new",
+                view.root_id.as_deref().map_or("unknown", |id| &id[..12]),
+                feed.updates
+            )
+        } else if thread.is_some() {
             format!(
                 "Applecider / direct replies · max depth 1 · root {} · Feed: {} new",
                 view.root_id.as_deref().map_or("unknown", |id| &id[..12]),
@@ -645,13 +691,14 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             let event = event.as_event();
             let selected = index == view.index();
             let reply = view.root_id.as_ref().is_some_and(|root| root != &event.id);
-            let role = view.root_id.as_ref().map_or("", |_| {
-                if reply {
-                    " · reply depth 1"
-                } else {
-                    " · root depth 0"
-                }
-            });
+            let role = if reply {
+                let depth = view.depths.as_ref().map_or(1, |depths| depths[index]);
+                format!(" · reply depth {depth}")
+            } else if view.root_id.is_some() {
+                " · root depth 0".into()
+            } else {
+                String::new()
+            };
             let profile = feed
                 .profile
                 .as_ref()
@@ -713,6 +760,14 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             lines.push((false, "No cached notes. Waiting for live feed…".into()));
         }
     }
+    if let Some((preview, _)) = feed
+        .editor
+        .as_ref()
+        .and_then(|e| e.lines(feed, (columns, rows)))
+    {
+        lines.truncate(2);
+        lines.extend(preview.into_iter().map(|s| (false, s)));
+    }
     lines.truncate(rows.saturating_sub(footer));
     while lines.len() < rows.saturating_sub(footer) {
         lines.push((false, String::new()));
@@ -729,7 +784,9 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
     }
     lines.push((
         false,
-        if columns < 35 || rows < 7 {
+        if feed.editor.as_ref().is_some_and(Editor::active) {
+            "Editing unsigned reply".into()
+        } else if columns < 35 || rows < 7 {
             "Small terminal · q quit".into()
         } else {
             format!("Status: {}", view.status)
@@ -737,8 +794,12 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
     ));
     lines.push((
         false,
-        if view.full_note {
+        if feed.editor.as_ref().is_some_and(Editor::active) {
+            "Esc cancel · Ctrl-C quit".into()
+        } else if view.full_note {
             "Full note · J/K scroll · v/b/Esc back · q quit".into()
+        } else if feed.editor.is_some() {
+            "c reply · j/k move · Enter replies · Esc feed · g newest · q quit · v full".into()
         } else {
             "j/k ↑/↓ move · Enter replies · Esc feed · g newest · q quit · v full".into()
         },
@@ -767,6 +828,11 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
 struct Keys(u8);
 impl Keys {
     fn escape(&mut self, view: &mut View) {
+        if view.editor.as_mut().is_some_and(Editor::escape) {
+            view.generation += 1;
+            self.0 = 0;
+            return;
+        }
         if self.0 == 1 {
             if !view.leave_active_note() {
                 view.close_thread();
@@ -789,6 +855,20 @@ impl Keys {
     }
     fn consume_batch(&mut self, bytes: &[u8], view: &mut View, columns: usize) -> bool {
         for &byte in bytes {
+            if !matches!(byte, 3 | 4)
+                && let Some(mut editor) = view.editor.take()
+            {
+                let was_active = editor.active();
+                let handled = editor.key(view, byte, self.0 == 0);
+                if handled || was_active != editor.active() {
+                    view.generation += 1;
+                }
+                view.editor = Some(editor);
+                if handled {
+                    self.0 = 0;
+                    continue;
+                }
+            }
             // Stop keys work even after incomplete/unknown escape sequences.
             if matches!(byte, b'q' | 3 | 4) {
                 view.pending_scroll.clear();
@@ -802,6 +882,10 @@ impl Keys {
             }
             if self.0 == 0 && matches!(byte, b'\r' | b'\n' | b't') {
                 view.open_thread();
+                continue;
+            }
+            if self.0 == 0 && byte == b'n' {
+                view.open_replies(true);
                 continue;
             }
             if self.0 == 0 && byte == b'b' {
@@ -880,7 +964,11 @@ async fn interact(
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut rendered = None;
     // Tag the concrete cache frame, never infer readiness from a prior draw.
-    let mut pending = Some((b"\x1b[?1049h\x1b[?25l\x1b[?7l".to_vec(), false));
+    let mut enter = b"\x1b[?1049h\x1b[?25l\x1b[?7l".to_vec();
+    if projection.view.borrow().editor.is_some() {
+        enter.extend_from_slice(b"\x1b[?2004h");
+    }
+    let mut pending = Some((enter, false));
     loop {
         {
             let write = async {
@@ -905,7 +993,23 @@ async fn interact(
                     biased;
                     n = terminal.read(&mut bytes[..available]), if read_first && available > 0 => {
                         let n = n?;
-                        if n == 0 || keys.consume_sized(&bytes[..n], &mut projection.view.borrow_mut(), terminal.size()?.0) { return Ok(()); }
+                        if n == 0 { return Ok(()); }
+                        let size = terminal.size()?;
+                        // Confirm only after the exact review frame drained.
+                        // A resize or coalesced input needs another confirmation.
+                        if bytes[..n] == [25] && pending.is_none() {
+                            let mut view = projection.view.borrow_mut();
+                            if rendered == Some((size, view.generation))
+                                && let Some(mut editor) = view.editor.take()
+                            {
+                                let approved = editor.approve(&view, size);
+                                view.editor = Some(editor);
+                                if approved { return Ok(()); }
+                            }
+                        }
+                        if keys.consume_sized(&bytes[..n], &mut projection.view.borrow_mut(), size.0) {
+                            return Ok(());
+                        }
                         read_last = true;
                         tokio::task::yield_now().await;
                     }
@@ -957,10 +1061,12 @@ async fn interact(
 /// Open a raw alternate-screen feed. Cache must already have passed `load_cache`.
 /// Reuses the headless runtime's verified ingestion, driver ownership and shutdown.
 /// Frames coalesce; terminal writes never block the runtime. Exit drains for 200 ms.
-pub async fn run_tui(config: Config, store: EventStore) -> Result<()> {
+pub async fn run_tui(mut config: Config, store: EventStore) -> Result<()> {
     let mut signals = Signals::open()?;
     let mut terminal = Terminal::open(&signals)?;
     let projection = Projection::default();
+    terminal.paste = config.draft.is_some();
+    projection.view.borrow_mut().editor = config.draft.take().map(Editor::new);
     let (commands_tx, commands_rx) = tokio::sync::mpsc::channel(256);
     projection.view.borrow_mut().commands = Some(commands_tx);
     *projection.commands.borrow_mut() = Some(commands_rx);
@@ -994,7 +1100,11 @@ pub async fn run_tui(config: Config, store: EventStore) -> Result<()> {
     let restored = terminal.restore().await;
     let store = runtime?;
     restored?;
-    crate::save_checkpoint(checkpoint, store).await
+    crate::save_checkpoint(checkpoint, store).await?;
+    if let Some(editor) = projection.view.borrow_mut().editor.take() {
+        editor.finish()?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1034,6 +1144,184 @@ mod tests {
             })
             .collect()
     }
+
+    const AUTHOR: &str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+
+    fn draft_editor() -> Editor {
+        Editor::new(crate::compose::Options::test_only(AUTHOR))
+    }
+
+    #[test]
+    fn editing_keys_preserve_text_selection_and_relay_demand() {
+        let events = notes();
+        let (tx, mut requests) = tokio::sync::mpsc::channel(16);
+        let mut view = View {
+            cached: true,
+            editor: Some(draft_editor()),
+            commands: Some(tx),
+            ..Default::default()
+        };
+        view.timeline(&page(&events));
+        let selected = view.selected.clone();
+        let mut keys = Keys::default();
+        keys.consume(b"cfirst", &mut view);
+        for key in [
+            &b"\x1b[D"[..],
+            b"\x1b[3~",
+            b"\x1bOB",
+            b"\x1b[1;5C",
+            b"\x1b[2~",
+            b"\x1b[20~",
+        ] {
+            for byte in key {
+                assert!(!keys.consume(&[*byte], &mut view));
+            }
+            let text = String::from_utf8(frame(&view, 120, 28)).unwrap();
+            assert!(
+                text.contains("Compose reply") && text.contains("first"),
+                "lost draft for {key:?}"
+            );
+        }
+        keys.consume(b" next\r", &mut view);
+        let text = String::from_utf8(frame(&view, 120, 28)).unwrap();
+        assert!(text.contains("\"first next\"") && text.contains("Ctrl-Y save"));
+        assert_eq!(view.selected, selected);
+        assert!(view.thread.is_none());
+        assert!(matches!(
+            requests.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn timed_escape_cannot_turn_split_paste_into_draft_approval() {
+        let events = notes();
+        for prefix in 1..6 {
+            let mut view = View {
+                cached: true,
+                editor: Some(draft_editor()),
+                ..Default::default()
+            };
+            view.timeline(&page(&events));
+            let mut keys = Keys::default();
+            let opener = b"\x1b[200~";
+            keys.consume(b"c", &mut view);
+            keys.consume(&opener[..prefix], &mut view);
+            keys.escape(&mut view);
+            keys.consume(&opener[prefix..], &mut view);
+            keys.consume(b"cpasted text\r", &mut view);
+            let display = String::from_utf8(frame(&view, 120, 28)).unwrap();
+            let mut editor = view.editor.take().unwrap();
+            assert!(
+                !editor.approve(&view, (120, 28)),
+                "split after {prefix} bytes"
+            );
+            assert!(!display.contains("pasted text"));
+            view.editor = Some(editor);
+            keys.consume(b"\x19\x1b[201~", &mut view);
+            keys.consume(b"\x07cintentional\r", &mut view);
+            let display = String::from_utf8(frame(&view, 120, 28)).unwrap();
+            assert!(display.contains("intentional") && display.contains("Ctrl-Y save"));
+            assert!(view.editor.take().unwrap().approve(&view, (120, 28)));
+        }
+    }
+
+    #[test]
+    fn draft_review_binds_selection_content_and_escape() {
+        let events = notes();
+        let mut view = View {
+            cached: true,
+            editor: Some(draft_editor()),
+            ..Default::default()
+        };
+        view.timeline(&page(&events));
+        let mut keys = Keys::default();
+        let sized = (120, 28);
+        for bad in [
+            vec![],
+            vec![b'a'; 257],
+            vec![0xff],
+            "a\u{202e}b".as_bytes().to_vec(),
+        ] {
+            keys.consume(b"c", &mut view);
+            keys.consume(&bad, &mut view);
+            keys.consume(b"\r", &mut view);
+            let mut editor = view.editor.take().unwrap();
+            assert!(!editor.approve(&view, sized));
+            view.editor = Some(editor);
+            keys.consume(b"\x07", &mut view);
+        }
+        keys.consume(b"cwith spaces  \r", &mut view);
+        let screen = String::from_utf8(frame(&view, 120, 28)).unwrap();
+        assert!(screen.contains("\"with spaces  \""));
+        keys.consume(b"\x1b\x19", &mut view);
+        assert!(!view.editor.as_ref().unwrap().active());
+        assert!(keys.consume(b"ctext\r\x1bq", &mut view));
+        assert!(!view.editor.as_ref().unwrap().active());
+        keys.consume(b"c", &mut view);
+        keys.consume(&[b'a'; 256], &mut view);
+        keys.consume(b"\r", &mut view);
+        assert!(
+            String::from_utf8(frame(&view, 120, 28))
+                .unwrap()
+                .contains("Ctrl-Y save")
+        );
+        view.timeline(&page(&[]));
+        view.timeline(&page(&events));
+        let mut editor = view.editor.take().unwrap();
+        assert!(!editor.approve(&view, sized));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn draft_approval_waits_for_a_complete_current_review_frame() {
+        for stop in [vec![], vec![3], vec![4]] {
+            let mut projection = Projection::default();
+            projection.view.borrow_mut().editor = Some(draft_editor());
+            projection.timeline(&page(&notes())).unwrap();
+            let (frames, mut emitted) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let terminal = ScriptedTerminal {
+                frames,
+                writes: tokio::sync::Semaphore::new(2),
+                input: tokio::sync::Mutex::new(rx),
+                size: (120, 28).into(),
+            };
+            let mut signals = Signals::open().unwrap();
+            let ui = interact(&terminal, &projection, &mut signals);
+            tokio::pin!(ui);
+            for _ in 0..4 {
+                assert!(futures::poll!(ui.as_mut()).is_pending());
+            }
+            assert!(projection.view.borrow().cached);
+            tx.send(b"cReview me\r".to_vec()).unwrap();
+            // Input updates coalesce until the next paint tick. Advance the
+            // paused clock by driving both the UI and its actual frame observer.
+            let review = async {
+                while let Some(bytes) = emitted.recv().await {
+                    if String::from_utf8(bytes).unwrap().contains("Ctrl-Y save") {
+                        return;
+                    }
+                }
+                panic!("frame observer closed");
+            };
+            tokio::select! {
+                result=&mut ui=>panic!("premature UI exit {result:?}"),
+                result=tokio::time::timeout(Duration::from_secs(1),review)=>result.expect("review frame never started"),
+            }
+            tx.send(vec![25]).unwrap();
+            for _ in 0..4 {
+                assert!(futures::poll!(ui.as_mut()).is_pending());
+            }
+            assert!(projection.view.borrow().editor.as_ref().unwrap().active());
+            tx.send(stop).unwrap();
+            tokio::time::timeout(Duration::from_secs(1), ui)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(projection.view.borrow().editor.as_ref().unwrap().active());
+        }
+    }
+
     struct ScriptedTerminal {
         frames: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
         writes: tokio::sync::Semaphore,
@@ -1594,6 +1882,7 @@ mod tests {
             output: output.map_err(|e| e.into_parts().1).unwrap(),
             original: original.clone(),
             restore_attrs: true,
+            paste: false,
             restore_output: true,
         };
         {
@@ -2340,6 +2629,132 @@ mod tests {
         .await
         .unwrap();
         std::fs::remove_file(cache).unwrap();
+    }
+
+    mod nested {
+        use super::super::thread_tests::{assert_closed_inert, command, fixtures, verified};
+        use super::*;
+        use crate::thread::Update;
+
+        #[test]
+        fn nested_view_orders_verified_parents_and_keeps_stale_pages_out() {
+            let (bundle, _) = fixtures();
+            let root = verified(&bundle["root"]);
+            let input: Value =
+                serde_json::from_str(include_str!("../dev/fixtures/nested.json")).unwrap();
+            let mut store = EventStore::new();
+            let size = Capacity::new(50).unwrap();
+            let query = crate::thread::filter(&root.as_event().id);
+            for name in ["nested", "deep", "broken", "unrelated", "cross", "single"] {
+                store.insert(verified(&input[name]), None, u64::MAX);
+            }
+            let mut pending = store.timeline(&query, size);
+            assert_eq!(crate::thread::conversation(&root, &mut pending), [0, 1]);
+            assert_eq!(pending.events[1].as_event().id, input["single"]["id"]);
+            store.insert(verified(&input["direct"]), None, u64::MAX);
+            let mut page = store.timeline(&query, size);
+            let depths = crate::thread::conversation(&root, &mut page);
+            assert_eq!(depths, [0, 1, 1, 2, 3]);
+            let ids = page
+                .events
+                .iter()
+                .map(|e| e.as_event().id.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                json!(ids),
+                json!([
+                    root.as_event().id,
+                    input["single"]["id"],
+                    input["direct"]["id"],
+                    input["nested"]["id"],
+                    input["deep"]["id"]
+                ])
+            );
+            let mut projection = Projection::default();
+            projection.timeline(&pending).unwrap();
+            let mut keys = Keys::default();
+            command(&mut keys, &projection, b"n");
+            let generation = projection.view.borrow().thread_generation;
+            let callback = Update::Nested(generation, page, depths);
+            projection.thread_update(callback.clone()).unwrap();
+            let screen = String::from_utf8(frame(&projection.view.borrow(), 120, 28)).unwrap();
+            assert!(screen.contains("reply depth 3") && screen.contains("Third level"));
+            command(&mut keys, &projection, b"jjjjv");
+            let full = String::from_utf8(frame(&projection.view.borrow(), 120, 28)).unwrap();
+            assert!(full.contains("reply depth 3") && full.contains("Third level"));
+            command(&mut keys, &projection, b"b");
+            assert!(projection.view.borrow().thread.is_some());
+            command(&mut keys, &projection, b"b");
+            assert_closed_inert(&mut projection, &callback, "nested after close");
+            command(&mut keys, &projection, b"n");
+            assert_closed_inert(&mut projection, &callback, "nested after reopen");
+        }
+
+        #[test]
+        fn selected_reply_keeps_its_original_root_in_both_views() {
+            let (bundle, _) = fixtures();
+            let top = verified(&bundle["root"]);
+            let input: Value =
+                serde_json::from_str(include_str!("../dev/fixtures/nested.json")).unwrap();
+            let conflicts: Value =
+                serde_json::from_str(include_str!("../dev/fixtures/nested-conflict.json")).unwrap();
+            let mut store = EventStore::new();
+            for (index, (selected, child)) in [
+                (top, verified(&input["direct"])),
+                (verified(&input["direct"]), verified(&input["nested"])),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let conflict = verified(&conflicts[index]);
+                store.insert(conflict.clone(), None, u64::MAX);
+                store.insert(child.clone(), None, u64::MAX);
+                let query = crate::thread::filter(&selected.as_event().id);
+                let mut page = store.timeline(&query, Capacity::new(50).unwrap());
+                assert_eq!(page.events.len(), 2);
+                assert_eq!(crate::thread::conversation(&selected, &mut page), [0, 1]);
+                assert_eq!(page.events[1].as_event().id, child.as_event().id);
+                assert!(crate::thread::direct(&child, &selected));
+                assert!(!crate::thread::direct(&conflict, &selected));
+            }
+        }
+
+        #[test]
+        fn nested_window_keeps_selected_root_and_newest_49_siblings() {
+            use nostr::prelude::{EventBuilder, FinalizeEvent, Kind, Tag, Timestamp};
+            let root = verified(&fixtures().0["root"]);
+            let keys = nostr::prelude::Keys::generate();
+            let mut store = EventStore::new();
+            for i in 1..=51 {
+                let event = EventBuilder::new(Kind::TextNote, format!("Reply {i}"))
+                    .tag(Tag::parse(["e", &root.as_event().id, "", "reply"]).unwrap())
+                    .custom_created_at(Timestamp::from_secs(i))
+                    .finalize(&keys)
+                    .unwrap();
+                store.insert(
+                    verified(&serde_json::to_value(event).unwrap()),
+                    None,
+                    u64::MAX,
+                );
+            }
+            let mut page = store.timeline(
+                &crate::thread::filter(&root.as_event().id),
+                Capacity::new(50).unwrap(),
+            );
+            let depths = crate::thread::conversation(&root, &mut page);
+            assert_eq!(depths.len(), 50);
+            assert_eq!(depths[0], 0);
+            assert_eq!(&depths[1..], &[1; 49]);
+            assert_eq!(page.events[0].as_event().id, root.as_event().id);
+            assert_eq!(
+                page.events
+                    .iter()
+                    .skip(1)
+                    .map(|e| e.as_event().created_at)
+                    .collect::<Vec<_>>(),
+                (3..=51).rev().collect::<Vec<_>>()
+            );
+        }
     }
 }
 

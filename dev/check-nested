@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Exercise a bounded marked conversation at a real terminal."""
+import argparse
+import asyncio
+import hashlib
+import json
+from pathlib import Path
+
+import thread_acceptance as ta
+from terminal_vt import require
+
+
+async def trial(command, out):
+    b = ta.load_bundle()
+    path = Path(__file__).resolve().parent / 'fixtures' / 'nested.json'
+    require(hashlib.sha256(path.read_bytes()).hexdigest() == 'bd65e6b6a9afc0fb31afa73f9926c323dcb34bcdf4ef75379ee748ec59a2c9d2', 'unexpected nested fixtures')
+    notes = json.loads(path.read_bytes())
+    root = b['root']['id']
+    cache = out / 'cache.jsonl'
+    cache.write_text(json.dumps(b['root']) + '\n')
+    async with ta.ThreadCase(command, out / 'pty', cache, b) as case:
+        await case.ready([b['root']['content']])
+        peer = case.relay
+        text = case.tty.screen.text
+        case.forbidden += tuple(notes[key]['content'] for key in ('cross', 'broken', 'unrelated'))
+        require(len(peer.requests)==2, 'thread before selection')
+        case.tty.send(b'n')
+        await case.wait(lambda: peer.by_role(root) and 'nested replies' in text(), 'nested view')
+        old = peer.by_role(root)[1]
+        invalid = dict(notes['late'], content=ta.INVALID)
+        await peer.deliver(root, 'EVENT', invalid)
+        for key in ('deep', 'nested', 'unrelated', 'cross', 'broken', 'single'):
+            await peer.deliver(root, 'EVENT', notes[key])
+        await case.wait(lambda: 'Only root marker' in text(), 'single root arrived')
+        require(b'Third level' not in case.tty.raw and b'Second level' not in case.tty.raw, 'unresolved parent')
+        await peer.deliver(root, 'EVENT', notes['direct'])
+        await case.wait(lambda: 'Third level' in text() and 'reply depth 3' in text(), 'resolved chain')
+        screen = text()
+        require(screen.index('First response') < screen.index('Second level') < screen.index('Third level'),
+                'parent order')
+        require('reply depth 2' in screen, 'missing middle depth')
+        (out / 'nested.txt').write_text(screen)
+        await peer.deliver(root, 'EOSE')
+        await case.wait(lambda: old in peer.closes, 'finite CLOSE')
+        await peer.deliver(root, 'EVENT', notes['late'])
+        await peer.deliver('feed', 'EVENT', b['unrelated'])
+        await case.wait(lambda: ta.primary_new(text()) == 1, 'primary progress')
+        require(b'After reopening' not in case.tty.raw, 'stale reply')
+        case.tty.send(b'b')
+        await case.wait(lambda: 'verified feed' in text(), 'feed return')
+        require(not any(e['content'] in text() for e in notes.values()), 'reply in author feed')
+        case.tty.send(b't')
+        await case.wait(lambda: peer.by_role(root)[1] != old and 'Only root marker' in text(), 'direct view')
+        middle = peer.by_role(root)[1]
+        require('First response' in text() and 'Second level' not in text(), 'direct scope')
+        case.tty.send(b'b')
+        await case.wait(lambda: middle in peer.closes and 'verified feed' in text(), 'direct CLOSE')
+        case.tty.send(b'n')
+        await case.wait(lambda: peer.by_role(root)[1] != middle and 'Third level' in text(), 'new request')
+        require(b'After reopening' not in case.tty.raw, 'stale reply entered cache')
+        await peer.deliver(root, 'EVENT', notes['late'])
+        await case.wait(lambda: 'After reopening' in text(), 'fresh reply')
+        hinted = b['thread']['events']['cross']
+        await peer.deliver(root, 'EVENT', hinted)
+        await case.wait(lambda: hinted['content'] in text(), 'reply with a denied hint')
+        case.tty.send(b'b')
+        await case.wait(lambda: peer.by_role(root)[1] in peer.closes, 'nested CLOSE')
+        case.primary_open()
+        await peer.deliver('feed', 'EVENT', b['after'])
+        await case.wait(lambda: b['after']['content'] in text(), 'fresh feed after nested close')
+        await case.finish()
+    require(not peer.errors and peer.contacts == 1 and not peer.active, 'relay did not retire cleanly')
+    require(not case.sentinel.contacts and not case.sentinel.active, 'hint contact')
+    expected = [{'authors': [b['author']], 'kinds': [kind], 'limit': limit}
+                for kind, limit in ((0, 1), (1, 50))]
+    expected += [{'#e': [root], 'kinds': [1], 'limit': 50}] * 3
+    actual = [msg[2] for _, msg in peer.requests]
+    canonical = lambda items: sorted(json.dumps(item, sort_keys=True) for item in items)
+    require(canonical(expected) == canonical(actual), 'wrong filters')
+    require(sorted(peer.closes) == sorted(msg[1] for _, msg in peer.requests), 'incomplete CLOSE')
+    require(not any(x.encode() in case.tty.raw for x in case.forbidden), 'late invalid reply')
+    print(json.dumps([{'case': 'nested-replies', 'passed': True}]))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('command', nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    require(len(args.command) > 1 and args.command[0] == '--', 'expected -- BINARY')
+    args.out.mkdir()
+    asyncio.run(trial(args.command[1:], args.out))

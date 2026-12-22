@@ -1,4 +1,5 @@
 //! Headless feed runtime. The SDK owns verification, ordering, and network reads.
+mod compose;
 mod output;
 mod thread;
 mod tui;
@@ -39,6 +40,7 @@ const STORE_EVENTS: usize = 65_536;
 #[derive(Debug)]
 pub struct Config {
     tui: bool,
+    draft: Option<compose::Options>,
     cache: Option<PathBuf>,
     checkpoint_in: Option<PathBuf>,
     checkpoint_out: Option<PathBuf>,
@@ -54,6 +56,7 @@ impl Config {
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self> {
         let mut args = args.into_iter();
         let mut tui = false;
+        let (mut draft_author, mut draft_out) = (None, None);
         let (mut cache, mut author, mut timeout) = (None, None, None);
         let (mut secondary, mut reconnect_attempts) = (None, None);
         let (mut checkpoint_in, mut checkpoint_out) = (None, None);
@@ -72,6 +75,8 @@ impl Config {
                 .next()
                 .ok_or_else(|| format!("missing value for {flag}"))?;
             match flag.as_str() {
+                "--draft-author" if draft_author.is_none() => draft_author = Some(value),
+                "--draft-out" if draft_out.is_none() => draft_out = Some(PathBuf::from(value)),
                 "--cache" if cache.is_none() => cache = Some(PathBuf::from(value)),
                 "--checkpoint-in" if checkpoint_in.is_none() => {
                     checkpoint_in = Some(PathBuf::from(value))
@@ -136,8 +141,13 @@ impl Config {
         if cache.is_some() == checkpoint_in.is_some() {
             return Err("exactly one of --cache or --checkpoint-in required".into());
         }
+        let draft = compose::Options::parse(tui, draft_author, draft_out)?;
+        if let (Some(draft), Some(checkpoint)) = (&draft, &checkpoint_out) {
+            draft.check_destination(checkpoint)?;
+        }
         Ok(Self {
             tui,
+            draft,
             secondary,
             reconnect_attempts: reconnect_attempts.unwrap_or(0),
             history,
@@ -242,6 +252,28 @@ async fn save_checkpoint(path: Option<PathBuf>, store: EventStore) -> Result<()>
     Ok(())
 }
 
+fn fresh_file(path: &std::path::Path, purpose: &str) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let last = path
+        .as_os_str()
+        .as_bytes()
+        .rsplit(|b| *b == b'/')
+        .next()
+        .unwrap_or_default();
+    if matches!(last, b"" | b"." | b"..") {
+        return Err(
+            format!("{purpose} output needs a fresh filename, not a directory spelling").into(),
+        );
+    }
+    private_checkpoint_parent(path)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => return Err(format!("{purpose} output must be a fresh path").into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
 /// Load verified JSONL or a bounded trusted checkpoint before starting either driver.
 /// Also validates checkpoint destinations. With checkpoint options, callers must
 /// use `Config::parse`, then `load_cache(&config)`, then a `run*` entry point.
@@ -249,24 +281,7 @@ async fn save_checkpoint(path: Option<PathBuf>, store: EventStore) -> Result<()>
 /// for checkpoint configurations. Save rechecks the private parent as well.
 pub fn load_cache(config: &Config) -> Result<EventStore> {
     if let Some(path) = &config.checkpoint_out {
-        use std::os::unix::ffi::OsStrExt;
-        let last = path
-            .as_os_str()
-            .as_bytes()
-            .rsplit(|b| *b == b'/')
-            .next()
-            .unwrap_or_default();
-        if matches!(last, b"" | b"." | b"..") {
-            return Err(
-                "checkpoint output needs a fresh filename, not a directory spelling".into(),
-            );
-        }
-        private_checkpoint_parent(path)?;
-        match std::fs::symlink_metadata(path) {
-            Ok(_) => return Err("checkpoint output must be a fresh path".into()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+        fresh_file(path, "checkpoint")?;
     }
     if let Some(path) = &config.checkpoint_in {
         private_checkpoint_parent(path)?;

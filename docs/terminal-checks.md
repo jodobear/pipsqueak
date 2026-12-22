@@ -326,3 +326,22 @@ feed and child scroll work drained before standalone Escape. Empty hidden views
 must not reflow. Tiny-frame tests inspect actual feed and reply output at 2–6
 columns, including a visible `?` at width 2 for a wide glyph. Existing one-row
 warning priority remains mandatory.
+
+## Nested conversations
+
+Run `python3 -B dev/check-nested --out NEW_DIRECTORY -- BINARY` and repeat
+with `python3 -O -B` and a fresh directory. Signed fixtures cover replies
+before parents, conflicting branches, the direct view, an old request after
+EOSE and a new request on reopen. The terminal must show a depth-three chain
+and fresh primary progress. The peer checks the exact five filters and CLOSEs.
+
+## Unsigned replies
+
+Run `python3 -B dev/check-compose --out NEW_DIRECTORY BINARY` and repeat
+with `python3 -O -B` using another new directory. Check the review against
+the exported fields, mode and wall clock. The suite covers direct, nested
+and full-note selections, late file conflicts, interrupted input, narrow
+review, timed Escape inside a paste opener, ignored editing keys and return
+to normal typing.
+It checks the entire terminal capture for pasted text, mode restoration,
+request retirement and denied hint contacts.
