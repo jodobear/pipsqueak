@@ -1,7 +1,7 @@
 use super::{ReadMode, Result, report};
 use applecider::{
     Filter,
-    relay::{Nip01Codec, PooledRelay},
+    relay::{Nip01Codec, PooledRelay, RelayIdentity},
     sdk::{PageProgress, WebSocketClient},
     streams::Capacity,
     transport::ManagedSocket,
@@ -77,23 +77,25 @@ impl Options {
             .remove("--repair-relay")
             .map(|url| -> Result<usize> {
                 let canonical = mode.canonical(&url)?;
-                relays
+                let target = relays
                     .iter()
                     .enumerate()
                     .skip(1)
                     .find(|(_, r)| mode.canonical(r).is_ok_and(|r| r == canonical))
                     .map(|(i, _)| i)
-                    .ok_or_else(|| {
-                        "repair relay must equal a distinct configured non-primary relay".into()
-                    })
+                    .ok_or("repair relay must equal a distinct configured non-primary relay")?;
+                // URL parsing and the SDK normalize path segments differently.
+                let approved = RelayIdentity::try_new(&url)?;
+                if approved != RelayIdentity::try_new(&relays[target])?
+                    || approved == RelayIdentity::try_new(&relays[0])?
+                {
+                    return Err("repair relay must match a distinct configured SDK route".into());
+                }
+                Ok(target)
             })
             .transpose()?;
         let selected = if let Some((second, cap)) = selection {
             let target = repair.ok_or("--repair-gap requires --repair-relay")?;
-            let identity = applecider::relay::RelayIdentity::try_new(&relays[target])?;
-            if identity == applecider::relay::RelayIdentity::try_new(&relays[0])? {
-                return Err("repair relay aliases the primary".into());
-            }
             Some((second, cap, target))
         } else {
             None

@@ -1505,6 +1505,13 @@ fn history_cli_rejects_partial_scope_and_unauthorized_repair() {
         input.drain(i..i + 2);
         assert!(Config::parse(input).is_err());
     }
+    // URL parsing collapses the final dot. The SDK keeps the two routes distinct.
+    let route = format!("{}/feed/.", urls[1]);
+    let mut path = history_args(&cache, &[urls[0].clone(), route.clone()], AUTHOR, 4, 1000);
+    path.extend(["--repair-relay".into(), route]);
+    assert!(Config::parse(path.clone()).is_ok());
+    *path.last_mut().unwrap() = format!("{}/feed/", urls[1]);
+    assert!(Config::parse(path).is_err());
     for repair in [
         "ws://127.0.0.1:1/",
         "ws://127.0.0.1:3",
@@ -4030,6 +4037,7 @@ impl GapRestart {
             finite(timeout(Duration::from_secs(3), r).await.unwrap().unwrap()),
             [(100, 100), (99, 99)]
         );
+        assert_eq!(end["requests"], 6);
         let work = end["unresolved_repairs"].as_array().unwrap();
         assert_eq!(work.len(), 2);
         for (job, second) in work.iter().zip([100, 99]) {
@@ -4603,6 +4611,10 @@ async fn checkpoint_history_gaps_retry_only_the_granted_second() {
     for size in ["0", "1001"] {
         case.refused(&grant("100", size, &target)).await;
     }
+    let mut changed_path = grant("100", "2", &format!("{target}/feed/"));
+    changed_path[start + 1] = format!("{target}/feed/.");
+    assert!(Config::parse(changed_path.clone()).is_err());
+    case.refused(&changed_path).await;
     let alias = format!("{}//", case.url());
     let mut same = grant("100", "2", &alias);
     same[start + 1] = alias;

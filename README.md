@@ -298,7 +298,8 @@ Require since <= until, page size and total requests 1..=1000, deadline
 primary and repair attempts together. Page size is wire hint; relay may ignore it.
 
 `--repair-relay` authorizes only exact canonical match to distinct configured
-non-primary relay. Omit it to disable repair, even with multiple configured
+non-primary relay. Both URL and SDK route identities must match.
+Omit it to disable repair, even with multiple configured
 relays. Each primary Gap(t) records unresolved second. If authorized and budget
 remains, attempt one SDK history page over exactly [t,t]. Continue primary below
 that second after clean repair response. Keep repair pending filter unresolved;
