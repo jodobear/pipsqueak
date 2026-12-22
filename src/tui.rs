@@ -2761,6 +2761,7 @@ mod tests {
         let text = String::from_utf8(frame(&projection.view.borrow(), 240, 28)).unwrap();
         assert!(text.contains("1 unresolved gaps"));
         assert_eq!(text.matches("coverage unresolved").count(), 1);
+        assert!(text.contains("last source ws://127.0.0.1:1"));
         for columns in [80, 120] {
             let normal = String::from_utf8(frame(&projection.view.borrow(), columns, 28)).unwrap();
             assert!(normal.contains("reconnect used 1/1"));
