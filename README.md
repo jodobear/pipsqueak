@@ -76,7 +76,9 @@ Ctrl-C and Ctrl-D quit even while editing.
 SIGINT, SIGTERM and SIGHUP also request shutdown. Handlers register before raw
 mode entry. Resize uses the existing 50 ms poll when output drains; full-note reflow adds
 work proportional to the accepted note size. Small terminals
-show size notice; quit stays available. Unresolved coverage keeps its full
+show `Small screen` unless a primary source ended or exhausted its retry
+budget. The feed then shows `Source ended` or `Retry limit` where space permits.
+Other sources can still make progress. Quit stays available. Unresolved coverage keeps its full
 warning where it fits. Below 20 columns, `! unresolved` contracts to a distinct
 `!` warning marker, separate from selected `>`. A one-row terminal prioritizes
 the warning. At least two columns are needed for that marker with the reserved

@@ -28,7 +28,7 @@ def feed_rows(event, relay):
         '  ' + event['content'],
         '',
         *([''] * 21),
-        f'Status: live eose {relay} Some(Eose)',
+        f'Status: live eose {relay}',
         'j/k ↑/↓ move · Enter replies · Esc feed · g newest · q quit · v full · [/] pages · a author · h history',
     ]
 
@@ -44,7 +44,7 @@ def narrow_root(screen, event):
     require((screen.cols, screen.rows) == (13, 8), 'layout requires 13x8')
     require(event['content'] == 'I1_THREAD_ROOT selected thread', 'unexpected narrow fixture')
     expected = ['Applecider /', '1 notes  ·', f"> by {event['pubkey'][:7]}",
-                '  I1_THREAD_', '  ROOT selec', '! unresolved', 'Small termin',
+                '  I1_THREAD_', '  ROOT selec', '! unresolved', 'Retry limit',
                 'j/k ↑/↓ move']
     require([screen.row_text(row).rstrip() for row in screen.grid] == expected,
             'complete narrow rows differ')

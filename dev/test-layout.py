@@ -13,7 +13,7 @@ class LayoutTests(unittest.TestCase):
             1: '1 notes  ·  0 new  ·  1/1 · selected aaaaaaaaaaaa',
             2: '> by bbbbbbbbbbbb  ·  unix 1700003200',
             3: '  Signed fixture',
-            26: 'Status: live eose ws://127.0.0.1:12345 Some(Eose)',
+            26: 'Status: live eose ws://127.0.0.1:12345',
             27: 'j/k ↑/↓ move · Enter replies · Esc feed · g newest · q quit · v full · [/] pages · a author · h history',
         }
         for row, text in rows.items():
@@ -53,7 +53,7 @@ class LayoutTests(unittest.TestCase):
     def narrow(self):
         screen = Screen(8, 13)
         rows = ['Applecider /', '1 notes  ·', '> by bbbbbbb', '  I1_THREAD_',
-                '  ROOT selec', '! unresolved', 'Small termin', 'j/k ↑/↓ move']
+                '  ROOT selec', '! unresolved', 'Retry limit', 'j/k ↑/↓ move']
         for row, text in enumerate(rows):
             for column, char in enumerate(text):
                 screen.grid[row][column] = Cell(char, (('7', True),) if row == 2 else ())

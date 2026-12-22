@@ -11,6 +11,7 @@ use rustix::{
 use serde_json::Value;
 use std::{
     cell::RefCell,
+    collections::BTreeSet,
     fs::{File, OpenOptions},
     io::{self, IsTerminal, Read, Write},
     os::unix::fs::OpenOptionsExt,
@@ -75,6 +76,8 @@ struct View {
     note_builds: std::cell::Cell<usize>,
     depths: Option<Vec<usize>>,
     status: String,
+    ended_sources: BTreeSet<String>,
+    retry_exhausted: bool,
     updates: usize,
     generation: u64,
     cached: bool,
@@ -504,7 +507,16 @@ impl Output for Projection {
         }
         if kind != "snapshot" && kind != "secondary-snapshot" && kind != "stopped" {
             let mut view = self.view.borrow_mut();
+            let relay = value["relay"].as_str().unwrap_or("");
             match kind {
+                // A profile can finish after its feed has disconnected.
+                "live-ended" => {
+                    view.ended_sources.insert(relay.to_owned());
+                }
+                "live-retry" => {
+                    view.ended_sources.remove(relay);
+                }
+                "live-exhausted" => view.retry_exhausted = true,
                 "history-request" => view.history = "pending".into(),
                 "history-ready" => view.history = "ready · h next page".into(),
                 "history-gap" => {
@@ -531,16 +543,14 @@ impl Output for Projection {
                     256,
                 );
             }
-            let status = terminal_text(
-                &format!(
-                    "{} {} {} {}",
-                    kind,
-                    value["end"].as_str().unwrap_or(""),
-                    value["relay"].as_str().unwrap_or(""),
-                    value["detail"].as_str().unwrap_or("")
-                ),
-                256,
-            );
+            let end = value["end"].as_str().unwrap_or("");
+            let detail = value["detail"].as_str().unwrap_or("");
+            let mut status = format!("{kind} {end} {relay}");
+            if !(detail.is_empty() || end == "eose" && detail == "Some(Eose)") {
+                status.push(' ');
+                status.push_str(detail);
+            }
+            let status = terminal_text(&status, 256);
             if kind.starts_with("secondary-")
                 || value["operation"]
                     .as_str()
@@ -1032,7 +1042,18 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
         if feed.editor.as_ref().is_some_and(Editor::active) {
             "Editing unsigned reply".into()
         } else if columns < 35 || rows < 7 {
-            "Small terminal · q quit".into()
+            let notice = if view.retry_exhausted {
+                "Retry limit"
+            } else if !view.ended_sources.is_empty() {
+                "Source ended"
+            } else {
+                "Small screen"
+            };
+            if columns > notice.len() + " · q quit".chars().count() {
+                format!("{notice} · q quit")
+            } else {
+                notice.into()
+            }
         } else {
             format!("Status: {}", view.status)
         },
@@ -2344,6 +2365,80 @@ mod tests {
         }
         let text = String::from_utf8(frame(&view, 13, 1)).unwrap();
         assert!(text.starts_with("\x1b[H\x1b[2J\x1b[1;1H\x1b[1m! unresolved"));
+    }
+
+    #[test]
+    fn compact_status_retry_only_clears_its_own_source() {
+        let mut output = Projection::default();
+        let view = output.view.clone();
+        let narrow = || String::from_utf8(frame(&view.borrow(), 13, 8)).unwrap();
+        for relay in ["a", "b"] {
+            output
+                .emit(json!({"type":"live-ended", "relay":relay}))
+                .unwrap();
+        }
+        output
+            .emit(json!({"type":"live-retry", "relay":"b"}))
+            .unwrap();
+        assert!(narrow().contains("Source ended"));
+        output
+            .emit(json!({"type":"live-retry", "relay":"a"}))
+            .unwrap();
+        assert!(narrow().contains("Small screen"));
+    }
+
+    #[test]
+    fn compact_status_preserves_trailing_controls_in_diagnostics() {
+        let mut output = Projection::default();
+        output
+            .emit(json!({"type":"live-ended","relay":"a","detail":"CLOSED x\n"}))
+            .unwrap();
+        let wide = String::from_utf8(frame(&output.view.borrow(), 120, 8)).unwrap();
+        assert!(wide.contains(r"CLOSED x\u{a}"));
+        for (end, detail) in [("eose", "extra"), ("closed", "Some(Eose)")] {
+            output
+                .emit(json!({"type":"live","end":end,"relay":"a","detail":detail}))
+                .unwrap();
+            let wide = String::from_utf8(frame(&output.view.borrow(), 120, 8)).unwrap();
+            assert!(wide.contains(&format!("live {end} a {detail}")));
+        }
+    }
+
+    #[test]
+    fn compact_status_keeps_source_failure_after_profile_completion() {
+        let mut output = Projection::default();
+        let idle = String::from_utf8(frame(&output.view.borrow(), 13, 8)).unwrap();
+        assert!(idle.contains("Small screen"));
+        for (columns, rows, expected) in [
+            (21, 8, "Small screen"),
+            (22, 8, "Small screen · q quit"),
+            (34, 7, "Small screen · q quit"),
+            (35, 6, "Small screen · q quit"),
+            (35, 7, "Status: "),
+        ] {
+            let screen = String::from_utf8(frame(&output.view.borrow(), columns, rows)).unwrap();
+            assert!(screen.contains(&format!("\x1b[{};1H{expected}\x1b[0m", rows - 1)));
+        }
+        output
+            .emit(json!({
+                "type": "live", "end": "eose", "detail": "Some(Eose)", "relay": "ws://127.0.0.1:1"
+            }))
+            .unwrap();
+        let wide = String::from_utf8(frame(&output.view.borrow(), 120, 8)).unwrap();
+        assert!(wide.contains("Status: live eose ws://127.0.0.1:1\x1b[0m"));
+        for (kind, hint) in [
+            ("live-ended", "Source ended"),
+            ("live-exhausted", "Retry limit"),
+        ] {
+            output
+                .emit(json!({"type":kind,"detail":"CLOSED blocked: denied"}))
+                .unwrap();
+            output
+                .emit(json!({"type":"profile","end":"eose","detail":"Some(Eose)"}))
+                .unwrap();
+            let narrow = String::from_utf8(frame(&output.view.borrow(), 13, 8)).unwrap();
+            assert!(narrow.contains(hint), "{narrow:?}");
+        }
     }
 
     #[test]
