@@ -298,9 +298,10 @@ impl Output for Queued {
         };
         let bytes: usize = rows.iter().map(Vec::len).sum();
         if bytes > budget {
-            self.shared
-                .fail("output queue exceeds 1048576 bytes; required status cannot be retained");
-            return Err("stdout: output queue full".into());
+            let error =
+                "stdout: output queue exceeds 1048576 bytes; required status cannot be retained";
+            self.shared.fail(error);
+            return Err(error.into());
         }
         let mut state = self.shared.state.borrow_mut();
         if let Some(error) = &state.error {
@@ -451,8 +452,22 @@ pub async fn run_stdout(
         result
     };
     let (runtime, output) = tokio::join!(runtime, driver);
-    output.map_err(stdout_error)?;
-    runtime
+    finish_pipe(runtime, output)
+}
+
+fn finish_pipe(runtime: Result<()>, output: Result<()>) -> Result<()> {
+    let Err(error) = output else {
+        return runtime;
+    };
+    let output = stdout_error(error);
+    // The runtime may echo the pipe failure through Shared::failed.
+    // A separate save error can mean the checkpoint already exists.
+    if let Err(error) = runtime
+        && error.to_string() != output
+    {
+        return Err(format!("{output}; {error}").into());
+    }
+    Err(output.into())
 }
 
 #[cfg(test)]
@@ -485,6 +500,28 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn pipe_failure_preserves_a_distinct_checkpoint_error() {
+        let checkpoint = "checkpoint published but finalization failed: directory sync failed";
+        let timeout = "stdout: shutdown drain timed out after 100 ms; required output incomplete";
+        let message = |runtime, output| finish_pipe(runtime, output).unwrap_err().to_string();
+        assert_eq!(
+            message(Err(checkpoint.into()), Err(drain_timeout().into())),
+            format!("{timeout}; {checkpoint}")
+        );
+        assert_eq!(message(Err(checkpoint.into()), Ok(())), checkpoint);
+        assert_eq!(message(Ok(()), Err(drain_timeout().into())), timeout);
+        assert_eq!(
+            message(Err(timeout.into()), Err(drain_timeout().into())),
+            timeout
+        );
+        assert_eq!(
+            message(Err(checkpoint.into()), Err("Broken pipe".into())),
+            format!("stdout: Broken pipe; {checkpoint}")
+        );
+        finish_pipe(Ok(()), Ok(())).unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn stopped_requires_pipe_space_before_the_deadline() {
         // Keep the deadline between timer ticks. Readiness can be observed
@@ -942,15 +979,16 @@ mod tests {
             send(&mut writer, value.clone());
         }
         assert_eq!(shared.state.borrow().bytes, BUFFER_BYTES);
-        assert!(crate::emit(&mut writer, value).is_err());
+        let runtime = crate::emit(&mut writer, value);
         let state = shared.state.borrow();
         assert_eq!(state.bytes, BUFFER_BYTES);
-        assert!(
-            state
-                .error
-                .as_ref()
-                .unwrap()
-                .contains("required status cannot be retained")
+        let output = state.error.clone().unwrap();
+        assert_eq!(runtime.as_ref().unwrap_err().to_string(), output);
+        assert_eq!(
+            finish_pipe(runtime, Err(output.into()))
+                .unwrap_err()
+                .to_string(),
+            "stdout: output queue exceeds 1048576 bytes; required status cannot be retained"
         );
         assert!(
             state

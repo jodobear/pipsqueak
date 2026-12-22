@@ -194,8 +194,9 @@ text alone cannot stop healthy siblings. Consumers needing full diagnostic text
 can use non-pipe output; omission markers are explicit lossy debug metadata.
 A full newest-50 snapshot fits one pipe record with existing ID format.
 
-Timeout stderr is exactly stdout: shutdown drain timed out after 100 ms; required
-output incomplete, preceded by the CLI's applecider-timeline prefix. Deadline is
+A pipe timeout alone prints stdout: shutdown drain timed out after 100 ms; required
+output incomplete, preceded by the CLI's applecider-timeline prefix. A distinct
+runtime error follows in the same diagnostic. The deadline is
 measured from stop/EOF and stays fixed through cleanup. Before each pipe write,
 including the final stopped record, the writer checks the clock. If the pipe
 becomes writable at or after the cutoff, the pending record stays unwritten
