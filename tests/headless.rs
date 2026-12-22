@@ -3912,3 +3912,603 @@ async fn synchronous_public_apis_follow_configured_secondary_despite_tui_config(
         }
     }
 }
+
+struct GapRestart {
+    directory: CheckpointDir,
+    primary: std::net::TcpListener,
+    repair: std::net::TcpListener,
+    rows: Vec<Value>,
+    restore: Vec<String>,
+}
+
+impl GapRestart {
+    fn peer(socket: &std::net::TcpListener) -> TcpListener {
+        TcpListener::from_std(socket.try_clone().unwrap()).unwrap()
+    }
+
+    fn url(&self) -> String {
+        format!("ws://{}", self.primary.local_addr().unwrap())
+    }
+
+    fn no_contact(&self) {
+        for socket in [&self.primary, &self.repair] {
+            assert_eq!(
+                socket.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    async fn saved() -> Self {
+        use nostr::prelude::*;
+        let keys = Keys::generate();
+        let mut rows: Vec<Value> = [100, 100, 100, 99, 99, 98]
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| {
+                serde_json::to_value(
+                    EventBuilder::new(Kind::TextNote, format!("tie {i}"))
+                        .custom_created_at(Timestamp::from_secs(t))
+                        .finalize(&keys)
+                        .unwrap(),
+                )
+                .unwrap()
+            })
+            .collect();
+        rows.sort_by_key(|r| {
+            (
+                std::cmp::Reverse(r["created_at"].as_u64().unwrap()),
+                r["id"].as_str().unwrap().to_owned(),
+            )
+        });
+
+        let directory = CheckpointDir::new();
+        let (socket, url) = listener().await;
+        let primary = socket.into_std().unwrap();
+        let (socket, other) = listener().await;
+        let repair = socket.into_std().unwrap();
+        let cache = Cache::new("");
+        let mut writer = history_args(&cache, &[url], &keys.public_key().to_hex(), 6, 4000);
+        let mut restore = writer.clone();
+        restore.truncate(
+            restore
+                .iter()
+                .position(|s| s == "--history-requests")
+                .unwrap(),
+        );
+        let store = directory.0.join("state").to_str().unwrap().to_owned();
+        let bundle = directory.0.join("gaps").to_str().unwrap().to_owned();
+        restore[0] = "--checkpoint-in".into();
+        restore[1] = store.clone();
+        restore.extend(["--history-gaps-in".into(), bundle.clone()]);
+        writer.extend([
+            "--relay".into(),
+            other.clone(),
+            "--repair-relay".into(),
+            other,
+            "--checkpoint-out".into(),
+            store,
+            "--history-gaps-out".into(),
+            bundle,
+        ]);
+        let p = tokio::spawn(history_relay(
+            Self::peer(&primary),
+            rows.clone(),
+            vec![2, 1],
+            false,
+            false,
+            false,
+        ));
+        let r = tokio::spawn(history_relay(
+            Self::peer(&repair),
+            rows.clone(),
+            vec![0],
+            false,
+            false,
+            false,
+        ));
+        let mut app = App::start(&writer);
+        let end = loop {
+            let record = app.next().await;
+            if record["type"] == "history-end" {
+                break record;
+            }
+        };
+        app.finish(true).await;
+        let finite = |requests: Vec<Value>| {
+            requests
+                .into_iter()
+                .filter(|f| f["since"].is_number())
+                .map(|f| (f["since"].as_u64().unwrap(), f["until"].as_u64().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            finite(timeout(Duration::from_secs(3), p).await.unwrap().unwrap()),
+            [(99, 101), (99, 100), (99, 99), (99, 99)]
+        );
+        assert_eq!(
+            finite(timeout(Duration::from_secs(3), r).await.unwrap().unwrap()),
+            [(100, 100), (99, 99)]
+        );
+        let work = end["unresolved_repairs"].as_array().unwrap();
+        assert_eq!(work.len(), 2);
+        for (job, second) in work.iter().zip([100, 99]) {
+            assert_eq!(job["second"], second);
+            assert_eq!(job["progress"]["kind"], "empty");
+            assert_eq!(job["resolved"], false);
+        }
+        let case = Self {
+            directory,
+            primary,
+            repair,
+            rows,
+            restore,
+        };
+        case.no_contact();
+        case
+    }
+
+    async fn refused(&self, options: &[String]) -> String {
+        let output = timeout(
+            Duration::from_secs(3),
+            Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+                .args(options)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty() && !output.stderr.is_empty());
+        self.no_contact();
+        String::from_utf8(output.stderr).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn checkpoint_history_gaps_restore_after_empty_repair_without_replay() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let case = GapRestart::saved().await;
+    let dir = &case.directory.0;
+    let original = || {
+        ["state", "gaps/index.json", "gaps/99.json", "gaps/100.json"]
+            .map(|name| fs::read(dir.join(name)).unwrap())
+    };
+    let before = original();
+    let mut args = case.restore.clone();
+    args.extend([
+        "--checkpoint-out".into(),
+        dir.join("next").to_str().unwrap().into(),
+        "--history-gaps-out".into(),
+        dir.join("next-gaps").to_str().unwrap().into(),
+    ]);
+    let peer = tokio::spawn(history_relay(
+        GapRestart::peer(&case.primary),
+        case.rows.clone(),
+        vec![0],
+        false,
+        false,
+        false,
+    ));
+    let mut app = App::start(&args);
+    let mut records = Vec::new();
+    loop {
+        let row = app.next().await;
+        records.push(row);
+        if ["live", "profile"].iter().all(|kind| {
+            records
+                .iter()
+                .any(|r| r["type"] == *kind && r["end"] == "eose")
+        }) {
+            break;
+        }
+    }
+    records.extend(app.finish(false).await);
+    let mut requests = timeout(Duration::from_secs(3), peer)
+        .await
+        .unwrap()
+        .unwrap();
+    requests.sort_by_key(|f| f["kinds"][0].as_u64());
+    let author = &case.rows[0]["pubkey"];
+    assert_eq!(
+        json!(requests),
+        json!([
+            {"authors":[author],"kinds":[0],"limit":1},
+            {"authors":[author],"kinds":[1],"limit":50}
+        ])
+    );
+    case.no_contact();
+    let expected = [0, 1, 3].map(|i| &case.rows[i]["id"]);
+    let cached = records
+        .iter()
+        .find(|r| r["type"] == "snapshot" && r["phase"] == "cache")
+        .unwrap();
+    assert_eq!(cached["ids"], json!(expected));
+    let primary = applecider::relay::RelayIdentity::try_new(case.url()).unwrap();
+    let mut gaps: Vec<_> = records
+        .iter()
+        .filter(|r| r["type"] == "history-gap")
+        .map(|r| &r["work"])
+        .collect();
+    gaps.sort_by_key(|w| w["second"].as_u64());
+    assert_eq!(gaps.len(), 2);
+    for (w, t) in gaps.iter().zip([99, 100]) {
+        assert_eq!(w["second"], t);
+        assert_eq!(w["status"], "restored");
+        assert_eq!(
+            applecider::relay::RelayIdentity::try_new(w["primary_relay"].as_str().unwrap())
+                .unwrap(),
+            primary
+        );
+        assert_eq!(w["repair_relay"], Value::Null);
+        assert_eq!(w["resolved"], false);
+        assert_eq!(
+            w["pending"],
+            json!({"authors":[author],"kinds":[1],"since":t,"until":t,"limit":4})
+        );
+    }
+    let ends: Vec<_> = records
+        .iter()
+        .filter(|r| r["type"] == "history-end")
+        .collect();
+    assert_eq!(ends.len(), 1);
+    let end = ends[0];
+    assert_eq!(end["end"], "restored");
+    assert_eq!(end["requests"], 0);
+    assert_eq!(end["complete"], false);
+    assert_eq!(end["primary_pending"], Value::Null);
+    let unresolved = end["unresolved_repairs"].as_array().unwrap();
+    assert_eq!(unresolved.len(), 2);
+    assert!(gaps.into_iter().all(|w| unresolved.contains(w)));
+    assert!(
+        records
+            .iter()
+            .all(|r| r["type"] != "history-request" && r["type"] != "history-page")
+    );
+    assert_eq!(original(), before);
+    assert_eq!(fs::read(dir.join("next")).unwrap(), before[0]);
+    let query = serde_json::from_value(
+        json!({"authors":[author],"kinds":[1],"since":99,"until":101,"limit":4}),
+    )
+    .unwrap();
+    for name in ["gaps", "next-gaps"] {
+        let path = dir.join(name);
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        assert!(path.join("index.json").is_file());
+        for second in [99, 100] {
+            let file = path.join(format!("{second}.json"));
+            let gap =
+                applecider::sdk::HistoryGap::load(&file, 16 * 1024, &primary, &query).unwrap();
+            assert_eq!(gap.second(), second);
+        }
+    }
+}
+
+#[tokio::test]
+async fn checkpoint_history_gaps_reject_stale_state_and_scope_before_contact() {
+    use std::fs;
+    let case = GapRestart::saved().await;
+    let args = &case.restore;
+    let dir = &case.directory.0;
+    for (flag, replacement) in [
+        ("--author", AUTHOR.to_owned()),
+        ("--relay", format!("{}/other", case.url())),
+        ("--history-since", "98".to_owned()),
+        ("--history-until", "102".to_owned()),
+        ("--history-page-size", "5".to_owned()),
+    ] {
+        let mut changed = args.clone();
+        changed[args.iter().position(|s| s == flag).unwrap() + 1] = replacement;
+        case.refused(&changed).await;
+    }
+    // Same name and revision, different checkpoint inode.
+    fs::rename(dir.join("state"), dir.join("prior")).unwrap();
+    fs::copy(dir.join("prior"), dir.join("state")).unwrap();
+    case.refused(args).await;
+    fs::rename(dir.join("prior"), dir.join("state")).unwrap();
+    for name in ["gaps/99.json", "gaps/index.json"] {
+        let file = dir.join(name);
+        let original = fs::read(&file).unwrap();
+        fs::rename(&file, dir.join("held")).unwrap();
+        case.refused(args).await;
+        fs::rename(dir.join("held"), &file).unwrap();
+        fs::write(&file, b"{").unwrap();
+        case.refused(args).await;
+        fs::write(&file, original).unwrap();
+    }
+    // Both records independently satisfy the original query.
+    fs::copy(dir.join("gaps/100.json"), dir.join("gaps/99.json")).unwrap();
+    case.refused(args).await;
+    let mut tui = args.clone();
+    tui.push("--tui".into());
+    assert!(
+        case.refused(&tui)
+            .await
+            .contains("wrong history gap second")
+    );
+}
+
+#[tokio::test]
+async fn checkpoint_history_gaps_save_conflict_preserves_prior_generation() {
+    use std::{fs, os::unix::fs::DirBuilderExt};
+    let case = GapRestart::saved().await;
+    let dir = &case.directory.0;
+    let original = fs::read(dir.join("state")).unwrap();
+    let next = dir.join("next");
+    let conflict = dir.join("claimed");
+    let mut args = case.restore.clone();
+    args.extend([
+        "--checkpoint-out".into(),
+        next.to_str().unwrap().into(),
+        "--history-gaps-out".into(),
+        conflict.to_str().unwrap().into(),
+    ]);
+    let config = Config::parse(args.clone()).unwrap();
+    let store = load_cache(&config).unwrap();
+    // Another writer claims the output after preflight, before a ready stop.
+    fs::DirBuilder::new().mode(0o700).create(&conflict).unwrap();
+    fs::write(conflict.join("index.json"), b"keep").unwrap();
+    let mut out = Vec::new();
+    assert!(
+        applecider_timeline::run(config, store, &mut out, async { Ok(()) })
+            .await
+            .is_err()
+    );
+    assert!(!String::from_utf8(out).unwrap().contains("stopped"));
+    case.refused(&args).await;
+    assert!(!next.exists());
+    assert_eq!(fs::read(conflict.join("index.json")).unwrap(), b"keep");
+    assert_eq!(fs::read_dir(conflict).unwrap().count(), 1);
+
+    let partial = dir.join("partial");
+    *args.last_mut().unwrap() = partial.to_str().unwrap().into();
+    let config = Config::parse(args).unwrap();
+    let store = load_cache(&config).unwrap();
+    fs::write(dir.join("next.tmp"), b"occupied").unwrap();
+    let mut out = Vec::new();
+    let error = applecider_timeline::run(config, store, &mut out, async { Ok(()) })
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("history gaps written without index")
+    );
+    assert!(!String::from_utf8(out).unwrap().contains("stopped"));
+    assert!(!next.exists() && !partial.join("index.json").exists());
+    assert!(partial.join("99.json").is_file() && partial.join("100.json").is_file());
+    assert_eq!(fs::read(dir.join("next.tmp")).unwrap(), b"occupied");
+    case.no_contact();
+    assert_eq!(fs::read(dir.join("state")).unwrap(), original);
+}
+
+#[tokio::test]
+async fn checkpoint_history_gaps_protect_inputs_and_require_explicit_paths() {
+    use std::{fs, os::unix::fs::symlink};
+    let case = GapRestart::saved().await;
+    let dir = &case.directory.0;
+    let input = dir.join("gaps");
+    let alias = dir.join("alias");
+    symlink(&input, &alias).unwrap();
+    let flag = |path: PathBuf| path.to_str().unwrap().to_owned();
+    let output = flag(dir.join("new"));
+    for extra in [
+        vec![
+            "--history-requests".into(),
+            "1".into(),
+            "--history-deadline-ms".into(),
+            "1000".into(),
+        ],
+        vec!["--history-gaps-out".into(), output.clone()],
+        vec!["--checkpoint-out".into(), flag(alias.join("extra"))],
+        vec![
+            "--checkpoint-out".into(),
+            output.clone(),
+            "--history-gaps-out".into(),
+            flag(input.join("extra")),
+        ],
+        vec![
+            "--checkpoint-out".into(),
+            output.clone(),
+            "--history-gaps-out".into(),
+            output.clone(),
+        ],
+        vec![
+            "--checkpoint-out".into(),
+            output.clone(),
+            "--history-gaps-out".into(),
+            format!("{output}.tmp"),
+        ],
+        vec![
+            "--tui".into(),
+            "--draft-author".into(),
+            case.rows[0]["pubkey"].as_str().unwrap().into(),
+            "--draft-out".into(),
+            flag(input.join("extra")),
+        ],
+    ] {
+        let mut args = case.restore.clone();
+        args.extend(extra);
+        assert!(Config::parse(args).and_then(|c| load_cache(&c)).is_err());
+    }
+
+    let extra = input.join("other");
+    fs::write(&extra, b"unexpected").unwrap();
+    case.refused(&case.restore).await;
+    fs::remove_file(extra).unwrap();
+    let index = input.join("index.json");
+    let bytes = fs::read(&index).unwrap();
+    fs::write(&index, vec![b' '; 65537]).unwrap();
+    case.refused(&case.restore).await;
+    fs::write(&index, bytes).unwrap();
+    let record = input.join("99.json");
+    fs::rename(&record, dir.join("held")).unwrap();
+    symlink(dir.join("held"), &record).unwrap();
+    case.refused(&case.restore).await;
+}
+
+// GapRestart::saved() signs [100, 100, 100, 99, 99, 98]. The final note is
+// outside the original 99..=101 history query and arrives only on live demand.
+#[tokio::test]
+async fn checkpoint_history_gaps_survive_eviction_of_every_tied_note() {
+    use applecider::streams::Capacity;
+
+    let case = GapRestart::saved().await;
+    let fresh = case.rows.last().unwrap();
+    assert_eq!(fresh["created_at"], 98);
+    let only = json!([fresh["id"]]);
+    let serve = |live| {
+        tokio::spawn(history_relay(
+            GapRestart::peer(&case.primary),
+            case.rows.clone(),
+            vec![0],
+            false,
+            false,
+            live,
+        ))
+    };
+    let live_only = |mut filters: Vec<Value>| {
+        filters.sort_by_key(|f| f["kinds"][0].as_u64());
+        assert_eq!(
+            json!(filters),
+            json!([
+                {"authors":[fresh["pubkey"]],"kinds":[0],"limit":1},
+                {"authors":[fresh["pubkey"]],"kinds":[1],"limit":50}
+            ])
+        );
+        case.no_contact();
+    };
+    let next = case.directory.0.join("evicted");
+    let gaps = case.directory.0.join("evicted-gaps");
+    let mut args = case.restore.clone();
+    args.extend([
+        "--checkpoint-out".into(),
+        next.to_str().unwrap().into(),
+        "--history-gaps-out".into(),
+        gaps.to_str().unwrap().into(),
+    ]);
+    let config = Config::parse(args).unwrap();
+    let store = load_cache(&config).unwrap();
+    let revision = store.revision();
+    assert_eq!(store.len(), 3);
+    for i in [0, 1, 3] {
+        assert!(store.get(case.rows[i]["id"].as_str().unwrap()).is_some());
+    }
+    // Shrinking takes effect on the next admission, not during load.
+    let store = store.with_event_capacity(Capacity::new(1).unwrap());
+    assert_eq!((store.len(), store.revision()), (3, revision));
+    let (writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+    writer.set_nonblocking(true).unwrap();
+    let mut writer = std::io::BufWriter::new(writer);
+    reader.set_nonblocking(true).unwrap();
+    let mut output = Output::new(tokio::net::UnixStream::from_std(reader).unwrap());
+    let ready = |rows: &[Value]| {
+        rows.iter().any(|r| r["type"] == "history-end")
+            && ["live", "profile"]
+                .iter()
+                .all(|k| rows.iter().any(|r| r["type"] == *k && r["end"] == "eose"))
+    };
+    let peer = serve(true);
+    applecider_timeline::run(config, store, &mut writer, async {
+        let mut rows = Vec::new();
+        let mut evicted = false;
+        while !evicted || !ready(&rows) {
+            let row = output.next().await?;
+            if row["type"] == "snapshot" && row["phase"] == "live" && row["ids"] == only {
+                assert_eq!(row["revision"], revision + 1);
+                evicted = true;
+            }
+            rows.push(row);
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    output.until("stopped").await.unwrap();
+    live_only(
+        timeout(Duration::from_secs(3), peer)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+
+    let mut reopen = case.restore.clone();
+    for (flag, path) in [("--checkpoint-in", next), ("--history-gaps-in", gaps)] {
+        let i = reopen.iter().position(|s| s == flag).unwrap();
+        reopen[i + 1] = path.to_str().unwrap().into();
+    }
+    let restored = load_cache(&Config::parse(reopen.clone()).unwrap()).unwrap();
+    assert_eq!((restored.len(), restored.revision()), (1, revision + 1));
+    assert!(restored.get(fresh["id"].as_str().unwrap()).is_some());
+    let peer = serve(false);
+    let mut app = App::start(&reopen);
+    let mut rows = Vec::new();
+    while !ready(&rows) {
+        rows.push(app.next().await);
+    }
+    rows.extend(app.finish(false).await);
+    live_only(
+        timeout(Duration::from_secs(3), peer)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let cached = rows
+        .iter()
+        .find(|r| r["type"] == "snapshot" && r["phase"] == "cache")
+        .unwrap();
+    assert_eq!(cached["ids"], only);
+    let end = rows.iter().find(|r| r["type"] == "history-end").unwrap();
+    assert_eq!(end["end"], "restored");
+    assert_eq!(end["requests"], 0);
+    assert_eq!(end["complete"], false);
+    let jobs = end["unresolved_repairs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 2);
+    for second in [99, 100] {
+        let job = jobs.iter().find(|w| w["second"] == second).unwrap();
+        assert_eq!(job["status"], "restored");
+        assert_eq!(job["resolved"], false);
+        assert_eq!(
+            job["pending"],
+            json!({
+                "authors":[fresh["pubkey"]],"kinds":[1],"since":second,"until":second,"limit":4
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn checkpoint_history_gaps_ready_stop_reports_before_stopped_without_contact() {
+    let case = GapRestart::saved().await;
+    let config = Config::parse(case.restore.clone()).unwrap();
+    let store = load_cache(&config).unwrap();
+    let mut output = Vec::new();
+    applecider_timeline::run(config, store, &mut output, async { Ok(()) })
+        .await
+        .unwrap();
+    case.no_contact();
+    let rows: Vec<Value> = std::str::from_utf8(&output)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(
+        rows.iter()
+            .map(|v| v["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "snapshot",
+            "history-gap",
+            "history-gap",
+            "history-end",
+            "stopped"
+        ]
+    );
+    assert_eq!(rows[3]["end"], "restored");
+    assert_eq!(rows[3]["requests"], 0);
+    assert_eq!(
+        rows[3]["unresolved_repairs"],
+        json!([rows[1]["work"], rows[2]["work"]])
+    );
+}

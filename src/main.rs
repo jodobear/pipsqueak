@@ -109,6 +109,9 @@ applecider-timeline --author HEX --timeout-ms N [--tui] SOURCE...
 Repeat one source option up to eight times. No mixing, redirects or implicit relays.
 Public reads send REQ and CLOSE only. No AUTH, retries, cache, checkpoints or drafts.
 HEX is a 64-character lowercase public key. N is 1..=3600000 for finite reads.
+Loopback only. Pair --history-gaps-out DIR with --checkpoint-out FILE and history.
+Restore with --history-gaps-in DIR, --checkpoint-in FILE and original
+--history-since, --history-until and --history-page-size. No history replay.
 Live feed runs until stop or EOF on stdin. In --tui press q to quit.
 ";
 

@@ -12,8 +12,7 @@ use tokio::{sync::mpsc::Sender, time::Instant};
 
 #[derive(Debug)]
 pub(super) struct Options {
-    since: u64,
-    until: u64,
+    pub query: Filter,
     size: usize,
     requests: usize,
     deadline: Duration,
@@ -24,6 +23,8 @@ impl Options {
         mut values: BTreeMap<String, String>,
         relays: &[String],
         mode: ReadMode,
+        author: &str,
+        restore: bool,
     ) -> Result<Option<Self>> {
         if values.is_empty() {
             return Ok(None);
@@ -37,12 +38,21 @@ impl Options {
         let since = number(&mut values, "--history-since")?;
         let until = number(&mut values, "--history-until")?;
         let size = number(&mut values, "--history-page-size")?;
-        let requests = number(&mut values, "--history-requests")?;
-        let deadline = number(&mut values, "--history-deadline-ms")?;
+        if restore && !values.is_empty() {
+            return Err("restoring history gaps accepts only the original history scope".into());
+        }
+        let (requests, deadline) = if restore {
+            (0, 0)
+        } else {
+            (
+                number(&mut values, "--history-requests")?,
+                number(&mut values, "--history-deadline-ms")?,
+            )
+        };
         if since > until
             || !(1..=1000).contains(&size)
-            || !(1..=1000).contains(&requests)
-            || !(1..=3_600_000).contains(&deadline)
+            || (!restore
+                && (!(1..=1000).contains(&requests) || !(1..=3_600_000).contains(&deadline)))
         {
             return Err("history requires since <= until, page size/requests 1..=1000, deadline 1..=3600000 ms".into());
         }
@@ -62,8 +72,11 @@ impl Options {
             })
             .transpose()?;
         Ok(Some(Self {
-            since,
-            until,
+            query: Filter {
+                since: Some(since),
+                until: Some(until),
+                ..crate::Config::author_filter(author, 1, size as usize)
+            },
             size: size as usize,
             requests: requests as usize,
             deadline: Duration::from_millis(deadline),
@@ -77,7 +90,7 @@ pub(super) async fn run(
     client: WebSocketClient,
     relays: Vec<PooledRelay<Nip01Codec<ManagedSocket>>>,
     urls: Vec<String>,
-    mut filter: Filter,
+    gaps: &mut Option<crate::gaps::Gaps>,
     options: Options,
     timeout: Duration,
     output: (
@@ -88,9 +101,7 @@ pub(super) async fn run(
 ) {
     let (tx, start, mut manual) = output;
     let started = start.await.is_ok();
-    filter.since = Some(options.since);
-    filter.until = Some(options.until);
-    filter.limit = Some(options.size);
+    let filter = options.query;
     let size = Capacity::new(options.size).expect("validated history size");
     let mut primary = client.history(&relays[0], filter.clone(), size);
     let deadline = Instant::now() + options.deadline;
@@ -144,6 +155,10 @@ pub(super) async fn run(
         let result = tokio::time::timeout_at(deadline, primary.next_page(timeout)).await;
         let (record, progress) = match result {
             Ok(Ok(Some(page))) => {
+                // Capture before yielding to output. A later EOSE can clear the repair cursor.
+                if let (PageProgress::Gap(t), Some(state)) = (page.progress, gaps.as_mut()) {
+                    state.seconds.insert(t);
+                }
                 let mut record = report("history-page", &urls[0], &page.report);
                 record["progress"] = progress_json(page.progress);
                 (record, Some(page.progress))

@@ -21,7 +21,7 @@ ancestor. Keep input immutable during load. Checkpoints contain event bodies,
 profiles, relay sightings and rank history. They are trusted local state, not
 an exchange format for untrusted writers. The caller checks a private parent;
 SDK validates a regular input file and re-verifies retained signed events.
-Both input and serialized output are limited to 16 MiB. No automatic directories,
+Both input and serialized output are limited to 16 MiB. No automatic parent directories,
 generation rotation, overwrite, migration or background autosave.
 
 Startup restores revision, admission order, profile slots, sightings and hidden
@@ -59,6 +59,51 @@ Owner/transport failure before recovered-state delivery skips save. Later output
 failure does not undo a published generation. No promise of persistence after abrupt kill,
 machine sleep, host-grant suspension, power loss before successful save, or
 arbitrary filesystem stalls. Existing generation remains untouched.
+
+## Carry unresolved history across restarts
+
+For loopback history, add `--checkpoint-out state-1 --history-gaps-out gaps-1`
+to a bounded traversal. Use two fresh names in a trusted private directory.
+On restart, supply the same primary relay, author and original query, including
+the original page size. Run these commands from a private directory and stop
+each session after its history summary.
+
+```sh
+applecider-timeline --cache notes.jsonl --checkpoint-out state-1 \
+  --history-gaps-out gaps-1 --author "$AUTHOR_HEX" --relay ws://127.0.0.1:8080 \
+  --timeout-ms 2000 --history-since 99 --history-until 101 --history-page-size 4 \
+  --history-requests 6 --history-deadline-ms 4000
+
+applecider-timeline --checkpoint-in state-1 --history-gaps-in gaps-1 \
+  --author "$AUTHOR_HEX" --relay ws://127.0.0.1:8080 --timeout-ms 2000 \
+  --history-since 99 --history-until 101 --history-page-size 4
+```
+
+Restore reports each unresolved second as `history-gap` with status `restored`
+and the original exact-second filter. The `history-end` record has end
+`restored`, zero history requests, no primary cursor and `complete: false`.
+The TUI shows the unresolved count. Only current live and profile grants
+apply at startup. Omit manual traversal, repair, request and deadline options
+on restore. To carry the seconds forward again, add both output options with
+fresh names. A store checkpoint alone carries no gap records.
+
+Each observed gap survives empty repair responses and event eviction.
+This list covers reported tied seconds only. It cannot recover unfinished
+traversal or establish complete coverage.
+
+Keep each pair immutable. The private directory contains up to 1,000 SDK
+`SECOND.json` files of at most 16 KiB each and a 64 KiB maximum `index.json`.
+The index binds the canonical primary, exact query and sorted seconds to the
+checkpoint filename, device, inode and revision. Copying the checkpoint
+breaks the binding. These checks detect accidental mismatches in trusted
+local storage. They do not authenticate files. Timeline validates the pair
+before showing cached data or opening relays.
+
+The blocking save worker writes gap records first, then the unchanged v1
+checkpoint, then the index. These steps commit separately. A failure can
+leave a partial directory or published checkpoint. Keep the prior pair,
+inspect the error and files, and use fresh destinations for any later save.
+No automatic retry, cleanup or rollback. The pipe deadline still applies.
 
 ## Executable acceptance
 

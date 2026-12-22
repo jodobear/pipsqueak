@@ -37,19 +37,15 @@ impl Options {
         }
     }
 
+    pub fn destination(&self) -> &std::path::Path {
+        &self.path
+    }
+
     // Both outputs start absent. Compare parent identities so relative paths,
     // linked directories and bind mounts cannot alias the same output.
     pub fn check_destination(&self, checkpoint: &std::path::Path) -> Result<()> {
-        use std::os::unix::fs::MetadataExt;
-        if self.path.file_name() == checkpoint.file_name() {
-            let parent = |path: &std::path::Path| -> Result<_> {
-                let absolute = std::path::absolute(path)?;
-                let meta = fs::metadata(absolute.parent().ok_or("output needs a directory")?)?;
-                Ok((meta.dev(), meta.ino()))
-            };
-            if parent(&self.path)? == parent(checkpoint)? {
-                return Err("draft output must differ from checkpoint output".into());
-            }
+        if crate::same_destination(&self.path, checkpoint)? {
+            return Err("draft output must differ from checkpoint output".into());
         }
         Ok(())
     }

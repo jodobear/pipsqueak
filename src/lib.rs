@@ -29,6 +29,7 @@ pub use tui::{run_tui, terminal_text};
 use url::{Host, Url};
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+mod gaps;
 mod history;
 mod pages;
 mod ui_command;
@@ -81,6 +82,8 @@ pub struct Config {
     cache: Option<PathBuf>,
     checkpoint_in: Option<PathBuf>,
     checkpoint_out: Option<PathBuf>,
+    gaps_in: Option<PathBuf>,
+    gaps_out: Option<PathBuf>,
     author: String,
     relays: Vec<String>,
     timeout: Duration,
@@ -100,6 +103,7 @@ impl Config {
         let (mut checkpoint_in, mut checkpoint_out) = (None, None);
         let mut relays = Vec::new();
         let mut mode = None;
+        let (mut gaps_in, mut gaps_out) = (None, None);
         let mut history_options = std::collections::BTreeMap::new();
         let mut seen = HashSet::new();
         while let Some(flag) = args.next() {
@@ -163,6 +167,8 @@ impl Config {
                         return Err("at most 8 relays allowed".into());
                     }
                 }
+                "--history-gaps-in" if gaps_in.is_none() => gaps_in = Some(PathBuf::from(value)),
+                "--history-gaps-out" if gaps_out.is_none() => gaps_out = Some(PathBuf::from(value)),
                 "--history-since"
                 | "--history-until"
                 | "--history-page-size"
@@ -185,7 +191,19 @@ impl Config {
             }
         }
         let mode = mode.ok_or("at least one --relay or --public-read required")?;
-        let history = history::Options::parse(history_options, &relays, mode)?;
+        if gaps_in.is_some() && (checkpoint_in.is_none() || manual_history) {
+            return Err(
+                "--history-gaps-in requires --checkpoint-in and no manual traversal".into(),
+            );
+        }
+        if gaps_out.is_some() && checkpoint_out.is_none() {
+            return Err("--history-gaps-out requires --checkpoint-out".into());
+        }
+        let history =
+            history::Options::parse(history_options, &relays, mode, &author, gaps_in.is_some())?;
+        if history.is_none() && (gaps_in.is_some() || gaps_out.is_some()) {
+            return Err("history gaps require the original history scope".into());
+        }
         if manual_history && (!tui || history.is_none()) {
             return Err("--history-manual requires --tui and complete history options".into());
         }
@@ -208,6 +226,16 @@ impl Config {
         if let (Some(draft), Some(checkpoint)) = (&draft, &checkpoint_out) {
             draft.check_destination(checkpoint)?;
         }
+        if let (Some(dir), Some(path)) = (&gaps_out, &checkpoint_out) {
+            if let Some(draft) = &draft {
+                draft.check_destination(dir)?;
+            }
+            let mut staging = path.as_os_str().to_owned();
+            staging.push(".tmp");
+            if same_destination(dir, path)? || same_destination(dir, staging.as_ref())? {
+                return Err("history gaps must differ from checkpoint and staging paths".into());
+            }
+        }
         Ok(Self {
             mode,
             tui,
@@ -219,6 +247,8 @@ impl Config {
             cache,
             checkpoint_in,
             checkpoint_out,
+            gaps_in,
+            gaps_out,
             author,
             relays,
             timeout: timeout.ok_or("--timeout-ms required")?,
@@ -236,8 +266,12 @@ impl Config {
     }
 
     fn filter(&self, kind: u64, limit: usize) -> Filter {
+        Self::author_filter(&self.author, kind, limit)
+    }
+
+    fn author_filter(author: &str, kind: u64, limit: usize) -> Filter {
         Filter {
-            authors: Some(vec![self.author.clone()]),
+            authors: Some(vec![author.to_owned()]),
             kinds: Some(vec![kind]),
             limit: Some(limit),
             ..Default::default()
@@ -310,11 +344,41 @@ fn private_checkpoint_parent(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-async fn save_checkpoint(path: Option<PathBuf>, store: EventStore) -> Result<()> {
+fn same_destination(a: &std::path::Path, b: &std::path::Path) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let parent = |path: &std::path::Path| -> Result<_> {
+        let absolute = std::path::absolute(path)?;
+        let meta = std::fs::metadata(absolute.parent().ok_or("output needs a directory")?)?;
+        Ok((meta.dev(), meta.ino()))
+    };
+    Ok(a.file_name() == b.file_name() && parent(a)? == parent(b)?)
+}
+
+#[derive(Debug)]
+struct Recovered {
+    store: EventStore,
+    gaps: Option<gaps::Gaps>,
+}
+
+impl Recovered {
+    fn start(config: &Config, store: EventStore) -> Result<Self> {
+        let gaps = gaps::Gaps::start(config, store.revision())?;
+        Ok(Self { store, gaps })
+    }
+}
+
+async fn save_checkpoint(path: Option<PathBuf>, recovered: Recovered) -> Result<()> {
     if let Some(path) = path {
         tokio::task::spawn_blocking(move || -> Result<()> {
             private_checkpoint_parent(&path)?;
-            store.save_checkpoint(&path, MAX_CACHE_BYTES as usize)?;
+            let Recovered { store, gaps } = recovered;
+            if let Some(gaps) = gaps
+                && let Some(dir) = &gaps.output
+            {
+                gaps.save(dir, &path, &store)?;
+            } else {
+                store.save_checkpoint(&path, MAX_CACHE_BYTES as usize)?;
+            }
             Ok(())
         })
         .await??;
@@ -358,6 +422,27 @@ fn fresh_store() -> Result<EventStore> {
 pub fn load_cache(config: &Config) -> Result<EventStore> {
     if config.public_read() {
         return fresh_store();
+    }
+    if let Some(input) = &config.gaps_in {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::fs::metadata(input)?;
+        for path in [
+            config.checkpoint_out.as_deref(),
+            config.gaps_out.as_deref(),
+            config.draft.as_ref().map(compose::Options::destination),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let absolute = std::path::absolute(path)?;
+            let parent = std::fs::metadata(absolute.parent().ok_or("missing output parent")?)?;
+            if (dir.dev(), dir.ino()) == (parent.dev(), parent.ino()) {
+                return Err("outputs cannot change the input history gap directory".into());
+            }
+        }
+    }
+    if let Some(dir) = &config.gaps_out {
+        fresh_file(dir, "history gaps")?;
     }
     if let Some(path) = &config.checkpoint_out {
         fresh_file(path, "checkpoint")?;
@@ -482,6 +567,7 @@ pub async fn run_with_commands(
 ) -> Result<()> {
     let checkpoint = config.checkpoint_out.clone();
     let mut writer = output::Sync(out);
+    let store = Recovered::start(&config, store)?;
     let store = run_inner(config, store, &mut writer, stop, close_secondary, async {
         Ok(())
     })
@@ -491,13 +577,16 @@ pub async fn run_with_commands(
 }
 
 async fn run_inner(
-    config: Config,
-    mut store: EventStore,
+    mut config: Config,
+    Recovered {
+        mut store,
+        mut gaps,
+    }: Recovered,
     out: &mut impl output::Output,
     stop: impl Future<Output = Result<()>>,
     mut close_secondary: tokio::sync::oneshot::Receiver<()>,
     cache_ready: impl Future<Output = Result<()>>,
-) -> Result<EventStore> {
+) -> Result<Recovered> {
     // Library callers can inject a store. Even an empty one may retain private rank history.
     if config.public_read() {
         store = fresh_store()?;
@@ -555,6 +644,11 @@ async fn run_inner(
             json!({"type":"secondary-snapshot","phase":"cache","ids":secondary_ids}),
         )?;
     }
+    if let Some(state) = gaps.as_ref().filter(|g| g.restored) {
+        state.report(out, &config.relays[0])?;
+        // The original query identifies the records. It grants no traversal.
+        config.history = None;
+    }
     let mut thread_commands = out.thread_commands();
     let mut pending_thread = None;
     tokio::pin!(cache_ready);
@@ -564,7 +658,7 @@ async fn run_inner(
     loop {
         tokio::select! {
             biased;
-            result = &mut stop => { result?; return Ok(store); }
+            result = &mut stop => { result?; return Ok(Recovered {store, gaps}); }
             result = &mut cache_ready => { result?; break; }
             command = async { ui_commands.as_mut().unwrap().recv().await }, if ui_commands.is_some() => {
                 match command {
@@ -638,7 +732,6 @@ async fn run_inner(
     let mut history_start_tx = Some(history_start_tx);
     let history_client = client.clone();
     let history_relays = relays.clone();
-    let history_filter = config.filter(1, 50);
     let history_urls = config.relays.clone();
     let history_timeout = config.timeout;
     let history_task = tokio::spawn(async move {
@@ -647,13 +740,14 @@ async fn run_inner(
                 history_client,
                 history_relays,
                 history_urls,
-                history_filter,
+                &mut gaps,
                 options,
                 history_timeout,
                 (history_tx, history_start_rx, manual_receiver),
             )
             .await;
         }
+        gaps
     });
     let mut live = FuturesUnordered::new();
     let outcome: Result<()> = async {
@@ -850,12 +944,12 @@ async fn run_inner(
     pool.shutdown();
     let drained = network.await;
     outcome?;
-    history_stopped?;
+    let gaps = history_stopped?;
     history_cleanup?;
     let store = stopped?;
     drained??;
     cleanup?;
-    Ok(store)
+    Ok(Recovered { store, gaps })
 }
 
 async fn watch_live<E: Clone>(
