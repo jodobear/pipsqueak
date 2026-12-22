@@ -8,7 +8,8 @@ from pathlib import Path
 import interactive_acceptance as acceptance
 from terminal_vt import require
 
-CASES = ('unconfigured-keys', 'secondary-lifecycle', 'secondary-rapid-reopen', 'read-budget-six',
+CASES = ('unconfigured-keys', 'secondary-lifecycle', 'secondary-rapid-reopen', 'secondary-interrupted',
+         'read-budget-six',
          'read-budget-eight', 'manual-history-repair',
          'manual-history-idle-deadline', 'manual-history-budget', 'library-secondary-lifecycle')
 
@@ -23,6 +24,8 @@ async def run(binary, library_binary, out, names):
                 await acceptance.unconfigured(binary, folder)
             elif name == 'secondary-lifecycle':
                 await acceptance.lifecycle(binary, folder)
+            elif name == 'secondary-interrupted':
+                await acceptance.interrupted_secondary(binary, folder)
             elif name == 'secondary-rapid-reopen':
                 await acceptance.rapid_reopen(binary, folder)
             elif name == 'library-secondary-lifecycle':

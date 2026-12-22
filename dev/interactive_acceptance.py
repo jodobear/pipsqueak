@@ -70,6 +70,70 @@ async def lifecycle(image,out):
  finally:ta.request_role=old
 
 
+async def interrupted_secondary(image, out):
+    primary, secondary, _ = fixture_rows()
+    bundle = ta.load_bundle()
+    author = primary[0]['pubkey']
+    note = secondary[0]
+    bundle.update(root=primary[0], author=author)
+    out.mkdir()
+    cache = out / 'cache.jsonl'
+    cache.write_text(''.join(json.dumps(e) + '\n' for e in primary + secondary))
+    previous = ta.request_role
+    ta.request_role = lambda msg, _: role(msg, author, note['pubkey'], set(), 1700004000, 1700004039, 5)
+    try:
+        command = [image, '--secondary-author', note['pubkey'], '--reconnect-attempts', '1']
+        async with ta.ThreadCase(command, out / 'pty', cache, bundle) as c:
+            screen = c.tty.screen
+            await c.ready([primary[0]['content']])
+            await c.relay.deliver('profile', 'EOSE')
+            c.tty.send(b'a')
+            await c.wait(lambda: last_row_ready(screen, SECONDARY_HELP) and c.relay.by_role('secondary')
+                         and selected(screen, note), 'explicit secondary')
+            ws, old = c.relay.by_role('feed')
+            await ws.frame(struct.pack('!H', 1012), opcode=8)
+
+            def warning():
+                return screen.row_text(screen.grid[-3]).rstrip()
+
+            await c.wait(lambda: c.relay.contacts == 2 and c.relay.by_role('feed')[1] != old
+                         and last_row_ready(screen, SECONDARY_HELP) and 'primary live' in warning()
+                         and 'secondary source interrupted' in warning(), 'interrupted secondary')
+            require('last source ' + c.relay.url in warning(), 'wide primary source')
+            for cols, footer in [
+                (80, 'q quit b back j/k move [/] pages t replies n nested g newest v full'),
+                (34, 'q quit b back j/k move [/] pages'),
+                (30, 'q quit b back j/k move'),
+                (13, 'q quit'),
+                (120, SECONDARY_HELP),
+            ]:
+                c.tty.resize(24 if cols >= 80 else 8, cols)
+                await c.wait(lambda: screen.drawn_after_resize and last_row_ready(screen, footer),
+                             f'secondary resize to {cols}')
+                row = screen.row_text(screen.grid[2]).rstrip()
+                require(dict(screen.grid[2][0].style).get('7'), 'lost selection')
+                if cols >= 80:
+                    require(all(part in warning() for part in ('coverage unresolved', 'primary live',
+                            '1/1', 'secondary', 'interrupted')), 'clipped interruption')
+                elif cols == 13:
+                    require(warning() == '! unresolved', 'missing narrow warning')
+                else:
+                    digits = 8 if cols == 30 else 12
+                    require(row == f"> by {note['pubkey'][:digits]} unix {note['created_at']}",
+                            'incomplete timestamp or author')
+            c.tty.send(b'b')
+            await c.wait(lambda: last_row_ready(screen, AUTHOR_HELP) and selected(screen, primary[0]),
+                         'primary selection after interruption')
+            require('secondary' not in warning() and 'reconnect used 1/1' in warning(), 'stale warning')
+            await c.finish()
+        require(c.relay.contacts == 2 and not c.relay.active and not c.relay.tasks and
+                not c.relay.retiring and not c.relay.errors, 'interrupted peer retirement')
+        require(c.sentinel.contacts == 0 and not c.sentinel.active and not c.sentinel.errors, 'hint contact')
+        require(sorted(c.relay.roles.values()) == ['feed', 'feed', 'profile', 'secondary'], 'unexpected retry')
+    finally:
+        ta.request_role = previous
+
+
 def options(root, budget, deadline):
     return ['--history-manual', '--history-since', '1700004000',
             '--history-until', str(root['created_at']), '--history-page-size', '1',

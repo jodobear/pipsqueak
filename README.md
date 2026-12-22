@@ -83,6 +83,9 @@ that fit the current view. At 80 columns the feed uses `t` for replies.
 In a direct or nested thread, press `b` or Escape to return before paging
 or opening another thread. Author and manual history hints depend on the
 configured reads. The editor shows its own controls.
+A narrow note row shortens the author prefix to keep the whole Unix time
+or omits the time. If a secondary source stops, its warning takes priority
+over the last primary source URL.
 If only the status row fits, it includes `q quit` where space permits. Unresolved coverage keeps its full
 warning where it fits. Below 20 columns, `! unresolved` contracts to a distinct
 `!` warning marker, separate from selected `>`. A one-row terminal prioritizes
