@@ -1152,6 +1152,48 @@ mod tests {
     }
 
     #[test]
+    fn editing_keys_preserve_text_selection_and_relay_demand() {
+        let events = notes();
+        let (tx, mut requests) = tokio::sync::mpsc::channel(16);
+        let mut view = View {
+            cached: true,
+            editor: Some(draft_editor()),
+            commands: Some(tx),
+            ..Default::default()
+        };
+        view.timeline(&page(&events));
+        let selected = view.selected.clone();
+        let mut keys = Keys::default();
+        keys.consume(b"cfirst", &mut view);
+        for key in [
+            &b"\x1b[D"[..],
+            b"\x1b[3~",
+            b"\x1bOB",
+            b"\x1b[1;5C",
+            b"\x1b[2~",
+            b"\x1b[20~",
+        ] {
+            for byte in key {
+                assert!(!keys.consume(&[*byte], &mut view));
+            }
+            let text = String::from_utf8(frame(&view, 120, 28)).unwrap();
+            assert!(
+                text.contains("Compose reply") && text.contains("first"),
+                "lost draft for {key:?}"
+            );
+        }
+        keys.consume(b" next\r", &mut view);
+        let text = String::from_utf8(frame(&view, 120, 28)).unwrap();
+        assert!(text.contains("\"first next\"") && text.contains("Ctrl-Y save"));
+        assert_eq!(view.selected, selected);
+        assert!(view.thread.is_none());
+        assert!(matches!(
+            requests.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
     fn timed_escape_cannot_turn_split_paste_into_draft_approval() {
         let events = notes();
         for prefix in 1..6 {

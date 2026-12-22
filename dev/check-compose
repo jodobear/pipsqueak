@@ -59,7 +59,18 @@ async def trial(binary, out, mode):
             c.tty.send(b'jc')
             await c.wait(lambda: 'Compose reply' in screen(), 'edit nested reply')
         start = int(time.time())
-        c.tty.send(body.encode() + b'!\x7f\r\x19')
+        if mode == 'editing-keys':
+            c.tty.send(b'Thanks')
+            await c.wait(lambda: 'Thanks' in screen() and 'Compose reply' in screen(),
+                         'typed prefix')
+            before = c.tty.screen.mutations
+            c.tty.send(b'\x1b[D\x1b[3~\x1bOB\x1b[1;5C')
+            await c.wait(lambda: c.tty.screen.mutations > before and
+                         'Compose reply' in screen() and 'Thanks' in screen(),
+                         'editing keys preserve unsaved text')
+            c.tty.send(body.removeprefix('Thanks').encode() + b'!\x7f\r\x19')
+        else:
+            c.tty.send(body.encode() + b'!\x7f\r\x19')
         await c.wait(lambda: 'Ctrl-Y save' in screen(), 'review')
         require(not draft.exists(), 'approval before displayed review')
         for value in (author, root['id'], parent['id'], root['pubkey'], parent['pubkey'], body):
@@ -126,7 +137,7 @@ async def main():
     args = parser.parse_args()
     args.out.mkdir(mode=0o700)
     rows = []
-    for mode in ('direct', 'cancel', 'conflict', 'nested', 'interrupt', 'end', 'escape-quit', 'split-paste', 'full-note'):
+    for mode in ('direct', 'cancel', 'conflict', 'nested', 'interrupt', 'end', 'escape-quit', 'split-paste', 'full-note', 'editing-keys'):
         out = args.out / mode
         out.mkdir(mode=0o700)
         rows.append(await trial(args.binary, out, mode))
