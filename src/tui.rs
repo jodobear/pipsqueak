@@ -2395,6 +2395,13 @@ mod tests {
             .unwrap();
         let wide = String::from_utf8(frame(&output.view.borrow(), 120, 8)).unwrap();
         assert!(wide.contains(r"CLOSED x\u{a}"));
+        for (end, detail) in [("eose", "extra"), ("closed", "Some(Eose)")] {
+            output
+                .emit(json!({"type":"live","end":end,"relay":"a","detail":detail}))
+                .unwrap();
+            let wide = String::from_utf8(frame(&output.view.borrow(), 120, 8)).unwrap();
+            assert!(wide.contains(&format!("live {end} a {detail}")));
+        }
     }
 
     #[test]
@@ -2402,6 +2409,16 @@ mod tests {
         let mut output = Projection::default();
         let idle = String::from_utf8(frame(&output.view.borrow(), 13, 8)).unwrap();
         assert!(idle.contains("Small screen"));
+        for (columns, rows, expected) in [
+            (21, 8, "Small screen"),
+            (22, 8, "Small screen · q quit"),
+            (34, 7, "Small screen · q quit"),
+            (35, 6, "Small screen · q quit"),
+            (35, 7, "Status: "),
+        ] {
+            let screen = String::from_utf8(frame(&output.view.borrow(), columns, rows)).unwrap();
+            assert!(screen.contains(&format!("\x1b[{};1H{expected}\x1b[0m", rows - 1)));
+        }
         output
             .emit(json!({
                 "type": "live", "end": "eose", "detail": "Some(Eose)", "relay": "ws://127.0.0.1:1"
