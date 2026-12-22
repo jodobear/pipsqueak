@@ -1,15 +1,23 @@
 """Fixed-size visible-row acceptance, independent of the Rust renderer."""
 from terminal_vt import require
 
+FEED_HELP = {
+    120: 'j/k ↑/↓ move · Enter replies · Esc feed · g newest · q quit · v full · [/] pages · a author · h history',
+    80: 'q quit b back j/k move [/] pages t replies g newest v full a author h history',
+    20: 'q quit · j/k move',
+    13: 'q quit · j/k',
+    8: 'q quit',
+    2: 'q',
+}
+
 
 def last_row_ready(screen):
-    footer = 'j/k ↑/↓ move · Enter replies · Esc feed · g newest · q quit · v full · [/] pages · a author · h history'
-    return screen.row_text(screen.grid[-1]).rstrip() == footer[:screen.cols - 1].rstrip()
+    return screen.row_text(screen.grid[-1]).rstrip() == FEED_HELP.get(screen.cols)
 
 
 def full_note_ready(screen):
-    footer = 'Full note · J/K scroll · v/b/Esc back · q quit'
-    return screen.row_text(screen.grid[-1]).rstrip() == footer[:screen.cols - 1].rstrip()
+    footer = 'Full note' if screen.cols == 13 else 'Full note · J/K scroll · v/b/Esc back · q quit'
+    return screen.row_text(screen.grid[-1]).rstrip() == footer
 
 
 def status_ready(screen, status):
@@ -20,23 +28,23 @@ def warning_ready(screen, prefix):
     return last_row_ready(screen) and any(line.startswith(prefix) for line in screen.text().splitlines())
 
 
-def feed_rows(event, relay):
+def feed_rows(event, relay, cols, rows):
     return [
         'Applecider / verified feed',
         f"1 notes  ·  0 new  ·  1/1 · selected {event['id'][:12]}",
         f"> by {event['pubkey'][:12]}  ·  unix {event['created_at']}",
         '  ' + event['content'],
         '',
-        *([''] * 21),
+        *([''] * (rows - 7)),
         f'Status: live eose {relay}',
-        'j/k ↑/↓ move · Enter replies · Esc feed · g newest · q quit · v full · [/] pages · a author · h history',
+        FEED_HELP[cols],
     ]
 
 
-def verified_feed(screen, event, relay):
-    require((screen.cols, screen.rows) == (120, 28), 'layout requires 120x28')
+def verified_feed(screen, event, relay, size=(120, 28)):
+    require((screen.cols, screen.rows) == size, f'layout requires {size}')
     actual = [screen.row_text(row).rstrip() for row in screen.grid]
-    require(actual == feed_rows(event, relay), 'complete visible feed rows differ')
+    require(actual == feed_rows(event, relay, *size), 'complete visible feed rows differ')
     require(dict(screen.grid[2][0].style).get('7'), 'selected row lacks reverse style')
 
 
@@ -45,7 +53,7 @@ def narrow_root(screen, event):
     require(event['content'] == 'I1_THREAD_ROOT selected thread', 'unexpected narrow fixture')
     expected = ['Applecider /', '1 notes  ·', f"> by {event['pubkey'][:7]}",
                 '  I1_THREAD_', '  ROOT selec', '! unresolved', 'Retry limit',
-                'j/k ↑/↓ move']
+                FEED_HELP[13]]
     require([screen.row_text(row).rstrip() for row in screen.grid] == expected,
             'complete narrow rows differ')
     require(dict(screen.grid[2][0].style).get('7'), 'narrow selection lacks reverse style')

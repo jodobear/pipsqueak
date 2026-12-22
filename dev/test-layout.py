@@ -6,25 +6,27 @@ from terminal_vt import Cell, Failure, Screen
 
 
 class LayoutTests(unittest.TestCase):
-    def screen(self):
-        screen = Screen(28, 120)
+    def screen(self, cols=120, height=28):
+        screen = Screen(height, cols)
         rows = {
             0: 'Applecider / verified feed',
             1: '1 notes  ·  0 new  ·  1/1 · selected aaaaaaaaaaaa',
             2: '> by bbbbbbbbbbbb  ·  unix 1700003200',
             3: '  Signed fixture',
-            26: 'Status: live eose ws://127.0.0.1:12345',
-            27: 'j/k ↑/↓ move · Enter replies · Esc feed · g newest · q quit · v full · [/] pages · a author · h history',
+            height - 2: 'Status: live eose ws://127.0.0.1:12345',
+            height - 1: ('q quit b back j/k move [/] pages t replies g newest v full a author h history'
+                         if cols == 80 else
+                         'j/k ↑/↓ move · Enter replies · Esc feed · g newest · q quit · v full · [/] pages · a author · h history'),
         }
         for row, text in rows.items():
             for column, char in enumerate(text):
                 screen.grid[row][column] = Cell(char, (('7', True),) if row == 2 else ())
         return screen
 
-    def check(self, screen):
+    def check(self, screen, size=(120, 28)):
         verified_feed(screen, {'id': 'a' * 64, 'pubkey': 'b' * 64,
                               'created_at': 1700003200, 'content': 'Signed fixture'},
-                      'ws://127.0.0.1:12345')
+                      'ws://127.0.0.1:12345', size)
 
     def test_exact_rows(self):
         self.check(self.screen())
@@ -53,7 +55,7 @@ class LayoutTests(unittest.TestCase):
     def narrow(self):
         screen = Screen(8, 13)
         rows = ['Applecider /', '1 notes  ·', '> by bbbbbbb', '  I1_THREAD_',
-                '  ROOT selec', '! unresolved', 'Retry limit', 'j/k ↑/↓ move']
+                '  ROOT selec', '! unresolved', 'Retry limit', 'q quit · j/k']
         for row, text in enumerate(rows):
             for column, char in enumerate(text):
                 screen.grid[row][column] = Cell(char, (('7', True),) if row == 2 else ())
@@ -87,13 +89,17 @@ class LayoutTests(unittest.TestCase):
         footer = raw.rindex(f'\x1b[{source.rows};1H'.encode())
         screen.feed(raw[split:footer + 8])
         self.assertFalse(ready(screen), 'partial final row must still wait')
-        screen.feed(raw[footer + 8:])
+        last = raw.rindex(b'\x1b[0m') - 1
+        screen.feed(raw[footer + 8:last])
+        self.assertFalse(ready(screen), 'missing last character must still wait')
+        screen.feed(raw[last:])
         self.assertTrue(ready(screen))
         check(screen)
 
     def full_note(self, screen):
         screen.grid[-1] = [Cell() for _ in range(screen.cols)]
-        for column, char in enumerate('Full note · J/K scroll · v/b/Esc back · q quit'[:screen.cols - 1]):
+        text = 'Full note' if screen.cols == 13 else 'Full note · J/K scroll · v/b/Esc back · q quit'
+        for column, char in enumerate(text):
             screen.grid[-1][column] = Cell(char)
         return screen
 
@@ -112,6 +118,14 @@ class LayoutTests(unittest.TestCase):
     def test_split_after_live_status_waits_for_final_row(self):
         self.split_frame(self.screen(), b'Status: live eose',
                          lambda s: status_ready(s, 'live eose'), self.check)
+
+    def test_compact_feed_waits_for_complete_shortcuts(self):
+        screen = self.screen(80, 24)
+        self.split_frame(screen, b'Status: live eose',
+                         lambda s: status_ready(s, 'live eose'), lambda s: self.check(s, (80, 24)))
+        screen.grid[-1][-2] = Cell('X')
+        self.assertFalse(status_ready(screen, 'live eose'))
+        with self.assertRaises(Failure): self.check(screen, (80, 24))
 
     def test_split_after_narrow_warning_waits_for_final_row(self):
         self.split_frame(self.narrow(), b'! unresolved',
