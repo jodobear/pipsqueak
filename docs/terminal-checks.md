@@ -304,3 +304,25 @@ final source/hint contact counts and retirement. Altered receipts must fail thes
 checks. Teardown fault controls inject close and evidence-write errors separately
 and together, with and without a body failure; every peer close must be attempted
 before any evidence write, and every failure must remain observable.
+
+## Full selected note
+
+`python3 -B dev/check-scroll --out NEW_DIRECTORY -- BINARY` checks the signed long
+Unicode fixture through a real PTY. It requires text past the summary limit,
+scroll bounds, stable ID/offset through feed progress, narrow unresolved warning,
+resize, return and terminal/socket cleanup. Repeat with Python `-O`. The native
+`full_note_scroll_is_bounded_unicode_safe_and_selection_stable` test checks tiny
+widths, saturation, sanitization and content beyond 4096 characters.
+
+Full-note acceptance also requires an independently reverse-styled selected row
+and final 1/0 source/hint contacts after teardown, exactly one feed and one profile
+filter, no late peer errors and zero remaining work. Eighteen altered final/style
+controls run before launching the child. The native cache-bound test reconstructs
+control-heavy and combining text at narrow widths and checks frame-byte bounds,
+cache reuse, ordered scroll saturation, clamped selection and quit before layout.
+
+The batch regression repeats `vJt` and separate `bJt` batches, requiring both
+feed and child scroll work drained before standalone Escape. Empty hidden views
+must not reflow. Tiny-frame tests inspect actual feed and reply output at 2–6
+columns, including a visible `?` at width 2 for a wide glyph. Existing one-row
+warning priority remains mandatory.

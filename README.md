@@ -49,7 +49,8 @@ metadata labels depth 0, direct replies depth 1 with indented content. Enter wit
 this direct-only view does not recursively open another level. Escape returns
 to feed. `t`/`b` provide alternate open/close keys. `q`, Ctrl-C or Ctrl-D quits without Enter.
 SIGINT, SIGTERM and SIGHUP also request shutdown. Handlers register before raw
-mode entry. Resize redraws within 50 ms when output drains. Small terminals
+mode entry. Resize uses the existing 50 ms poll when output drains; full-note reflow adds
+work proportional to the accepted note size. Small terminals
 show size notice; quit stays available. Unresolved coverage keeps its full
 warning where it fits. Below 20 columns, `! unresolved` contracts to a distinct
 `!` warning marker, separate from selected `>`. A one-row terminal prioritizes
@@ -60,7 +61,16 @@ Thread navigation repaints without waiting for relay activity.
 Selection follows event ID during live updates. If selected event leaves newest
 50, selection returns to newest retained note. Arrival count tracks newly observed
 IDs since startup or `g`; skipped intermediate revisions need not count.
-Each note displays up to two wrapped text lines; longer content clipped.
+Feed and thread summaries show two wrapped text lines. Press `v` for the full
+selected note, then `J`/`K` to scroll one wrapped line. Offset stops at the first
+or last line. `v`, `b` or Escape returns to summaries before closing a thread.
+Identity changes reset the offset; live arrivals preserve it while that ID stays
+retained. Resize rewraps content and clamps the visible offset. Warning, status
+and selection markers retain their priority in narrow windows. Full text uses
+the same control-character escaping as summaries; scrolling creates no relay
+request. Full-note indentation shrinks to leave one content cell at two or more
+columns when body rows are available. A wide glyph that cannot fit that cell
+appears as `?`; warning and small-terminal priorities remain unchanged.
 Primary-author metadata includes the current signed profile's `display_name`,
 falling back to `name`, alongside the unchanged public-key prefix and timestamp.
 Names are untrusted claims, escaped with the same terminal rules as note text;
@@ -69,7 +79,7 @@ current name. A signed current profile with unreadable JSON clears the old name
 and shows `profile metadata unreadable`. This local watch uses the existing
 finite profile refreshes; it creates no additional relay request or kind-0 follow.
 Other authors still display their public-key prefix.
-Full-note scrolling and interactive history controls remain later slices.
+Interactive history controls remain a later slice.
 Bounded startup history uses the explicit history flags below. Thread shows selected root plus up to 49 marked direct replies, verified
 through same SDK store. Narrow kind-1 `#e` refresh uses configured sources only,
 with existing timeout. Signed relay hints grant no routing authority. Cross-author
@@ -101,7 +111,11 @@ retain generation checks; updates keep their existing runtime scheduling.
 
 One coalesced SDK snapshot, one pending frame; no render queue or blocking I/O
 worker. SDK store limits below still apply. Rendering bounds: 240 columns,
-80 rows, first 4096 characters per visible note, 256 status characters. Larger
+80 rows, first 4096 characters per summary, 256 status characters. Full-note
+view caches the accepted selected text and a sparse row index; it rebuilds on
+selected ID or width changes. Initial formatting/reflow scales with note size.
+Zero-width runs soft-wrap after a bounded scalar count per row, so frame bytes
+depend on viewport size rather than note length. No accepted text is discarded. Larger
 terminals use upper-left bounded area. Intermediate frames may be skipped;
 a partially written frame finishes before replacement. Full output leaves feed
 and input polling active. Shutdown cancels reads, awaits both original drivers,
