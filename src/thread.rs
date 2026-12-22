@@ -1,8 +1,8 @@
-//! One selected root, bounded direct replies, configured sources only.
+//! One selected root, bounded marked replies, configured sources only.
 use crate::Result;
 use applecider::{
     Filter,
-    event::VerifiedEvent,
+    event::{VerifiedEvent, note_ancestry},
     relay::{PooledRelay, TypedRelaySocket},
     sdk::Client,
     store::Timeline,
@@ -17,12 +17,14 @@ pub(crate) enum Command {
     Open {
         generation: u64,
         root: VerifiedEvent,
+        nested: bool,
     },
     Close,
 }
 #[derive(Clone)]
 pub(crate) enum Update {
     Page(u64, Timeline),
+    Nested(u64, Timeline, Vec<usize>),
     Status(u64, String),
 }
 
@@ -36,14 +38,70 @@ pub(crate) fn filter(root: &str) -> Filter {
     filter
 }
 
-pub(crate) fn direct(event: &VerifiedEvent, root: &str) -> bool {
-    let tags = &event.as_event().tags;
-    // Marked replies take precedence. Legacy unmarked ancestry remains unsupported.
-    tags.iter().any(|t| {
-        t.first().is_some_and(|t| t == "e")
-            && t.get(1).is_some_and(|id| id == root)
-            && t.get(3).is_some_and(|m| m == "reply")
-    })
+// A feed may select a reply. Its children can name the original root
+// and selected parent separately. A lone reply marker still names a
+// direct child, even when the selected note is itself a reply.
+fn original(selected: &VerifiedEvent) -> Option<&str> {
+    Some(
+        note_ancestry(selected)
+            .ok()?
+            .map_or(&selected.as_event().id, |c| c.root),
+    )
+}
+
+fn parent_in_thread<'a>(event: &'a VerifiedEvent, selected: &str, root: &str) -> Option<&'a str> {
+    let claim = note_ancestry(event).ok()??;
+    if claim.root == root
+        || (claim.root == selected
+            && claim.parent == selected
+            && event
+                .as_event()
+                .tags
+                .iter()
+                .filter(|t| t[0] == "e" && t.get(3).is_some_and(|s| s == "reply" || s == "root"))
+                .count()
+                == 1)
+    {
+        Some(claim.parent)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn direct(event: &VerifiedEvent, selected: &VerifiedEvent) -> bool {
+    let id = &selected.as_event().id;
+    original(selected).and_then(|root| parent_in_thread(event, id, root)) == Some(id.as_str())
+}
+
+// Reachability from the selected root, not an e-tag match, determines visibility.
+// One bounded page, no extra lookups. Keep sibling order from the SDK and
+// visit parents first so a truncated page never strands a child.
+pub(crate) fn conversation(root: &VerifiedEvent, page: &mut Timeline) -> Vec<usize> {
+    let root_id = &root.as_event().id;
+    let original = original(root);
+    let mut children = std::collections::HashMap::<&str, Vec<&VerifiedEvent>>::new();
+    for note in &page.events {
+        if let Some(parent) = original.and_then(|id| parent_in_thread(note, root_id, id))
+            && note.as_event().id != *root_id
+        {
+            children.entry(parent).or_default().push(note);
+        }
+    }
+    let mut events = Vec::new();
+    let mut depths = Vec::new();
+    let mut stack = vec![(root, 0)];
+    while let Some((note, depth)) = stack.pop() {
+        events.push(note.clone());
+        depths.push(depth);
+        if events.len() == 50 {
+            break;
+        }
+        if let Some(replies) = children.remove(note.as_event().id.as_str()) {
+            stack.extend(replies.into_iter().rev().map(|child| (child, depth + 1)));
+        }
+    }
+    page.events = events;
+    depths
 }
 
 pub(crate) fn run<S: TypedRelaySocket>(
@@ -51,6 +109,7 @@ pub(crate) fn run<S: TypedRelaySocket>(
     relays: Vec<PooledRelay<S>>,
     root: VerifiedEvent,
     generation: u64,
+    nested: bool,
     timeout: Duration,
     tx: UnboundedSender<Update>,
 ) -> BoxFuture<'static, ()>
@@ -71,8 +130,13 @@ where
             let result: Result<()> = tokio::select! {
                 page = snapshots.next() => {
                     match page {
+                        Some(Ok(mut page)) if nested => {
+                            let depths = conversation(&root, &mut page);
+                            if tx.send(Update::Nested(generation, page, depths)).is_err() { break; }
+                            Ok(())
+                        }
                         Some(Ok(mut page)) => {
-                            page.events.retain(|event| direct(event, &root.as_event().id));
+                            page.events.retain(|event| direct(event, &root));
                             page.events.truncate(49);
                             page.events.insert(0, root.clone());
                             if tx.send(Update::Page(generation, page)).is_err() { break; }
@@ -123,8 +187,13 @@ impl Session {
         S::ParentEvent: Sync + std::fmt::Debug,
     {
         self.pending.take();
-        if let Command::Open { generation, root } = command {
-            self.pending = Some(run(client, relays, root, generation, timeout, tx));
+        if let Command::Open {
+            generation,
+            root,
+            nested,
+        } = command
+        {
+            self.pending = Some(run(client, relays, root, generation, nested, timeout, tx));
         }
     }
     pub(crate) fn active(&self) -> bool {

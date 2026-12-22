@@ -1,0 +1,179 @@
+{
+  "direct": {
+    "content": "First response",
+    "kind": 1,
+    "tags": [
+      [
+        "e",
+        "3fbabcbb71e50a6bc6efaf1954008c5bffbcbc514d194aa25486aa43d8b47c78",
+        "",
+        "root",
+        "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+      ],
+      [
+        "e",
+        "3fbabcbb71e50a6bc6efaf1954008c5bffbcbc514d194aa25486aa43d8b47c78",
+        "",
+        "reply",
+        "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+      ]
+    ],
+    "created_at": 1700003215,
+    "pubkey": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+    "id": "10d01005d90eaa406267952b1c130a926a696b8fec2d479dd884f5f9ac9afaec",
+    "sig": "5ec00b4f309c9d1edda2a02f5fe30d3ba0684853b1ddf6c0fcff0faa2703197a5a14b515c67dd0763f26d5967be36493daafd3343fc73b123078d74bf76e2fa4"
+  },
+  "nested": {
+    "content": "Second level",
+    "kind": 1,
+    "tags": [
+      [
+        "e",
+        "3fbabcbb71e50a6bc6efaf1954008c5bffbcbc514d194aa25486aa43d8b47c78",
+        "",
+        "root",
+        "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+      ],
+      [
+        "e",
+        "10d01005d90eaa406267952b1c130a926a696b8fec2d479dd884f5f9ac9afaec",
+        "",
+        "reply",
+        "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+      ]
+    ],
+    "created_at": 1700003216,
+    "pubkey": "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+    "id": "539db18dd8ad5b5e55600fd8888d679bb6d6e86e99a89d64f522694ceba1197f",
+    "sig": "ea97b2143ff08b5333fbe83c7e69f005f7815278850891ed3c15244f83f46596bdb54e547f5d8e1cbdf1abf9e6d5bf0d1d4e2593a64fd2b1a30d2e1d4e2749bf"
+  },
+  "deep": {
+    "content": "Third level",
+    "kind": 1,
+    "tags": [
+      [
+        "e",
+        "3fbabcbb71e50a6bc6efaf1954008c5bffbcbc514d194aa25486aa43d8b47c78",
+        "",
+        "root",
+        "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+      ],
+      [
+        "e",
+        "539db18dd8ad5b5e55600fd8888d679bb6d6e86e99a89d64f522694ceba1197f",
+        "",
+        "reply",
+        "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
+      ]
+    ],
+    "created_at": 1700003217,
+    "pubkey": "e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd13",
+    "id": "956ba1e3d7fb34542f8ecb68ec6985dae82a4fffe0cd5b384c43d49abfc8b6a0",
+    "sig": "7f1b66810071748ade1974dbd9e4c116c9ecb00af2f08e6913faeb4c415664717fc0ff8797303c63ade40cb21ace5b5f3fd985b20947735f382dee6612ed634c"
+  },
+  "single": {
+    "content": "Only root marker",
+    "kind": 1,
+    "tags": [
+      [
+        "e",
+        "3fbabcbb71e50a6bc6efaf1954008c5bffbcbc514d194aa25486aa43d8b47c78",
+        "",
+        "root",
+        "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+      ]
+    ],
+    "created_at": 1700003218,
+    "pubkey": "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+    "id": "b314a1675912f18ce5b48e569ec44a24dede04622e190b549b3fbfd0ea441be6",
+    "sig": "2343008f7a07f0868266f936649f31c9f23bd756fa108c21d297c4b5b5d221ba92b9adaf9cfc3112a790785af5c94d01df2806ea65c92782b1936557efa481f9"
+  },
+  "unrelated": {
+    "content": "Other conversation",
+    "kind": 1,
+    "tags": [],
+    "created_at": 1700003219,
+    "pubkey": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+    "id": "ac5acb051b08866d485a0e6f4e1621a0d6061f78b7e638297d50c9a834cfb3f3",
+    "sig": "1ed4cb0930179a93c8431fabb0fc88bd93468c13ef9b37b298592200c52a587b71fbbbaf36fd559092b8eba4935d2003562b70ae4f40532e1f3810afd8dd5aa8"
+  },
+  "cross": {
+    "content": "Conflicting parent",
+    "kind": 1,
+    "tags": [
+      [
+        "e",
+        "3fbabcbb71e50a6bc6efaf1954008c5bffbcbc514d194aa25486aa43d8b47c78",
+        "",
+        "root",
+        "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+      ],
+      [
+        "e",
+        "ac5acb051b08866d485a0e6f4e1621a0d6061f78b7e638297d50c9a834cfb3f3",
+        "",
+        "reply",
+        "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+      ]
+    ],
+    "created_at": 1700003220,
+    "pubkey": "e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd13",
+    "id": "8ab1c37c0270a2c8299dd617de73d763886798bfd8eba04a9a97c1757864b8ad",
+    "sig": "00ac13c5df224306f15f056e85881b0c41bb04a9ffa941bd673340b68c4672aca7d953eeabd9e661461abdaecd72e5937005b995c5dae6c478d4bc2a76c4043a"
+  },
+  "broken": {
+    "content": "Ambiguous roots",
+    "kind": 1,
+    "tags": [
+      [
+        "e",
+        "3fbabcbb71e50a6bc6efaf1954008c5bffbcbc514d194aa25486aa43d8b47c78",
+        "",
+        "root",
+        "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+      ],
+      [
+        "e",
+        "3fbabcbb71e50a6bc6efaf1954008c5bffbcbc514d194aa25486aa43d8b47c78",
+        "",
+        "root",
+        "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+      ],
+      [
+        "e",
+        "3fbabcbb71e50a6bc6efaf1954008c5bffbcbc514d194aa25486aa43d8b47c78",
+        "",
+        "reply",
+        "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+      ]
+    ],
+    "created_at": 1700003221,
+    "pubkey": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+    "id": "038eac7dc1e36dd918cbf9b6e639ebf185acb71750a58d606c07e59639477a20",
+    "sig": "47425429f3794616fec522a4e84f3ec21c8b81bd253662eb96789b9563cd1aa899b803f64e63fabb6443a991850a566b6cba800eaecffd610f7fa1d67c319bb2"
+  },
+  "late": {
+    "content": "After reopening",
+    "kind": 1,
+    "tags": [
+      [
+        "e",
+        "3fbabcbb71e50a6bc6efaf1954008c5bffbcbc514d194aa25486aa43d8b47c78",
+        "",
+        "root",
+        "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+      ],
+      [
+        "e",
+        "10d01005d90eaa406267952b1c130a926a696b8fec2d479dd884f5f9ac9afaec",
+        "",
+        "reply",
+        "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+      ]
+    ],
+    "created_at": 1700003222,
+    "pubkey": "e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd13",
+    "id": "ee59dbd56a534267e94c8b6b27f77bf7f4ccda96be7a126d92ab2d8c6bd36ae2",
+    "sig": "337ae976036fef2c2c2c96832fd2c454e7bc72741839cd79c5ac17794575af60b21541cae190ff060d3b5ba6c4ebab61fdd3c3b6519f94ab55f6946bf51759ed"
+  }
+}

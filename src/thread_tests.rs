@@ -22,13 +22,13 @@ use std::{
 use tokio::sync::mpsc;
 
 const URL: &str = "ws://127.0.0.1:39471/";
-fn fixtures() -> (Value, Value) {
+pub(super) fn fixtures() -> (Value, Value) {
     (
         serde_json::from_str(include_str!("../dev/fixtures/bundle.json")).unwrap(),
         serde_json::from_str(include_str!("../dev/fixtures/i2-thread.json")).unwrap(),
     )
 }
-fn verified(v: &Value) -> VerifiedEvent {
+pub(super) fn verified(v: &Value) -> VerifiedEvent {
     VerifiedEvent::try_from(serde_json::from_value::<Event>(v.clone()).unwrap()).unwrap()
 }
 struct Peer {
@@ -114,7 +114,7 @@ impl RelayFactory for Factory {
         ))
     }
 }
-fn command(keys: &mut Keys, projection: &Projection, input: &[u8]) {
+pub(super) fn command(keys: &mut Keys, projection: &Projection, input: &[u8]) {
     assert!(!keys.consume(input, &mut projection.view.borrow_mut()));
     if input == b"\x1b" {
         keys.escape(&mut projection.view.borrow_mut());
@@ -158,7 +158,7 @@ async fn queued_sdk_closed_diagnostic_is_inert_after_escape() {
 
 const CLOSED_MARKER: &str = "I2_QUEUED_SDK_CLOSED_DIAGNOSTIC";
 
-fn assert_closed_inert(projection: &mut Projection, callback: &Update, phase: &str) {
+pub(super) fn assert_closed_inert(projection: &mut Projection, callback: &Update, phase: &str) {
     let state = |projection: &Projection| {
         let view = projection.view.borrow();
         (

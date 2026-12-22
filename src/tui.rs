@@ -61,6 +61,7 @@ struct View {
     pending_scroll: Vec<isize>,
     #[cfg(test)]
     note_builds: std::cell::Cell<usize>,
+    depths: Option<Vec<usize>>,
     status: String,
     updates: usize,
     generation: u64,
@@ -91,6 +92,9 @@ impl View {
         }
     }
     fn open_thread(&mut self) {
+        self.open_replies(false);
+    }
+    fn open_replies(&mut self, nested: bool) {
         if self.thread.is_some() {
             return;
         }
@@ -106,13 +110,20 @@ impl View {
         self.generation += 1;
         self.thread = Some(Box::new(View {
             root_id: Some(root.as_event().id.clone()),
-            status: "Loading direct replies…".into(),
+            depths: nested.then(Vec::new),
+            status: if nested {
+                "Loading nested replies…"
+            } else {
+                "Loading direct replies…"
+            }
+            .into(),
             ..Default::default()
         }));
         if let Some(tx) = &self.commands
             && let Err(error) = tx.try_send(crate::thread::Command::Open {
                 generation: self.thread_generation,
                 root,
+                nested,
             })
         {
             assert!(
@@ -289,7 +300,9 @@ impl Output for Projection {
     fn thread_update(&mut self, update: crate::thread::Update) -> Result<()> {
         let mut view = self.view.borrow_mut();
         let generation = match &update {
-            crate::thread::Update::Page(g, _) | crate::thread::Update::Status(g, _) => *g,
+            crate::thread::Update::Page(g, _)
+            | crate::thread::Update::Nested(g, _, _)
+            | crate::thread::Update::Status(g, _) => *g,
         };
         if generation != view.thread_generation {
             return Ok(());
@@ -299,6 +312,10 @@ impl Output for Projection {
         };
         match update {
             crate::thread::Update::Page(_, page) => thread.timeline(&page),
+            crate::thread::Update::Nested(_, page, depths) => {
+                thread.depths = Some(depths);
+                thread.timeline(&page);
+            }
             crate::thread::Update::Status(_, status) => thread.status = terminal_text(&status, 256),
         }
         view.generation += 1;
@@ -582,7 +599,13 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
     let view = thread.unwrap_or(feed);
     let mut lines: Vec<(bool, String)> = vec![(
         false,
-        if thread.is_some() {
+        if view.depths.is_some() {
+            format!(
+                "Applecider / nested replies · root {} · Feed: {} new",
+                view.root_id.as_deref().map_or("unknown", |id| &id[..12]),
+                feed.updates
+            )
+        } else if thread.is_some() {
             format!(
                 "Applecider / direct replies · max depth 1 · root {} · Feed: {} new",
                 view.root_id.as_deref().map_or("unknown", |id| &id[..12]),
@@ -645,13 +668,14 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             let event = event.as_event();
             let selected = index == view.index();
             let reply = view.root_id.as_ref().is_some_and(|root| root != &event.id);
-            let role = view.root_id.as_ref().map_or("", |_| {
-                if reply {
-                    " · reply depth 1"
-                } else {
-                    " · root depth 0"
-                }
-            });
+            let role = if reply {
+                let depth = view.depths.as_ref().map_or(1, |depths| depths[index]);
+                format!(" · reply depth {depth}")
+            } else if view.root_id.is_some() {
+                " · root depth 0".into()
+            } else {
+                String::new()
+            };
             let profile = feed
                 .profile
                 .as_ref()
@@ -802,6 +826,10 @@ impl Keys {
             }
             if self.0 == 0 && matches!(byte, b'\r' | b'\n' | b't') {
                 view.open_thread();
+                continue;
+            }
+            if self.0 == 0 && byte == b'n' {
+                view.open_replies(true);
                 continue;
             }
             if self.0 == 0 && byte == b'b' {
@@ -2340,6 +2368,132 @@ mod tests {
         .await
         .unwrap();
         std::fs::remove_file(cache).unwrap();
+    }
+
+    mod nested {
+        use super::super::thread_tests::{assert_closed_inert, command, fixtures, verified};
+        use super::*;
+        use crate::thread::Update;
+
+        #[test]
+        fn nested_view_orders_verified_parents_and_keeps_stale_pages_out() {
+            let (bundle, _) = fixtures();
+            let root = verified(&bundle["root"]);
+            let input: Value =
+                serde_json::from_str(include_str!("../dev/fixtures/nested.json")).unwrap();
+            let mut store = EventStore::new();
+            let size = Capacity::new(50).unwrap();
+            let query = crate::thread::filter(&root.as_event().id);
+            for name in ["nested", "deep", "broken", "unrelated", "cross", "single"] {
+                store.insert(verified(&input[name]), None, u64::MAX);
+            }
+            let mut pending = store.timeline(&query, size);
+            assert_eq!(crate::thread::conversation(&root, &mut pending), [0, 1]);
+            assert_eq!(pending.events[1].as_event().id, input["single"]["id"]);
+            store.insert(verified(&input["direct"]), None, u64::MAX);
+            let mut page = store.timeline(&query, size);
+            let depths = crate::thread::conversation(&root, &mut page);
+            assert_eq!(depths, [0, 1, 1, 2, 3]);
+            let ids = page
+                .events
+                .iter()
+                .map(|e| e.as_event().id.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                json!(ids),
+                json!([
+                    root.as_event().id,
+                    input["single"]["id"],
+                    input["direct"]["id"],
+                    input["nested"]["id"],
+                    input["deep"]["id"]
+                ])
+            );
+            let mut projection = Projection::default();
+            projection.timeline(&pending).unwrap();
+            let mut keys = Keys::default();
+            command(&mut keys, &projection, b"n");
+            let generation = projection.view.borrow().thread_generation;
+            let callback = Update::Nested(generation, page, depths);
+            projection.thread_update(callback.clone()).unwrap();
+            let screen = String::from_utf8(frame(&projection.view.borrow(), 120, 28)).unwrap();
+            assert!(screen.contains("reply depth 3") && screen.contains("Third level"));
+            command(&mut keys, &projection, b"jjjjv");
+            let full = String::from_utf8(frame(&projection.view.borrow(), 120, 28)).unwrap();
+            assert!(full.contains("reply depth 3") && full.contains("Third level"));
+            command(&mut keys, &projection, b"b");
+            assert!(projection.view.borrow().thread.is_some());
+            command(&mut keys, &projection, b"b");
+            assert_closed_inert(&mut projection, &callback, "nested after close");
+            command(&mut keys, &projection, b"n");
+            assert_closed_inert(&mut projection, &callback, "nested after reopen");
+        }
+
+        #[test]
+        fn selected_reply_keeps_its_original_root_in_both_views() {
+            let (bundle, _) = fixtures();
+            let top = verified(&bundle["root"]);
+            let input: Value =
+                serde_json::from_str(include_str!("../dev/fixtures/nested.json")).unwrap();
+            let conflicts: Value =
+                serde_json::from_str(include_str!("../dev/fixtures/nested-conflict.json")).unwrap();
+            let mut store = EventStore::new();
+            for (index, (selected, child)) in [
+                (top, verified(&input["direct"])),
+                (verified(&input["direct"]), verified(&input["nested"])),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let conflict = verified(&conflicts[index]);
+                store.insert(conflict.clone(), None, u64::MAX);
+                store.insert(child.clone(), None, u64::MAX);
+                let query = crate::thread::filter(&selected.as_event().id);
+                let mut page = store.timeline(&query, Capacity::new(50).unwrap());
+                assert_eq!(page.events.len(), 2);
+                assert_eq!(crate::thread::conversation(&selected, &mut page), [0, 1]);
+                assert_eq!(page.events[1].as_event().id, child.as_event().id);
+                assert!(crate::thread::direct(&child, &selected));
+                assert!(!crate::thread::direct(&conflict, &selected));
+            }
+        }
+
+        #[test]
+        fn nested_window_keeps_selected_root_and_newest_49_siblings() {
+            use nostr::prelude::{EventBuilder, FinalizeEvent, Kind, Tag, Timestamp};
+            let root = verified(&fixtures().0["root"]);
+            let keys = nostr::prelude::Keys::generate();
+            let mut store = EventStore::new();
+            for i in 1..=51 {
+                let event = EventBuilder::new(Kind::TextNote, format!("Reply {i}"))
+                    .tag(Tag::parse(["e", &root.as_event().id, "", "reply"]).unwrap())
+                    .custom_created_at(Timestamp::from_secs(i))
+                    .finalize(&keys)
+                    .unwrap();
+                store.insert(
+                    verified(&serde_json::to_value(event).unwrap()),
+                    None,
+                    u64::MAX,
+                );
+            }
+            let mut page = store.timeline(
+                &crate::thread::filter(&root.as_event().id),
+                Capacity::new(50).unwrap(),
+            );
+            let depths = crate::thread::conversation(&root, &mut page);
+            assert_eq!(depths.len(), 50);
+            assert_eq!(depths[0], 0);
+            assert_eq!(&depths[1..], &[1; 49]);
+            assert_eq!(page.events[0].as_event().id, root.as_event().id);
+            assert_eq!(
+                page.events
+                    .iter()
+                    .skip(1)
+                    .map(|e| e.as_event().created_at)
+                    .collect::<Vec<_>>(),
+                (3..=51).rev().collect::<Vec<_>>()
+            );
+        }
     }
 }
 

@@ -86,8 +86,19 @@ with existing timeout. Signed relay hints grant no routing authority. Cross-auth
 replies stay outside author-only feed. Feed arrivals continue while thread open;
 `Feed: N new` shows progress. Escape cancels unfinished reply refresh and retires
 observer callbacks; accepted historical rows stay retained. EOSE ends finite reply
-refresh, so later replies require reopening. Legacy/unmarked ancestry and nested
-thread expansion remain unsupported. History and explicit repair options also work with `--tui`. Paging runs alongside feed and direct replies; its persistent footer reports pending, gaps and final outcome without claiming coverage. Secondary-author options remain rejected with `--tui`.
+refresh, so later replies require reopening.
+
+Use `n` on the feed to open nested replies instead. Both views accept a single
+root or reply marker for a direct response. The nested view places each reply
+after its verified parent and labels the depth. It uses the same finite 50-row
+window and shows the root plus at most 49 replies. Missing parents hide their
+descendants. Ambiguous and unmarked ancestry stays out of both views. No
+additional lookups or permissions come from the thread.
+
+History and explicit repair options also work with `--tui`. Paging runs alongside
+feed and reply views. Its persistent footer reports pending work, gaps and
+the final outcome. Coverage remains unknown. Secondary-author options remain
+rejected with `--tui`.
 Opt in to primary-feed reconnect with `--reconnect-attempts 1`, up to 3.
 Default 0 disables reconnect. The same typed interruption policy and lifetime
 budget as headless mode apply. Cached rows and selection remain local across
