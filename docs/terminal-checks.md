@@ -370,11 +370,14 @@ missing content, wrong selection style, incomplete frames and false progress.
 Build `cargo build --locked --example library-tui`. Run
 `python3 -B dev/check-interactive --binary BINARY --library-tui-binary EXAMPLE_BINARY --out NEW_DIRECTORY`,
 then repeat with `-O` and a fresh directory. This separate gate preserves the
-existing four hierarchy case names. Its nine process cases cover:
+existing four hierarchy case names. Its ten process cases cover:
 
 - Unconfigured author/history keys create no extra demand.
 - Explicit secondary open, signed primary profile isolation, independent live
   progress, close, primary reconnect, old-ID injection and fresh reopen.
+- Shared disconnect with the secondary visible. Check both outcomes at 80
+  columns, complete timestamps at 30 and 34, the 13-column warning and
+  primary selection after returning.
 - Rapid `aba` reopen while secondary data is withheld. Require the old CLOSE,
   a different new request ID and selection after a trailing `j` before releasing
   fresh secondary data. A native batch control also covers `aba` from the feed.

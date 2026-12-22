@@ -888,6 +888,72 @@ fn shortcuts(feed: &View, view: &View, width: usize) -> String {
     row
 }
 
+fn note_heading(
+    selected: bool,
+    author: &str,
+    second: u64,
+    width: usize,
+    role: &str,
+    profile: &str,
+) -> String {
+    let marker = if selected { ">" } else { " " };
+    let full = format!("{marker} by {author}  ·  unix {second}");
+    if full.chars().count() <= width {
+        // A profile name can look like a timestamp. Keep it after the full heading.
+        return format!("{full}{role}{profile}");
+    }
+    // The author is a hex prefix. Never turn a clipped Unix time into another time.
+    let stamp = format!(" unix {second}");
+    let digits = width.saturating_sub(5 + stamp.len()).min(author.len());
+    if digits < 6 {
+        return format!("{marker} by {author}");
+    }
+    format!("{marker} by {}{stamp}", &author[..digits])
+}
+
+fn interrupted_warning(primary: &str, secondary: &str, width: usize) -> String {
+    // The clipper counts each character, even within an emoji sequence.
+    let fits = |text: &str| clipped(text, width) == text;
+
+    if !primary.is_empty() {
+        let detail = secondary
+            .strip_prefix("coverage unresolved · ")
+            .unwrap_or(secondary);
+        let full = format!("{primary} · {detail}");
+        if fits(&full) {
+            return full;
+        }
+        // The source URL must not push the secondary failure off screen.
+        let summary = primary
+            .split_once(" · last source ")
+            .map_or(primary, |(s, _)| s);
+        let short = format!("{summary} · secondary interrupted");
+        if fits(&short) {
+            return short;
+        }
+        let compact = summary.replace(" · ", " ");
+        let both = format!("{compact} · secondary ended");
+        if fits(&both) {
+            return both;
+        }
+        let brief = compact
+            .replace("traversal-ended", "ended")
+            .replace("budget exhausted", "no retries")
+            .replace(" h next page", "");
+        let both = format!("{brief} 2nd ended");
+        if fits(&both) {
+            return both;
+        }
+    }
+    if fits(secondary) {
+        return secondary.to_owned();
+    }
+    if width >= "coverage unresolved 2nd ended".len() {
+        return "coverage unresolved 2nd ended".into();
+    }
+    "coverage unresolved".into()
+}
+
 fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Vec<u8> {
     let view = thread.unwrap_or(feed);
     let is_secondary = thread.is_some() && view.root_id.is_none();
@@ -917,6 +983,10 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             "Applecider / verified feed".into()
         },
     )];
+    let interruption = feed
+        .secondary
+        .as_ref()
+        .filter(|child| !child.continuity.is_empty());
     let mut continuity = if feed.history.is_empty() && feed.history_gaps == 0 {
         if feed.secondary.is_some() && !feed.continuity.is_empty() {
             let detail = feed
@@ -928,17 +998,15 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             feed.continuity.clone()
         }
     } else {
-        let mut parts = Vec::new();
+        let mut parts = vec!["coverage unresolved".to_owned()];
         let detail = feed
             .continuity
             .strip_prefix("coverage unresolved · ")
             .unwrap_or(&feed.continuity);
         let (retry, source) = detail.split_once(" · last source ").unwrap_or((detail, ""));
         if feed.secondary.is_some() {
-            parts.push(format!(
-                "primary history {} · gaps {}",
-                feed.history, feed.history_gaps
-            ));
+            parts.push(format!("primary history {}", feed.history));
+            parts.push(format!("gaps {}", feed.history_gaps));
             if !retry.is_empty() {
                 parts.push(
                     retry
@@ -950,30 +1018,33 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             if !retry.is_empty() {
                 parts.push(retry.to_owned());
             }
-            parts.push(format!(
-                "history {} · {} unresolved gaps",
-                feed.history, feed.history_gaps
-            ));
+            parts.push(format!("history {}", feed.history));
+            let detail = format!("{} unresolved gaps", feed.history_gaps);
+            let long = format!("{} · {detail}", parts.join(" · "));
+            parts.push(if long.chars().count() < columns {
+                detail
+            } else {
+                format!("gaps {}", feed.history_gaps)
+            });
         }
-        if !source.is_empty() {
-            parts.push(format!("last source {source}"));
+        // Keep counts whole. Drop separators before dropping a field.
+        let mut warning = parts.join(" · ");
+        if interruption.is_none() && warning.chars().count() >= columns {
+            // Drop the paging hint before losing a gap count or a live outcome.
+            let compact = |parts: &[String]| parts.join(" ").replace(" · h next page", "");
+            warning = compact(&parts);
+            while parts.len() > 1 && warning.chars().count() >= columns {
+                parts.pop();
+                warning = compact(&parts);
+            }
+        } else if !source.is_empty() {
+            warning.push_str(" · last source ");
+            warning.push_str(source);
         }
-        format!("coverage unresolved · {}", parts.join(" · "))
+        warning
     };
-    if let Some(child) = &feed.secondary
-        && !child.continuity.is_empty()
-    {
-        if continuity.is_empty() {
-            continuity = child.continuity.clone();
-        } else {
-            continuity.push_str(" · ");
-            continuity.push_str(
-                child
-                    .continuity
-                    .strip_prefix("coverage unresolved · ")
-                    .unwrap_or(&child.continuity),
-            );
-        }
+    if let Some(child) = interruption {
+        continuity = interrupted_warning(&continuity, &child.continuity, columns.saturating_sub(1));
     }
     if view.pages.used || view.pages.total() > crate::pages::SIZE {
         if continuity.is_empty() {
@@ -1045,17 +1116,15 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
                     }
                 })
                 .unwrap_or_default();
-            lines.push((
+            let heading = note_heading(
                 selected,
-                format!(
-                    "{} by {}  ·  unix {}{}{}",
-                    if selected { ">" } else { " " },
-                    &event.pubkey[..12],
-                    event.created_at,
-                    role,
-                    profile
-                ),
-            ));
+                &event.pubkey[..12],
+                event.created_at,
+                columns.saturating_sub(1),
+                &role,
+                &profile,
+            );
+            lines.push((selected, heading));
             if view.full_note {
                 let wrapped = view
                     .with_note(columns, |layout| {
@@ -2529,6 +2598,58 @@ mod tests {
     }
 
     #[test]
+    fn narrow_note_heading_keeps_complete_seconds_or_omits_time() {
+        let author = "abcdef012345";
+        for (width, expected) in [
+            (12, "> by abcdef0"),
+            (26, "> by abcdef012345"),
+            (27, "> by abcdef unix 1700004001"),
+            (29, "> by abcdef01 unix 1700004001"),
+            (33, "> by abcdef012345 unix 1700004001"),
+            (36, "> by abcdef012345 unix 1700004001"),
+            (37, "> by abcdef012345  ·  unix 1700004001"),
+        ] {
+            assert_eq!(
+                clipped(
+                    &note_heading(true, author, 1700004001, width, "", ""),
+                    width
+                ),
+                expected
+            );
+        }
+        assert_eq!(
+            note_heading(false, author, u64::MAX, 29, "", ""),
+            "  by abcdef012345"
+        );
+    }
+
+    #[test]
+    fn interrupted_warning_prioritizes_both_outcomes_over_the_source_url() {
+        let primary =
+            "coverage unresolved · primary live reconnect used 1/1 · last source ws://127.0.0.1:1";
+        let secondary = "coverage unresolved · secondary source interrupted";
+        assert_eq!(
+            interrupted_warning(primary, secondary, 119),
+            format!("{primary} · secondary source interrupted")
+        );
+        assert_eq!(
+            interrupted_warning(primary, secondary, 79),
+            "coverage unresolved · primary live reconnect used 1/1 · secondary interrupted"
+        );
+        for primary in [primary, ""] {
+            assert_eq!(interrupted_warning(primary, secondary, 50), secondary);
+            assert_eq!(
+                interrupted_warning(primary, secondary, 29),
+                "coverage unresolved 2nd ended"
+            );
+            assert_eq!(
+                interrupted_warning(primary, secondary, 28),
+                "coverage unresolved"
+            );
+        }
+    }
+
+    #[test]
     fn narrow_coverage_warning_is_distinct_from_selection_and_has_priority() {
         let mut view = View::default();
         view.timeline(&page(&notes()));
@@ -2656,12 +2777,17 @@ mod tests {
         let text = String::from_utf8(frame(&projection.view.borrow(), 240, 28)).unwrap();
         assert!(text.contains("1 unresolved gaps"));
         assert_eq!(text.matches("coverage unresolved").count(), 1);
+        assert!(text.contains("last source ws://127.0.0.1:1"));
         for columns in [80, 120] {
             let normal = String::from_utf8(frame(&projection.view.borrow(), columns, 28)).unwrap();
             assert!(normal.contains("reconnect used 1/1"));
             assert!(normal.contains("1 unresolved gaps"));
         }
 
+        let exact = String::from_utf8(frame(&projection.view.borrow(), 79, 28)).unwrap();
+        assert!(exact.contains("history pending · 1 unresolved gaps"));
+        let smaller = String::from_utf8(frame(&projection.view.borrow(), 78, 28)).unwrap();
+        assert!(smaller.contains("history pending · gaps 1"));
         assert!(text.contains("reconnect used 1/1"));
         projection.view.borrow_mut().close_thread();
         projection.emit(json!({"type":"history-end","end":"interrupted","unresolved_repairs":[{"resolved":false}]})).unwrap();
@@ -2670,6 +2796,19 @@ mod tests {
             .unwrap();
         let text = String::from_utf8(frame(&projection.view.borrow(), 240, 28)).unwrap();
         assert!(text.contains("history interrupted · 1 unresolved gaps"));
+        let compact = String::from_utf8(frame(&projection.view.borrow(), 77, 28)).unwrap();
+        assert!(compact.contains("reconnect used 1/1 · history interrupted · gaps 1"));
+        projection.view.borrow_mut().history_gaps = 12;
+        let brief = "coverage unresolved reconnect used 1/1 history interrupted gaps 12";
+        let clipped = String::from_utf8(frame(&projection.view.borrow(), brief.len(), 28)).unwrap();
+        assert!(!clipped.contains("gaps 1"));
+        for columns in [brief.len() + 1, 72, 73] {
+            let row = String::from_utf8(frame(&projection.view.borrow(), columns, 28)).unwrap();
+            assert!(
+                row.contains("gaps 12"),
+                "partial gap count at {columns} columns"
+            );
+        }
         let narrow = String::from_utf8(frame(&projection.view.borrow(), 13, 8)).unwrap();
         assert!(narrow.contains("! unresolved"));
     }
@@ -2704,6 +2843,11 @@ mod tests {
             ),
             (2, r#"{"display_name":" ","name":" \t"}"#, None),
             (3, r#"{"name":"Fallback"}"#, Some("Fallback")),
+            (
+                4,
+                r#"{"display_name":"unix 9999999999"}"#,
+                Some("unix 9999999999"),
+            ),
         ] {
             let signed = EventBuilder::new(Kind::Metadata, content)
                 .custom_created_at(Timestamp::from_secs(200 + index))
@@ -2719,6 +2863,19 @@ mod tests {
             assert_eq!(label.name.as_deref(), expected);
             assert_eq!(label.author, fallback_author);
             assert!(!label.unreadable);
+        }
+        let signed = EventBuilder::new(Kind::TextNote, "Signed note")
+            .custom_created_at(Timestamp::from_secs(1700004001))
+            .finalize(&keys)
+            .unwrap();
+        let note = verified(&serde_json::to_value(signed).unwrap());
+        fallback_projection.timeline(&page(&[note])).unwrap();
+        {
+            let view = fallback_projection.view.borrow();
+            let at = |cols| String::from_utf8(frame(&view, cols, 24)).unwrap();
+            assert!(at(80).contains("unix 1700004001 · unix 9999999999"));
+            assert!(at(28).contains("unix 1700004001"));
+            assert!(!at(27).contains("unix"));
         }
         let mut store = EventStore::new();
         let mut watch = store.watch_profile(author).unwrap();
@@ -3622,6 +3779,58 @@ mod tests {
             assert!(text.contains(outcome), "default feed outcome lost: {text}");
         }
     }
+
+    #[test]
+    fn primary_retry_exhaustion_outweighs_the_history_hint() {
+        let notes = notes();
+        let mut output = Projection::default();
+        output.timeline(&page(&notes)).unwrap();
+        output.view.borrow_mut().manual_history = true;
+        output.view.borrow_mut().secondary_author = Some(notes[0].as_event().pubkey.clone());
+        output.secondary_timeline(0, &page(&notes)).unwrap();
+        output.view.borrow_mut().open_secondary();
+        output
+            .emit(json!({"type":"live-exhausted","relay":"ws://127.0.0.1:2"}))
+            .unwrap();
+        for _ in 0..10 {
+            output.emit(json!({"type":"history-gap"})).unwrap();
+        }
+        output.emit(json!({"type":"history-ready"})).unwrap();
+        let view = output.view.borrow();
+        let at = |cols| String::from_utf8(frame(&view, cols, 28)).unwrap();
+        let wide = at(120);
+        assert!(wide.contains("primary history ready · h next page · gaps 10 · budget exhausted"));
+        let compact = at(80);
+        assert!(
+            compact.contains("coverage unresolved primary history ready gaps 10 budget exhausted")
+        );
+        assert!(!compact.contains("secondary interrupted"));
+        assert!(at(56).contains("primary history ready gaps 10"));
+    }
+
+    #[test]
+    fn secondary_interruption_survives_wide_characters_in_the_primary_url() {
+        let notes = notes();
+        let mut output = Projection::default();
+        output.timeline(&page(&notes)).unwrap();
+        output.view.borrow_mut().secondary_author = Some(notes[0].as_event().pubkey.clone());
+        output.secondary_timeline(0, &page(&notes)).unwrap();
+        output.view.borrow_mut().open_secondary();
+        output.emit(json!({"type":"secondary-live-ended"})).unwrap();
+        for (repeats, columns) in [(7, 132), (21, 160)] {
+            let relay = format!("ws://127.0.0.1:1234/{}", "👍🏽".repeat(repeats));
+            output
+                .emit(json!({"type":"live-exhausted","relay":relay}))
+                .unwrap();
+            let wide = String::from_utf8(frame(&output.view.borrow(), 240, 28)).unwrap();
+            assert!(wide.contains(&format!(
+                "last source {relay} · secondary source interrupted"
+            )));
+            let narrow = String::from_utf8(frame(&output.view.borrow(), columns, 28)).unwrap();
+            assert!(narrow.contains("primary live budget exhausted · secondary interrupted"));
+        }
+    }
+
     #[test]
     fn secondary_failure_scope_survives_reopen_without_marking_primary_failed() {
         let primary = notes();
@@ -3666,6 +3875,65 @@ mod tests {
         assert!(compact.contains("primary history pending"));
         assert!(compact.contains("gaps 1"));
         assert!(compact.contains("retry 1/1"));
+        assert!(compact.contains("secondary ended"));
+        keys.consume(b"b", &mut output.view.borrow_mut());
+        let primary = String::from_utf8(frame(&output.view.borrow(), 80, 28)).unwrap();
+        assert!(!primary.contains("secondary"));
+        assert!(primary.contains("history pending"));
+        assert!(primary.contains("reconnect used 1/1"));
+        keys.consume(b"a", &mut output.view.borrow_mut());
+        output.emit(json!({"type":"history-end","end":"interrupted","unresolved_repairs":[{"resolved":false}]})).unwrap();
+        for retry in ["retry 1/1", "no retries"] {
+            let compact = String::from_utf8(frame(&output.view.borrow(), 80, 28)).unwrap();
+            assert!(compact.contains("primary history interrupted"));
+            assert!(compact.contains("gaps 1"));
+            assert!(compact.contains(retry));
+            assert!(compact.contains("2nd ended"));
+            output
+                .emit(json!({"type":"live-exhausted","relay":"ws://127.0.0.1:1"}))
+                .unwrap();
+        }
+
+        for (history, label) in [
+            ("traversal-ended", "ended"),
+            ("interrupted", "interrupted"),
+            ("budget", "budget"),
+            ("deadline", "deadline"),
+            ("pending", "pending"),
+            ("ready · h next page", "ready"),
+        ] {
+            for gaps in [0, 1000] {
+                {
+                    let mut view = output.view.borrow_mut();
+                    view.history = history.into();
+                    view.history_gaps = gaps;
+                }
+                for (event, retry) in [
+                    (
+                        json!({"type":"live-retry","attempt":3,"limit":3}),
+                        "retry 3/3",
+                    ),
+                    (json!({"type":"live-exhausted"}), "no retries"),
+                ] {
+                    output.emit(event).unwrap();
+                    let row = String::from_utf8(frame(&output.view.borrow(), 80, 28)).unwrap();
+                    assert!(
+                        row.contains(&format!("primary history {label}")),
+                        "{history} {gaps} {retry}"
+                    );
+                    assert!(row.contains(&format!("gaps {gaps}")));
+                    assert!(
+                        row.contains(retry)
+                            || (retry == "no retries" && row.contains("budget exhausted"))
+                    );
+                    assert!(
+                        row.contains("2nd ended")
+                            || row.contains("secondary ended")
+                            || row.contains("secondary interrupted")
+                    );
+                }
+            }
+        }
     }
 }
 

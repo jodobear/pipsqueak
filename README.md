@@ -83,6 +83,9 @@ that fit the current view. At 80 columns the feed uses `t` for replies.
 In a direct or nested thread, press `b` or Escape to return before paging
 or opening another thread. Author and manual history hints depend on the
 configured reads. The editor shows its own controls.
+A narrow note row shortens the author prefix to keep the whole Unix time
+or omits the time. If a secondary source stops, its warning takes priority
+over the last primary source URL.
 If only the status row fits, it includes `q quit` where space permits. Unresolved coverage keeps its full
 warning where it fits. Below 20 columns, `! unresolved` contracts to a distinct
 `!` warning marker, separate from selected `>`. A one-row terminal prioritizes
@@ -104,7 +107,8 @@ request. Full-note indentation shrinks to leave one content cell at two or more
 columns when body rows are available. A wide glyph that cannot fit that cell
 appears as `?`; warning and small-terminal priorities remain unchanged.
 Primary-author metadata includes the current signed profile's `display_name`,
-falling back to `name`, alongside the unchanged public-key prefix and timestamp.
+falling back to `name`, after the full public-key prefix and timestamp.
+Compact rows omit the name.
 Names are untrusted claims, escaped with the same terminal rules as note text;
 they grant no routing authority. Stale or invalid profiles cannot replace the
 current name. A signed current profile with unreadable JSON clears the old name
