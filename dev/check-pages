@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Retained same-second pages, anchored arrival and resize through an actual PTY."""
+import argparse,asyncio,json,hashlib
+from pathlib import Path
+from thread_acceptance import ThreadCase,load_bundle
+from layout_oracle import last_row_ready
+from scroll_checks import reverse_selected,final_capture
+from terminal_vt import require
+ROOT=Path(__file__).resolve().parent
+async def run(command,out):
+ out.mkdir(parents=True,exist_ok=False)
+ fixture=ROOT/'fixtures/pages.jsonl';manifest=json.loads(fixture.with_name('pages-manifest.json').read_text())
+ require(hashlib.sha256(fixture.read_bytes()).hexdigest()==manifest['sha256'],'page fixture hash')
+ rows=[json.loads(s) for s in fixture.read_text().splitlines()]
+ primary=[e for e in rows if e['content'].startswith('PAGE_AUTHOR_1') and int(e['content'][-3:])<120]
+ primary.sort(key=lambda e:(-e['created_at'],e['id']))
+ require(len(primary)==120 and len({e['id'] for e in primary})==120,'page fixture inventory')
+ fresh=next(e for e in rows if e['content']=='PAGE_AUTHOR_1_NOTE_120')
+ cache=out/'cache.jsonl';cache.write_text(''.join(json.dumps(e)+'\n' for e in primary))
+ b=load_bundle();b['root']=primary[0];b['author']=primary[0]['pubkey']
+ async with ThreadCase(command,out/'pty',cache,b) as c:
+  await c.ready([primary[0]['content']])
+  async def selected(event,label):
+   await c.wait(lambda:last_row_ready(c.tty.screen) and 'selected '+event['id'][:12] in c.tty.screen.row_text(c.tty.screen.grid[1]) and event['content'] in c.tty.screen.text(),label)
+   reverse_selected(c.tty.screen)
+  await selected(primary[0],'newest retained selection')
+  for key,event in [(b'[',primary[50]),(b'[',primary[100]),(b'[',primary[100]),(b']',primary[50]),(b']',primary[0]),(b']',primary[0]),(b'[',primary[50])]:
+   c.tty.send(key);await selected(event,'retained page navigation')
+  await c.relay.deliver('feed','EVENT',fresh)
+  await c.wait(lambda:last_row_ready(c.tty.screen) and '1 new' in c.tty.screen.text() and '/ 121' in c.tty.screen.text(),'arrival on older retained page')
+  await selected(primary[50],'arrival retains older selection')
+  require('older coverage unknown' in c.tty.screen.text(),'retained page claimed complete coverage')
+  c.tty.resize(8,13)
+  await c.wait(lambda:c.tty.screen.drawn_after_resize and last_row_ready(c.tty.screen) and any(line.startswith('! unresolved') for line in c.tty.screen.text().splitlines()),'narrow retained coverage warning')
+  reverse_selected(c.tty.screen)
+  c.tty.resize(28,120)
+  await c.wait(lambda:c.tty.screen.drawn_after_resize and last_row_ready(c.tty.screen),'restore retained page')
+  await selected(primary[50],'resize retains older selection')
+  c.tty.send(b']');await selected(primary[0],'newer anchored window')
+  c.tty.send(b']');await selected(fresh,'partial newest window has only unseen arrival')
+  require(c.tty.screen.row_text(c.tty.screen.grid[1]).startswith('1 notes '),'newer windows repeated retained IDs')
+  c.tty.send(b'[');await selected(primary[0],'older window after partial newest')
+  c.tty.send(b']');await selected(fresh,'back to partial newest without duplicates')
+  c.tty.send(b'g')
+  await c.wait(lambda:last_row_ready(c.tty.screen) and c.tty.screen.row_text(c.tty.screen.grid[1]).startswith('50 notes '),'explicit newest restores full window')
+  await selected(fresh,'explicit newest page includes new ID')
+  require(len(c.relay.requests)==2,'local paging created remote demand')
+  await c.finish()
+ peer=json.loads((out/'pty/relay.json').read_text());peer.update(tasks=len(c.relay.tasks),retiring=len(c.relay.retiring))
+ hint=json.loads((out/'pty/sentinel.json').read_text());hint['errors']=list(c.sentinel.errors)
+ final_capture(peer,hint,b['author'],bytes(c.tty.raw),c.forbidden)
+ (out/'final.json').write_text(json.dumps({'peer':peer,'hint':hint},indent=2)+'\n')
+ (out/'result.json').write_text(json.dumps({'case':'retained-pages','passed':True})+'\n')
+if __name__=='__main__':
+ p=argparse.ArgumentParser(description=__doc__);p.add_argument('--out',type=Path,required=True);p.add_argument('command',nargs=argparse.REMAINDER);a=p.parse_args()
+ command=a.command[1:] if a.command[:1]==['--'] else a.command;require(bool(command),'missing explicit binary');asyncio.run(run(command,a.out))

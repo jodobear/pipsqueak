@@ -1,7 +1,8 @@
 # Secondary view and live reconnect
 
 E2c extends E1/E2a/E2b. Same cache-first output, one verified SDK store, ordered
-newest-50 primary projection. SDK pin is `05cc0b07cb87b203b96392d89ec9dac5ee3df776`.
+newest-50 headless primary projection. Terminal retained pages do not change
+the headless output contract. SDK pin is `05cc0b07cb87b203b96392d89ec9dac5ee3df776`.
 
 ## CLI
 
@@ -24,7 +25,15 @@ history or reconnect. Cache verification includes every row; retain primary and
 secondary matches in same store. Each view selects its own author. Shared store
 capacity/eviction still applies; views are not separate authorization domains.
 
-Enter `close-secondary` plus newline. Runtime drops pending admission, live
+With `--tui`, the configured secondary stays cached until `a`. It uses the same
+one first-relay follow and a separate local author projection. `b` or Escape first
+leaves a full note, then its thread, then closes the secondary. Primary progress,
+page selection and unresolved history remain available. The secondary title shows
+primary arrivals. Late callbacks cannot update a closed or reopened generation.
+Secondary metadata never borrows the primary profile name. After interruption,
+close and reopen explicitly; no retry or repair is inferred from cached rows.
+
+In headless mode, enter `close-secondary` plus newline. Runtime drops pending admission, live
 lease and local observer before one `secondary-closed` acknowledgement. Repeated
 close is inert. Without configured secondary view, close emits no acknowledgement
 or secondary output. After acknowledgement, no secondary snapshots/status/errors follow. Committed rows stay in store.

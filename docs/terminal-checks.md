@@ -345,3 +345,58 @@ review, timed Escape inside a paste opener, ignored editing keys and return
 to normal typing.
 It checks the entire terminal capture for pasted text, mode restoration,
 request retirement and denied hint contacts.
+
+## Retained page navigation
+
+Run `python3 -B dev/check-pages --out NEW_DIRECTORY -- BINARY`, then repeat
+with `-O`. The real PTY case visits three retained windows with timestamp ties,
+checks bounds and a stable selected ID through a fresh arrival and resize,
+requires the narrow unresolved marker, returns to newest and checks final exact
+feed/profile scope, 1/0 contacts, zero remaining work and terminal cleanup.
+The four native `pages::tests` cover every retained ID in canonical rank,
+arrival anchoring, retained selection and empty/evicted bounds.
+
+After a fresh arrival before an anchored window, newer navigation ends each
+window at the previous start. The final newest window can contain fewer than
+50 notes; `g` restores the full newest window. The permanent regression rejects
+repeated boundary IDs, and PTY acceptance checks partial-window back navigation.
+
+## Explicit author and manual history controls
+
+Run `python3 -B dev/test-interactive.py` and repeat with `-O`. Five offline tests
+reject altered request scopes and integer types, wrong author/time metadata,
+missing content, wrong selection style, incomplete frames and false progress.
+
+Build `cargo build --locked --example library-tui`. Run
+`python3 -B dev/check-interactive --binary BINARY --library-tui-binary EXAMPLE_BINARY --out NEW_DIRECTORY`,
+then repeat with `-O` and a fresh directory. This separate gate preserves the
+existing four hierarchy case names. Its nine process cases cover:
+
+- Unconfigured author/history keys create no extra demand.
+- Explicit secondary open, signed primary profile isolation, independent live
+  progress, close, primary reconnect, old-ID injection and fresh reopen.
+- Rapid `aba` reopen while secondary data is withheld, followed by real progress.
+- The same signed-profile and secondary lifecycle through public `run_tui` with
+  no TUI routing flag in its parsed config, using the library example.
+- Six and eight sources admit every feed, profile and root read while the first
+  source also holds an explicit secondary and one manual history request.
+- Busy history keys cannot queue the next page. A second explicit key can expose
+  a same-second gap and authorized repair while primary progress continues.
+- Idle time expires the original history deadline without a key. An exhausted
+  request budget stays terminal. Later keys cannot restart either traversal.
+  They also cannot replace the terminal outcome with a claimed request status.
+
+Each case uses complete final-row frame barriers, exact scoped requests and
+owned process/socket cleanup. The pending-repair case also checks the narrow
+unresolved warning and retained selection. Terminal restoration and all prior
+stop/output-pressure tests retain their existing deadlines. No public contact
+or implicit repair is permitted.
+
+## Reply from another author’s page
+
+Run `python3 -B dev/check-reply-pages --out NEW_DIRECTORY -- BINARY` and repeat
+with `-O` in a fresh directory. Both cases open row 51 on a secondary feed
+and receive a primary event while editing. One exports from the full note.
+The other selects a nested reply. Require the reviewed author, root, parent,
+timestamp and text to match the unsigned file. Check each subscription closes
+and the hint receives no contact.

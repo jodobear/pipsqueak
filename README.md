@@ -34,7 +34,8 @@ reads, awaits SDK + pool drivers. Normal exit 0; final record `{"type":"stopped"
 ## Terminal feed
 
 Add `--tui` to Run command above. Requires terminal stdin/stdout. Same cache,
-author, relay and timeout flags; same verified ingestion and newest-50 ordering.
+author, relay and timeout flags; same verified ingestion and canonical ordering.
+Initially shows up to 50 newest retained notes.
 Entire cache verifies before terminal setup. Cached note text reaches terminal
 before first network contact. Headless invocation and JSONL stay available
 without `--tui`.
@@ -59,8 +60,8 @@ the warning. At least two columns are needed for that marker with the reserved
 last-column margin; one-column terminals still accept quit.
 
 Thread navigation repaints without waiting for relay activity.
-Selection follows event ID during live updates. If selected event leaves newest
-50, selection returns to newest retained note. Arrival count tracks newly observed
+Selection follows event ID during live updates, including older retained pages.
+If store retention removes that ID, selection falls back to the remaining window. Arrival count tracks newly observed
 IDs since startup or `g`; skipped intermediate revisions need not count.
 Feed and thread summaries show two wrapped text lines. Press `v` for the full
 selected note, then `J`/`K` to scroll one wrapped line. Offset stops at the first
@@ -80,7 +81,6 @@ current name. A signed current profile with unreadable JSON clears the old name
 and shows `profile metadata unreadable`. This local watch uses the existing
 finite profile refreshes; it creates no additional relay request or kind-0 follow.
 Other authors still display their public-key prefix.
-Interactive history controls remain a later slice.
 Bounded startup history uses the explicit history flags below. Thread shows selected root plus up to 49 marked direct replies, verified
 through same SDK store. Narrow kind-1 `#e` refresh uses configured sources only,
 with existing timeout. Signed relay hints grant no routing authority. Cross-author
@@ -89,7 +89,7 @@ replies stay outside author-only feed. Feed arrivals continue while thread open;
 observer callbacks; accepted historical rows stay retained. EOSE ends finite reply
 refresh, so later replies require reopening.
 
-Use `n` on the feed to open nested replies instead. Both views accept a single
+Use `n` on either feed to open nested replies instead. Both views accept a single
 root or reply marker for a direct response. The nested view places each reply
 after its verified parent and labels the depth. It uses the same finite 50-row
 window and shows the root plus at most 49 replies. Missing parents hide their
@@ -98,8 +98,15 @@ additional lookups or permissions come from the thread.
 
 History and explicit repair options also work with `--tui`. Paging runs alongside
 feed and reply views. Its persistent footer reports pending work, gaps and
-the final outcome. Coverage remains unknown. Secondary-author options remain
-rejected with `--tui`.
+the final outcome. Coverage remains unknown.
+
+With `--secondary-author`, press `a` to open that author. Press `b` or Escape
+to leave the full note, then the conversation, then the secondary view.
+The secondary title shows primary feed progress. Closing the view preserves
+the primary page and selection. No secondary profile is requested or borrowed
+from the primary author. Reopen explicitly after interruption. Only primary
+feeds reconnect automatically when configured.
+
 Opt in to primary-feed reconnect with `--reconnect-attempts 1`, up to 3.
 Default 0 disables reconnect. The same typed interruption policy and lifetime
 budget as headless mode apply. Cached rows and selection remain local across
@@ -114,7 +121,8 @@ complex emoji/grapheme layout may differ by terminal. Ghostty visual acceptance
 requires separate terminal trial.
 
 Thread lifecycle commands use a 256-entry channel. Terminal reads wait for command
-capacity. Before the first cache frame completes, commands retire local views
+capacity. Author and manual-history commands use a separate bounded 256-entry
+channel. Before the first cache frame completes, commands retire local views
 and only the latest open view remains deferred. No relay contact occurs before
 that frame completes. Afterward, every admitted Open/Close remains ordered. Signals, cache-frame output
 and resize polling continue while ordinary input waits. Quit bytes behind waiting
@@ -139,13 +147,26 @@ restoration exits nonzero. Pipe/device stderr writes remain nonblocking, so
 saturated stderr may omit diagnostic. Regular-file stderr keeps inherited
 append mode and shared offset. No cache writes.
 
+## Retained pages
+
+In either feed, `[` selects the next older retained window of up to 50 notes; `]`
+selects a newer window. `g` returns to the newest primary notes. Row ranges count
+local retained notes, including same-second ties. Incoming notes preserve a
+retained selected ID and older page anchor. A selected ID removed by store
+retention falls back to the remaining window. Paging makes no relay requests
+and does not prove older history complete. Unresolved coverage stays visible.
+
+The terminal observes up to 65,536 retained notes per selected author. A page key
+copies at most 50 rows. Live snapshot updates still process the bounded retained
+timeline, so large stores can add update work. JSONL keeps its newest-50 view.
+
 ## Export an unsigned reply
 
 Add `--draft-author HEX --draft-out FILE` to the `--tui` command. Use your
 public key in lowercase hex and a fresh filename inside a trusted private
 directory. Choose a different path for checkpoint output.
 
-Select a top-level note or a reply in its original conversation and press
+Select a top-level note on either feed or a reply in its conversation and press
 `c`. Enter one line of up to 256 UTF-8 bytes. Blank text, unsafe terminal
 characters and invalid UTF-8 prevent approval. Backspace removes the last character. Arrow and Delete keys are ignored in the editor.
 Escape or Ctrl-G cancels. While editing, `q` inserts a letter. Use a terminal
@@ -213,9 +234,24 @@ cargo run --locked -- \
   --repair-relay ws://127.0.0.1:8081
 ```
 
+With `--tui`, add `--history-manual` to wait for `h` before each finite primary
+page. The same complete five-option history grant is required. Busy `h` presses
+do not queue later pages. The original total deadline starts after primary live
+admission and includes idle time before and between keys. Expiry and request
+exhaustion end traversal without another key. Explicit repair remains inside the
+same request budget and deadline. Without this flag, startup traversal stays
+automatic. Local `[`/`]` navigation never grants a history request. Headless
+writers reject manual mode; library callers must use `run_tui` for that mode.
+The public runtime entry point determines writer behavior. `run` and
+`run_with_commands` keep newest-50 JSONL snapshots and immediate configured
+secondary demand even if their parsed config includes the CLI's `--tui` flag.
+`run_tui` keeps cached secondary rows and waits for `a`, with its profile watch
+active, even when its config omits that routing flag. See `examples/library-tui.rs`.
+
 First configured relay is primary. Live admissions finish before history starts;
-live/profile reads keep running while history waits. Same SDK store feeds newest
-50 rows. History does not create separate view. No history without five options.
+live/profile reads keep running while history waits. The same SDK store feeds
+retained terminal windows and the newest-50 JSONL view. History does not create a
+separate view. No history without five options.
 Require since <= until, page size and total requests 1..=1000, deadline
 1..=3600000 ms. Each page also uses --timeout-ms. Total budget/deadline cover
 primary and repair attempts together. Page size is wire hint; relay may ignore it.
