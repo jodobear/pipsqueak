@@ -196,8 +196,10 @@ A full newest-50 snapshot fits one pipe record with existing ID format.
 
 Timeout stderr is exactly stdout: shutdown drain timed out after 100 ms; required
 output incomplete, preceded by the CLI's applecider-timeline prefix. Deadline is
-measured from stop/EOF, not reset by progress or cleanup. No normal success on
-required output failure.
+measured from stop/EOF and stays fixed through cleanup. Before each pipe write,
+including the final stopped record, the writer checks the clock. If the pipe
+becomes writable at or after the cutoff, the pending record stays unwritten
+and the process reports the timeout.
 
 Pipe owner reopens /proc/self/fd/1 with O_NONBLOCK. It never changes flags on
 inherited stdout's shared open file description; inherited blocking/nonblocking

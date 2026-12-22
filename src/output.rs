@@ -37,6 +37,29 @@ struct State {
     deadline: Option<Instant>,
     done: bool,
 }
+
+fn drain_timeout() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!(
+            "stdout: shutdown drain timed out after {} ms; required output incomplete",
+            DRAIN_TIME.as_millis()
+        ),
+    )
+}
+
+impl State {
+    fn check_deadline(&self) -> io::Result<()> {
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(drain_timeout());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Default)]
 struct Shared {
     state: Rc<RefCell<State>>,
@@ -327,6 +350,9 @@ async fn drain(file: File, shared: Shared) -> Result<()> {
             let mut ready = fd.writable().await?;
             let result = ready.try_io(|fd| {
                 let mut state = shared.state.borrow_mut();
+                // Readiness may win the select at the cutoff. Stop may also
+                // have set a deadline while this write waited for space.
+                state.check_deadline()?;
                 let row = &state.rows.front().expect("queued row").1;
                 let n = fd.get_ref().write(row)?;
                 if n != row.len() {
@@ -346,7 +372,7 @@ async fn drain(file: File, shared: Shared) -> Result<()> {
             result = attempt => result?,
             _ = shared.changed.notified(), if !empty => {},
             _ = async { if let Some(deadline) = deadline.filter(|_| !empty) { tokio::time::sleep_until(deadline).await } else { std::future::pending().await } } => {
-                return Err(format!("stdout: shutdown drain timed out after {} ms; required output incomplete", DRAIN_TIME.as_millis()).into());
+                return Err(drain_timeout().into());
             }
         }
     }
@@ -412,18 +438,8 @@ pub async fn run_stdout(
         crate::save_checkpoint(checkpoint, store).await?;
         // File work may finish after the pipe deadline even when it was empty.
         // Never turn a late checkpoint completion into successful required output.
-        if checkpoint_requested
-            && shared
-                .state
-                .borrow()
-                .deadline
-                .is_some_and(|deadline| Instant::now() >= deadline)
-        {
-            return Err(format!(
-                "stdout: shutdown drain timed out after {} ms; required output incomplete",
-                DRAIN_TIME.as_millis()
-            )
-            .into());
+        if checkpoint_requested {
+            shared.state.borrow().check_deadline()?;
         }
         crate::emit(&mut writer, serde_json::json!({"type":"stopped"}))
     };
@@ -467,6 +483,40 @@ mod tests {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return bytes,
                 other => panic!("fill: {other:?}"),
             }
+        }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn stopped_requires_pipe_space_before_the_deadline() {
+        // Keep the deadline between timer ticks. Readiness can be observed
+        // at the cutoff before the timer wakes the drain task.
+        tokio::time::advance(Duration::from_micros(500)).await;
+        for elapsed in [99, 100] {
+            let (mut reader, file) = pipe();
+            let filled = fill(&file);
+            let shared = Shared::default();
+            let mut writer = queue(&shared);
+            send(&mut writer, serde_json::json!({"type":"stopped"}));
+            let start = Instant::now();
+            drop(writer);
+            let mut drain = Box::pin(drain(file, shared));
+            assert!(futures::poll!(&mut drain).is_pending());
+            let delay = Duration::from_millis(elapsed);
+            tokio::time::advance(delay).await;
+            reader.read_exact(&mut vec![0; filled]).unwrap();
+            let result = drain.await;
+            let mut tail = String::new();
+            reader.read_to_string(&mut tail).unwrap();
+            if elapsed == 99 {
+                result.unwrap();
+                assert_eq!(tail, "{\"type\":\"stopped\"}\n");
+            } else {
+                assert!(tail.is_empty(), "late output {tail:?}");
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "stdout: shutdown drain timed out after 100 ms; required output incomplete"
+                );
+            }
+            assert_eq!(start.elapsed(), delay);
         }
     }
     #[tokio::test]
