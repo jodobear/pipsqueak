@@ -95,16 +95,24 @@ async def trial(command, out, nested):
             await visible('Compose reply')
             text = 'a[hn]gcq café'
             tty.send(text.encode())
-            await visible('Compose reply', text)
+            # The direct reply belongs to the primary author. It already
+            # advanced that feed when the nested chain became visible.
+            before = int(nested)
+            selected = 'selected ' + parent['id'][:12]
+            await visible(f'Feed: {before} new', 'Compose reply', selected, text)
+            (out / 'before.txt').write_text(screen())
             await peer.deliver('feed', 'EVENT', arrival)
-            await visible('Feed: 1 new', 'Compose reply', text)
+            await visible(f'Feed: {before + 1} new', 'Compose reply', selected, text)
+            (out / 'after.txt').write_text(screen())
             start = int(time.time())
             tty.send(b'\r\x19')
             await visible('Ctrl-Y save', 'Root   ' + root['id'], 'Parent ' + parent['id'],
                           'By     ' + root['pubkey'], 'By     ' + parent['pubkey'], 'Author ' + author, text)
-            expected_authors = sorted([root['pubkey'], parent['pubkey']])
-            require(sorted(row[7:].strip() for row in screen().splitlines() if row.startswith('By     ')) ==
-                    expected_authors, 'wrong review authors')
+            ancestry = [row.rstrip() for row in screen().splitlines()
+                        if row.startswith(('Root   ', 'Parent ', 'By     '))]
+            require(ancestry == ['Root   ' + root['id'], 'By     ' + root['pubkey'],
+                                 'Parent ' + parent['id'], 'By     ' + parent['pubkey']],
+                    'wrong ancestry or author order in review')
             require(not draft.exists(), 'approved before review')
             if not nested:
                 require('older coverage unknown' in screen(), 'coverage hidden during review')
