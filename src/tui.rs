@@ -2106,7 +2106,7 @@ mod tests {
         .unwrap();
         for reply in [false, true] {
             let mut view = View::default();
-            view.timeline(&page(&[parent.clone()]));
+            view.timeline(&page(std::slice::from_ref(&parent)));
             view.continuity = "coverage unresolved".into();
             if reply {
                 let mut child = View {
@@ -2118,7 +2118,7 @@ mod tests {
                 child.selected = Some(note.as_event().id.clone());
                 view.thread = Some(Box::new(child));
             } else {
-                view.timeline(&page(&[note.clone()]));
+                view.timeline(&page(std::slice::from_ref(&note)));
                 view.full_note = true;
             }
             for (index, columns) in [2, 3, 4, 5, 6, 13].into_iter().enumerate() {
