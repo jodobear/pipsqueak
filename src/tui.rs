@@ -1094,7 +1094,17 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             status.push_str(" · ");
             status.push_str(detail);
         } else if let Some(id) = &view.selected {
-            *status = format!("{count} notes · {brief} · selected {}", &id[..12]);
+            let id = &id[..12];
+            let updates = view.updates;
+            let position = view.index() + 1;
+            let choices = [
+                format!("{count} notes {updates} new {position}/{count} selected {id} {brief}"),
+                format!("{count} notes {updates} new {brief} · selected {id}"),
+                format!("{position}/{count} {updates} new {brief} selected {id}"),
+            ];
+            if let Some(summary) = choices.into_iter().find(|s| s.chars().count() < columns) {
+                *status = summary;
+            }
         }
     }
     let body_rows = rows.saturating_sub(footer + 2);
@@ -3536,13 +3546,34 @@ mod tests {
             let text = snapshot(&mut output, &root, &replies, 1).await;
             assert!(!text.contains("second level"));
             assert!(text.contains("missing parent in these results"));
-            let compact = String::from_utf8(frame(&output.view.borrow(), 56, 8)).unwrap();
-            assert!(compact.contains(&format!(
-                "Missing parent · selected {}",
-                &root.as_event().id[..12]
-            )));
+            // The last column stays blank. Never clip a notice halfway through.
+            let full = text
+                .split_once("\x1b[2;1h")
+                .unwrap()
+                .1
+                .split_once("\x1b[0m")
+                .unwrap()
+                .0;
+            let width = full.chars().count();
+            let at = |cols| String::from_utf8(frame(&output.view.borrow(), cols, 8)).unwrap();
+            assert!(at(width + 1).contains("Missing parent in these results"));
+            assert!(!at(width).contains("in these result"));
             assert!(!text.contains("bounded"));
 
+            let mut partial = replies.clone();
+            partial.push(verified(&input["single"]));
+            snapshot(&mut output, &root, &partial, 2).await;
+            for cols in [56, 63, 80, 120] {
+                let text = String::from_utf8(frame(&output.view.borrow(), cols, 8)).unwrap();
+                for shown in ["2 notes", "1 new", "1/2", "Missing parent"] {
+                    assert!(text.contains(shown), "{cols}: missing {shown}");
+                }
+                assert!(text.contains(&format!("selected {}", &root.as_event().id[..12])));
+            }
+
+            let narrow = String::from_utf8(frame(&output.view.borrow(), 50, 8)).unwrap();
+            assert!(narrow.contains(&format!("selected {}", &root.as_event().id[..12])));
+            assert!(narrow.contains("Missing parent") && narrow.contains("1 new"));
             replies.push(parent.clone());
             let text = snapshot(&mut output, &root, &replies, 4).await;
             assert!(text.contains("reply depth 3"));
@@ -3693,6 +3724,25 @@ mod tests {
             );
             let (depths, notice) = crate::thread::conversation(&root, &mut page);
             assert_eq!(notice, Some(crate::thread::Notice::BoundedView));
+            let mut output = Projection::default();
+            output
+                .timeline(&self::page(std::slice::from_ref(&root)))
+                .unwrap();
+            command(&mut Keys::default(), &output, b"n");
+            let g = output.view.borrow().thread_generation;
+            output
+                .thread_update(Update::Nested(g, page.clone(), depths.clone(), notice))
+                .unwrap();
+            let render = |cols| String::from_utf8(frame(&output.view.borrow(), cols, 28)).unwrap();
+            assert!(render(120).contains("Bounded view · 50 notes"));
+            let id = &root.as_event().id[..12];
+            for cols in [55, 56] {
+                assert!(
+                    render(cols)
+                        .contains(&format!("50 notes 0 new 1/50 selected {id} Bounded view"))
+                );
+            }
+            assert!(render(54).contains(&format!("50 notes 0 new Bounded view · selected {id}")));
             assert_eq!(depths.len(), 50);
             assert_eq!(depths[0], 0);
             assert_eq!(&depths[1..], &[1; 49]);
