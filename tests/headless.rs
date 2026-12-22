@@ -517,6 +517,169 @@ fn input_validation_and_verified_cache() {
     assert!(load_cache(&other).unwrap().is_empty());
 }
 
+fn public_args() -> Vec<String> {
+    [
+        "--author",
+        AUTHOR,
+        "--timeout-ms",
+        "2000",
+        "--public-read",
+        "wss://relay.example.org/",
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+#[test]
+fn public_read_requires_explicit_isolated_destinations() {
+    let base = public_args();
+    assert!(Config::parse(base.clone()).is_ok());
+    for (flag, value) in [
+        ("--relay", "ws://127.0.0.1:12345/"),
+        ("--cache", "cache"),
+        ("--checkpoint-in", "state"),
+        ("--checkpoint-out", "output"),
+        ("--reconnect-attempts", "1"),
+        ("--public-read", "wss://relay.example.org/"),
+        ("--public-read", "ws://127.0.0.1:12345/"),
+        ("--public-read", "wss://127.0.0.1/"),
+        ("--public-read", "wss://user:pass@relay.example.org/"),
+        ("--public-read", "wss://relay.example.org/?secret"),
+    ] {
+        let mut input = base.clone();
+        input.extend([flag.into(), value.into()]);
+        assert!(Config::parse(input).is_err(), "{flag} {value}");
+    }
+    let mut mixed = vec!["--relay".into(), "ws://127.0.0.1:12345/".into()];
+    mixed.extend(base.clone());
+    assert!(Config::parse(mixed).is_err());
+    for draft in [
+        &["--draft-author", AUTHOR][..],
+        &["--draft-out", "out"],
+        &["--draft-author", AUTHOR, "--draft-out", "out"],
+    ] {
+        let mut save = base.clone();
+        save.push("--tui".into());
+        save.extend(draft.iter().map(|arg| arg.to_string()));
+        assert!(
+            Config::parse(save)
+                .unwrap_err()
+                .to_string()
+                .contains("--public-read")
+        );
+    }
+    let cache = Cache::new(NOTE);
+    assert!(Config::parse(args(&cache, &["wss://relay.example.org/".into()], 100)).is_err());
+    let mut single = base;
+    for n in 2..=9 {
+        single.extend([
+            "--public-read".into(),
+            format!("wss://relay{n}.example.org/"),
+        ]);
+        assert_eq!(Config::parse(single.clone()).is_ok(), n <= 8);
+    }
+}
+
+#[test]
+fn public_read_history_repair_only_targets_an_explicit_secondary_relay() {
+    let mut input = public_args();
+    input.extend(
+        [
+            "--tui",
+            "--history-manual",
+            "--public-read",
+            "wss://second.example.org/",
+            "--history-since",
+            "1",
+            "--history-until",
+            "10",
+            "--history-page-size",
+            "2",
+            "--history-requests",
+            "2",
+            "--history-deadline-ms",
+            "1000",
+            "--repair-relay",
+            "wss://second.example.org/",
+        ]
+        .map(str::to_owned),
+    );
+    assert!(Config::parse(input.clone()).unwrap().tui());
+    for denied in [
+        "wss://relay.example.org/",
+        "wss://other.example.org/",
+        "ws://127.0.0.1:7777/",
+    ] {
+        *input.last_mut().unwrap() = denied.into();
+        assert!(Config::parse(input.clone()).is_err(), "{denied}");
+    }
+}
+
+#[tokio::test]
+async fn public_read_discards_injected_cache_before_first_snapshot() {
+    let cache = Cache::new(NOTE);
+    let local = Config::parse(args(&cache, &["ws://127.0.0.1:1/".into()], 100)).unwrap();
+    for (config, expected) in [
+        (Config::parse(public_args()).unwrap(), json!([])),
+        (
+            Config::parse(args(&cache, &["ws://127.0.0.1:1/".into()], 100)).unwrap(),
+            json!([ID]),
+        ),
+    ] {
+        let injected = load_cache(&local).unwrap();
+        assert!(injected.get(ID).is_some());
+        let mut bytes = Vec::new();
+        let (_, mut changes) = injected.changes();
+        // Ready stop wins at the initial snapshot gate before any network demand.
+        applecider_timeline::run(config, injected, &mut bytes, async {
+            use futures::FutureExt;
+            let retired = matches!(changes.next().now_or_never(), Some(None));
+            assert_eq!(retired, expected == json!([]), "injected store lifetime");
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let records: Vec<Value> = serde_json::Deserializer::from_slice(&bytes)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            records,
+            [
+                json!({"type":"snapshot","phase":"cache","ids":expected}),
+                json!({"type":"stopped"})
+            ]
+        );
+    }
+    let fresh = load_cache(&Config::parse(public_args()).unwrap()).unwrap();
+    assert!(fresh.is_empty());
+    assert_eq!(fresh.revision(), 0);
+}
+
+#[test]
+fn public_read_help_names_grants_and_stop_controls() {
+    for flag in ["--help", "-h"] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        let help = String::from_utf8(output.stdout).unwrap();
+        for text in [
+            "--public-read wss://",
+            "--relay ws://",
+            "--cache",
+            "--tui",
+            "stop",
+            "q",
+            "AUTH",
+        ] {
+            assert!(help.contains(text), "{text}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn invalid_cache_never_contacts_relay() {
     let (listener, url) = listener().await;

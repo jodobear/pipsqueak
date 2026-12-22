@@ -1351,7 +1351,11 @@ pub async fn run_tui(mut config: Config, store: EventStore) -> Result<()> {
     let (commands_tx, commands_rx) = tokio::sync::mpsc::channel(256);
     projection.view.borrow_mut().commands = Some(commands_tx);
     *projection.commands.borrow_mut() = Some(commands_rx);
-    projection.view.borrow_mut().status = "Cache verified · connecting after first frame".into();
+    projection.view.borrow_mut().status = match config.mode {
+        crate::ReadMode::Loopback => "Cache verified · connecting after first frame",
+        crate::ReadMode::Public => "Public read · connecting after first frame",
+    }
+    .into();
     let (stop_tx, stop_rx) = oneshot::channel();
     let (_, close_rx) = oneshot::channel();
     let mut output = projection.clone();
