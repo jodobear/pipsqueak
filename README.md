@@ -107,7 +107,8 @@ request. Full-note indentation shrinks to leave one content cell at two or more
 columns when body rows are available. A wide glyph that cannot fit that cell
 appears as `?`; warning and small-terminal priorities remain unchanged.
 Primary-author metadata includes the current signed profile's `display_name`,
-falling back to `name`, alongside the unchanged public-key prefix and timestamp.
+falling back to `name`, after the full public-key prefix and timestamp.
+Compact rows omit the name.
 Names are untrusted claims, escaped with the same terminal rules as note text;
 they grant no routing authority. Stale or invalid profiles cannot replace the
 current name. A signed current profile with unreadable JSON clears the old name

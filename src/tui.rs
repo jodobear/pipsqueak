@@ -888,11 +888,19 @@ fn shortcuts(feed: &View, view: &View, width: usize) -> String {
     row
 }
 
-fn note_heading(selected: bool, author: &str, second: u64, width: usize) -> String {
+fn note_heading(
+    selected: bool,
+    author: &str,
+    second: u64,
+    width: usize,
+    role: &str,
+    profile: &str,
+) -> String {
     let marker = if selected { ">" } else { " " };
     let full = format!("{marker} by {author}  ·  unix {second}");
     if full.chars().count() <= width {
-        return full;
+        // A profile name can look like a timestamp. Keep it after the full heading.
+        return format!("{full}{role}{profile}");
     }
     // The author is a hex prefix. Never turn a clipped Unix time into another time.
     let stamp = format!(" unix {second}");
@@ -1111,8 +1119,10 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
                 &event.pubkey[..12],
                 event.created_at,
                 columns.saturating_sub(1),
+                &role,
+                &profile,
             );
-            lines.push((selected, format!("{heading}{role}{profile}")));
+            lines.push((selected, heading));
             if view.full_note {
                 let wrapped = view
                     .with_note(columns, |layout| {
@@ -2598,12 +2608,15 @@ mod tests {
             (37, "> by abcdef012345  ·  unix 1700004001"),
         ] {
             assert_eq!(
-                clipped(&note_heading(true, author, 1700004001, width), width),
+                clipped(
+                    &note_heading(true, author, 1700004001, width, "", ""),
+                    width
+                ),
                 expected
             );
         }
         assert_eq!(
-            note_heading(false, author, u64::MAX, 29),
+            note_heading(false, author, u64::MAX, 29, "", ""),
             "  by abcdef012345"
         );
     }
@@ -2828,6 +2841,11 @@ mod tests {
             ),
             (2, r#"{"display_name":" ","name":" \t"}"#, None),
             (3, r#"{"name":"Fallback"}"#, Some("Fallback")),
+            (
+                4,
+                r#"{"display_name":"unix 9999999999"}"#,
+                Some("unix 9999999999"),
+            ),
         ] {
             let signed = EventBuilder::new(Kind::Metadata, content)
                 .custom_created_at(Timestamp::from_secs(200 + index))
@@ -2843,6 +2861,19 @@ mod tests {
             assert_eq!(label.name.as_deref(), expected);
             assert_eq!(label.author, fallback_author);
             assert!(!label.unreadable);
+        }
+        let signed = EventBuilder::new(Kind::TextNote, "Signed note")
+            .custom_created_at(Timestamp::from_secs(1700004001))
+            .finalize(&keys)
+            .unwrap();
+        let note = verified(&serde_json::to_value(signed).unwrap());
+        fallback_projection.timeline(&page(&[note])).unwrap();
+        {
+            let view = fallback_projection.view.borrow();
+            let at = |cols| String::from_utf8(frame(&view, cols, 24)).unwrap();
+            assert!(at(80).contains("unix 1700004001 · unix 9999999999"));
+            assert!(at(28).contains("unix 1700004001"));
+            assert!(!at(27).contains("unix"));
         }
         let mut store = EventStore::new();
         let mut watch = store.watch_profile(author).unwrap();
