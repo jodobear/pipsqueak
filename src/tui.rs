@@ -922,9 +922,17 @@ fn interrupted_warning(primary: &str, secondary: &str, width: usize) -> String {
         if short.width() <= width {
             return short;
         }
-        let compact = format!("{} · secondary ended", summary.replace(" · ", " "));
-        if compact.width() <= width {
-            return compact;
+        let compact = summary.replace(" · ", " ");
+        let both = format!("{compact} · secondary ended");
+        if both.width() <= width {
+            return both;
+        }
+        let brief = compact
+            .replace("budget exhausted", "no retries")
+            .replace(" h next page", "");
+        let both = format!("{brief} · 2nd ended");
+        if both.width() <= width {
+            return both;
         }
     }
     if secondary.width() <= width {
@@ -983,10 +991,8 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             .unwrap_or(&feed.continuity);
         let (retry, source) = detail.split_once(" · last source ").unwrap_or((detail, ""));
         if feed.secondary.is_some() {
-            parts.push(format!(
-                "primary history {} · gaps {}",
-                feed.history, feed.history_gaps
-            ));
+            parts.push(format!("primary history {}", feed.history));
+            parts.push(format!("gaps {}", feed.history_gaps));
             if !retry.is_empty() {
                 parts.push(
                     retry
@@ -1007,10 +1013,19 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
                 format!("gaps {}", feed.history_gaps)
             });
         }
-        if !source.is_empty() {
-            parts.push(format!("last source {source}"));
+        // Keep counts whole. Drop separators before dropping a field.
+        let mut warning = parts.join(" · ");
+        if warning.chars().count() >= columns {
+            warning = parts.join(" ");
+            while parts.len() > 1 && warning.chars().count() >= columns {
+                parts.pop();
+                warning = parts.join(" ");
+            }
+        } else if !source.is_empty() {
+            warning.push_str(" · last source ");
+            warning.push_str(source);
         }
-        parts.join(" · ")
+        warning
     };
     if let Some(child) = &feed.secondary
         && !child.continuity.is_empty()
@@ -2763,6 +2778,14 @@ mod tests {
         assert!(text.contains("history interrupted · 1 unresolved gaps"));
         let compact = String::from_utf8(frame(&projection.view.borrow(), 77, 28)).unwrap();
         assert!(compact.contains("reconnect used 1/1 · history interrupted · gaps 1"));
+        projection.view.borrow_mut().history_gaps = 12;
+        for columns in [72, 73] {
+            let row = String::from_utf8(frame(&projection.view.borrow(), columns, 28)).unwrap();
+            assert!(
+                row.contains("gaps 12"),
+                "partial gap count at {columns} columns"
+            );
+        }
         let narrow = String::from_utf8(frame(&projection.view.borrow(), 13, 8)).unwrap();
         assert!(narrow.contains("! unresolved"));
     }
@@ -3765,6 +3788,18 @@ mod tests {
         assert!(!primary.contains("secondary"));
         assert!(primary.contains("history pending"));
         assert!(primary.contains("reconnect used 1/1"));
+        keys.consume(b"a", &mut output.view.borrow_mut());
+        output.emit(json!({"type":"history-end","end":"interrupted","unresolved_repairs":[{"resolved":false}]})).unwrap();
+        for retry in ["retry 1/1", "no retries"] {
+            let compact = String::from_utf8(frame(&output.view.borrow(), 80, 28)).unwrap();
+            assert!(compact.contains("primary history interrupted"));
+            assert!(compact.contains("gaps 1"));
+            assert!(compact.contains(retry));
+            assert!(compact.contains("2nd ended"));
+            output
+                .emit(json!({"type":"live-exhausted","relay":"ws://127.0.0.1:1"}))
+                .unwrap();
+        }
     }
 }
 
