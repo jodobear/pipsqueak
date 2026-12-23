@@ -1535,6 +1535,9 @@ async fn interact(
 /// Reuses the headless runtime's verified ingestion, driver ownership and shutdown.
 /// Frames coalesce; terminal writes never block the runtime. Exit drains for 200 ms.
 pub async fn run_tui(mut config: Config, store: EventStore) -> Result<()> {
+    if config.preview() {
+        return Err("follow-list preview has no terminal view".into());
+    }
     let store = crate::Recovered::start(&config, store)?;
     let mut signals = Signals::open()?;
     let mut terminal = Terminal::open(&signals)?;

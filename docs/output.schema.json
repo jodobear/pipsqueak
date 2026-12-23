@@ -794,6 +794,359 @@
         }
       },
       "additionalProperties": true
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "owner",
+        "sources",
+        "request",
+        "future_seconds",
+        "message_bytes",
+        "frame_bytes",
+        "candidates_per_source",
+        "max_authors",
+        "max_request_bytes",
+        "timeout_ms",
+        "at"
+      ],
+      "properties": {
+        "type": {
+          "const": "follows-start"
+        },
+        "owner": {
+          "$ref": "#/$defs/id"
+        },
+        "sources": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8
+        },
+        "request": {
+          "type": "object",
+          "required": [
+            "authors",
+            "kinds",
+            "limit"
+          ],
+          "properties": {
+            "authors": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 1,
+              "items": {
+                "$ref": "#/$defs/id"
+              }
+            },
+            "kinds": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 1,
+              "items": {
+                "const": 3
+              }
+            },
+            "limit": {
+              "const": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        "future_seconds": {
+          "const": 900
+        },
+        "message_bytes": {
+          "const": 16384
+        },
+        "frame_bytes": {
+          "const": 16384
+        },
+        "candidates_per_source": {
+          "const": 1
+        },
+        "max_authors": {
+          "const": 128
+        },
+        "max_request_bytes": {
+          "const": 9216
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600000
+        },
+        "at": {
+          "$ref": "#/$defs/count"
+        }
+      },
+      "additionalProperties": true
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "source",
+        "relay",
+        "received",
+        "end",
+        "complete"
+      ],
+      "properties": {
+        "type": {
+          "const": "follows-source"
+        },
+        "source": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 7
+        },
+        "relay": {
+          "type": "string"
+        },
+        "received": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2
+        },
+        "end": {
+          "enum": [
+            "eose",
+            "deadline",
+            "incomplete",
+            "lagged",
+            "failed",
+            "oversend",
+            "unmatched",
+            "invalid",
+            "unreadable",
+            "closed",
+            "unknown",
+            "cancelled"
+          ]
+        },
+        "complete": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": true,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "end": {
+                "const": "eose"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "complete": {
+                "const": true
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "complete": {
+                "const": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "owner",
+        "event_id",
+        "part",
+        "authors"
+      ],
+      "properties": {
+        "type": {
+          "const": "follows-part"
+        },
+        "owner": {
+          "$ref": "#/$defs/id"
+        },
+        "event_id": {
+          "$ref": "#/$defs/id"
+        },
+        "part": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3
+        },
+        "authors": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/id"
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "owner",
+        "event_id",
+        "created_at",
+        "status",
+        "parts",
+        "authors",
+        "sources",
+        "complete",
+        "at"
+      ],
+      "properties": {
+        "type": {
+          "const": "follows-end"
+        },
+        "owner": {
+          "$ref": "#/$defs/id"
+        },
+        "event_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "created_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/count"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "enum": [
+            "ready",
+            "partial",
+            "future",
+            "malformed-p",
+            "too-many-authors",
+            "request-size",
+            "empty",
+            "missing"
+          ]
+        },
+        "parts": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4
+        },
+        "authors": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 128
+        },
+        "sources": {
+          "type": "array",
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 7
+          }
+        },
+        "complete": {
+          "type": "boolean"
+        },
+        "at": {
+          "$ref": "#/$defs/count"
+        }
+      },
+      "additionalProperties": true,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "complete": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "status": {
+                "enum": [
+                  "ready",
+                  "empty"
+                ]
+              },
+              "event_id": {
+                "$ref": "#/$defs/id"
+              },
+              "created_at": {
+                "$ref": "#/$defs/count"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "empty"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "authors": {
+                "const": 0
+              },
+              "parts": {
+                "const": 0
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "missing"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "event_id": {
+                "type": "null"
+              },
+              "created_at": {
+                "type": "null"
+              },
+              "authors": {
+                "const": 0
+              },
+              "parts": {
+                "const": 0
+              },
+              "complete": {
+                "const": false
+              }
+            }
+          }
+        }
+      ]
     }
   ],
   "$defs": {

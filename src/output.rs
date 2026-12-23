@@ -426,6 +426,9 @@ pub async fn run_stdout(
             shared.stopping();
             result
         };
+        if config.preview() {
+            return crate::follows::run(config, &mut writer, stop).await;
+        }
         let store = crate::Recovered::start(&config, store)?;
         let store = crate::run_inner(
             config,
