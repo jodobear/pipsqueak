@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- Add `--offline DIR --tui` for a trusted private immutable single-author fixture.
+  Verify the opened checkpoint generation and strict metadata before presentation.
+  Local pages, full notes and quit do not grant network or save permission.
+  Preserve unknown versus unresolved coverage and exact saved gap counts.
+
 - Add opt-in `--home --tui` for a frozen verified follow list. Keep local pages,
   note authors, nested conversations and source interruption warnings. Initial
   note transport requires timely local leases. No owner profiles, automatic list

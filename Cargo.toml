@@ -5,6 +5,8 @@ edition = "2024"
 rust-version = "1.100"
 
 [dependencies]
+bitcoin_hashes = "=1.2.0"
+serde = { version = "=1.0.230", features = ["derive"] }
 applecider = { git = "https://github.com/jodobear/rustic-applesauce", rev = "5113dc914dfa5c5e1181ebd6e5bb910323332387" }
 nostr = { version = "=0.45.11", default-features = false, features = ["std"] }
 futures = "0.3"

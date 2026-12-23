@@ -67,6 +67,7 @@ struct HomeContext {
 #[derive(Default)]
 struct View {
     home: Option<HomeContext>,
+    offline: Option<crate::offline::Info>,
     editor: Option<Editor>,
     page: Option<Timeline>,
     pages: crate::pages::Pages,
@@ -191,6 +192,10 @@ impl View {
         }
     }
     fn request_history(&mut self) {
+        if self.offline.is_some() {
+            self.local_status("History unavailable offline");
+            return;
+        }
         if self.history_ended {
             return;
         }
@@ -221,6 +226,10 @@ impl View {
         self.open_replies(false);
     }
     fn open_replies(&mut self, nested: bool) {
+        if self.offline.is_some() {
+            self.local_status("Conversations unavailable offline");
+            return;
+        }
         if self.thread.is_some() {
             return;
         }
@@ -790,6 +799,11 @@ fn clipped(text: &str, columns: usize) -> String {
         })
         .collect()
 }
+// Structured home/offline fields are either shown whole or omitted.
+fn whole_field_fits(text: &str, columns: usize) -> bool {
+    unicode_width::UnicodeWidthStr::width(text) < columns
+        && clipped(text, columns.saturating_sub(1)) == text
+}
 // One sanitized selected note and a sparse row index per view, never a render queue.
 struct CachedNote {
     id: String,
@@ -900,6 +914,16 @@ fn shortcuts(feed: &View, view: &View, width: usize) -> String {
         ]);
     }
 
+    if feed.offline.is_some() {
+        return first_fit(&[
+            "j/k ↑/↓ move · g newest · q quit · v full · [/] pages",
+            "q quit j/k move [/] pages g newest v full",
+            "q quit j/k move [/] pages",
+            "q quit · j/k",
+            "q quit",
+            "q",
+        ]);
+    }
     let thread = feed.thread.is_some();
     let back = thread || feed.secondary.is_some();
     let author = feed.secondary_author.is_some() && feed.secondary.is_none();
@@ -1062,7 +1086,20 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
                 "Home".into(),
             ]
             .into_iter()
-            .find(|label| label.chars().count() < columns)
+            .find(|label| whole_field_fits(label, columns))
+            .unwrap_or_default()
+        } else if let Some(info) = &feed.offline {
+            [
+                format!(
+                    "Applecider / offline owner {} · saved unix {}",
+                    &info.owner[..12],
+                    info.saved_at
+                ),
+                format!("Offline · owner {}", &info.owner[..12]),
+                "Offline".into(),
+            ]
+            .into_iter()
+            .find(|label| whole_field_fits(label, columns))
             .unwrap_or_default()
         } else {
             "Applecider / verified feed".into()
@@ -1196,6 +1233,14 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
         }
     }
 
+    if let Some(info) = &feed.offline {
+        let full = format!("coverage {} · gaps {}", info.coverage, info.gaps);
+        continuity = if full.chars().count() < columns {
+            full
+        } else {
+            format!("coverage {}", info.coverage)
+        };
+    }
     let footer = if continuity.is_empty() { 2 } else { 3 };
     let count = view.page.as_ref().map_or(0, |p| p.events.len());
     lines.push((
@@ -1215,7 +1260,7 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
                 ))
         ),
     ));
-    if feed.home.is_some() {
+    if feed.home.is_some() || feed.offline.is_some() {
         let position = if count == 0 { 0 } else { view.index() + 1 };
         let selected = view
             .page
@@ -1234,7 +1279,7 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             format!("{position}/{count}"),
         ]
         .into_iter()
-        .find(|label| label.chars().count() < columns)
+        .find(|label| whole_field_fits(label, columns))
         .unwrap_or_default();
     }
     if view.pages.used || view.pages.total() > crate::pages::SIZE {
@@ -1244,7 +1289,9 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             view.pages.start + count,
             view.pages.total()
         );
-        if feed.home.is_none() || lines[1].1.chars().count() + retained.chars().count() < columns {
+        if (feed.home.is_none() && feed.offline.is_none())
+            || whole_field_fits(&format!("{}{retained}", lines[1].1), columns)
+        {
             lines[1].1.push_str(&retained);
         }
     }
@@ -1375,6 +1422,8 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             false,
             if columns >= 20 {
                 continuity.clone()
+            } else if let Some(info) = &feed.offline {
+                format!("! {}", info.coverage)
             } else {
                 "! unresolved".into()
             },
@@ -1384,6 +1433,23 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
         false,
         if editing {
             "Editing unsigned reply".into()
+        } else if let Some(info) = &feed.offline {
+            if columns < 35 || rows < 7 {
+                format!("stale g{}", info.gaps)
+            } else {
+                [
+                    format!(
+                        "stale · saved unix {} · {} · refresh unavailable",
+                        info.saved_at, info.time_basis
+                    ),
+                    format!("stale · saved unix {} · {}", info.saved_at, info.time_basis),
+                    format!("stale unix {} · {}", info.saved_at, info.time_basis),
+                    format!("stale unix {}", info.saved_at),
+                ]
+                .into_iter()
+                .find(|label| whole_field_fits(label, columns))
+                .unwrap_or_default()
+            }
         } else if columns < 35 || rows < 7 {
             let source_view = if feed.home.is_some() { feed } else { view };
             let notice = if source_view.retry_exhausted && feed.home.is_none() {
@@ -1696,6 +1762,30 @@ async fn interact(
             }
         }
     }
+}
+
+pub(crate) async fn run_offline(mut loaded: crate::offline::Loaded) -> Result<()> {
+    loaded.check_unchanged()?;
+    let page = loaded.page()?;
+    let projection = Projection::default();
+    {
+        let mut view = projection.view.borrow_mut();
+        view.offline = Some(loaded.info.clone());
+        view.retained_timeline(&page);
+        view.status = format!(
+            "Offline · refresh unavailable · saved-time basis: {}",
+            loaded.info.time_basis
+        );
+        view.continuity = "coverage unresolved".into();
+    }
+    loaded.check_unchanged()?;
+    let mut signals = Signals::open()?;
+    let mut terminal = Terminal::open(&signals)?;
+    // No Config, SDK owner, relay pool, command sender or persistence path.
+    let result = interact(&terminal, &projection, &mut signals).await;
+    let restored = terminal.restore().await;
+    result?;
+    restored
 }
 
 /// Open a raw alternate-screen feed. Cache must already have passed `load_cache`.
@@ -4752,6 +4842,136 @@ mod tests {
                 .iter()
                 .all(|event| event.as_event().id != old)
         );
+    }
+    #[test]
+    fn offline_view_keys_cannot_create_demand_or_hide_local_selection() {
+        let mut view = View {
+            offline: Some(crate::offline::Info {
+                owner: AUTHOR.into(),
+                saved_at: 1700000000,
+                time_basis: "fixture file mtime only".into(),
+                gaps: 2,
+                coverage: "unresolved".into(),
+            }),
+            ..Default::default()
+        };
+        view.retained_timeline(&page(&notes()));
+        let (thread, mut thread_rx) = tokio::sync::mpsc::channel(256);
+        let (ui, mut ui_rx) = tokio::sync::mpsc::channel(256);
+        view.commands = Some(thread);
+        view.ui_sender = Some(ui);
+        let selected = view.selected.clone();
+        let mut keys = Keys::default();
+        assert!(!keys.consume(b"\rnhac", &mut view));
+        assert!(view.thread.is_none() && view.secondary.is_none() && view.editor.is_none());
+        assert!(thread_rx.try_recv().is_err() && ui_rx.try_recv().is_err());
+        assert_eq!(view.selected, selected);
+        keys.consume(b"j", &mut view);
+        assert_ne!(view.selected, selected);
+        keys.consume(b"k", &mut view);
+        assert_eq!(view.selected, selected);
+        let wide = String::from_utf8(frame(&view, 120, 28)).unwrap();
+        assert!(wide.contains("offline owner"));
+        assert!(wide.contains("saved unix 1700000000"));
+        assert!(wide.contains("stale · saved unix"));
+        assert!(wide.contains("coverage unresolved"));
+        assert!(wide.contains("gaps 2"));
+        assert!(!shortcuts(&view, &view, 119).contains("replies"));
+        assert!(!shortcuts(&view, &view, 119).contains("history"));
+        assert!(wide.contains("fixture file mtime only"));
+        assert!(wide.contains("refresh unavailable"));
+        keys.consume(b"v", &mut view);
+        assert!(view.full_note);
+        keys.consume(b"v", &mut view);
+        assert!(!view.full_note);
+        assert!(keys.consume(b"q", &mut view));
+    }
+    #[test]
+    fn offline_tiny_frame_retains_warning_local_heading_and_quit() {
+        let mut view = View {
+            offline: Some(crate::offline::Info {
+                owner: AUTHOR.into(),
+                saved_at: 1700000000,
+                time_basis: "fixture file mtime only".into(),
+                gaps: 0,
+                coverage: "unknown".into(),
+            }),
+            ..Default::default()
+        };
+        view.retained_timeline(&page(&notes()));
+        let tiny = String::from_utf8(frame(&view, 13, 8)).unwrap();
+        assert!(tiny.contains("Offline"));
+        assert!(tiny.contains("! unknown"));
+        assert!(tiny.contains("stale g0"));
+        view.offline.as_mut().unwrap().coverage = "unresolved".into();
+        view.offline.as_mut().unwrap().gaps = 1000;
+        let gaps = String::from_utf8(frame(&view, 13, 8)).unwrap();
+        assert!(gaps.contains("! unresolved"));
+        assert!(gaps.contains("stale g1000"));
+        assert!(tiny.contains("q quit"));
+        let middle = String::from_utf8(frame(&view, 56, 24)).unwrap();
+        assert!(middle.contains(&format!("Offline · owner {}", &AUTHOR[..12])));
+        let header = middle
+            .split_once("\x1b[1;1H")
+            .unwrap()
+            .1
+            .split_once("\x1b[2;1H")
+            .unwrap()
+            .0;
+        assert_eq!(
+            header,
+            format!("\x1b[1mOffline · owner {}\x1b[0m", &AUTHOR[..12])
+        );
+        assert!(middle.contains(
+            "\x1b[23;1Hstale · saved unix 1700000000 · fixture file mtime only\x1b[0m\x1b[24;1H"
+        ));
+        let mut store = EventStore::new();
+        for line in include_str!("../dev/fixtures/pages.jsonl").lines() {
+            let event: Event = serde_json::from_str(line).unwrap();
+            if event.pubkey == AUTHOR {
+                store.insert(VerifiedEvent::try_from(event).unwrap(), None, u64::MAX);
+            }
+        }
+        let all = store.timeline(
+            &Filter {
+                authors: Some(vec![AUTHOR.into()]),
+                kinds: Some(vec![1]),
+                ..Default::default()
+            },
+            Capacity::new(65536).unwrap(),
+        );
+        assert_eq!(all.events.len(), 122);
+        let mut retained = View {
+            offline: view.offline.clone(),
+            ..Default::default()
+        };
+        retained.retained_timeline(&all);
+        let selected = &retained.selected.as_ref().unwrap()[..12];
+        for columns in [56, 63] {
+            let rendered = String::from_utf8(frame(&retained, columns, 24)).unwrap();
+            assert!(
+                rendered.contains(&format!(
+                    "\x1b[2;1H50 notes · 0 new · 1/50 · selected {selected}\x1b[0m\x1b[3;1H"
+                )),
+                "{rendered:?}"
+            );
+        }
+        let tiny = String::from_utf8(frame(&retained, 13, 8)).unwrap();
+        assert!(
+            tiny.contains("\x1b[2;1H1/50 · +0\x1b[0m\x1b[3;1H"),
+            "{tiny:?}"
+        );
+        retained.offline.as_mut().unwrap().time_basis = "漢".repeat(20);
+        let compact = String::from_utf8(frame(&retained, 56, 24)).unwrap();
+        assert!(
+            compact.contains("\x1b[23;1Hstale unix 1700000000\x1b[0m\x1b[24;1H"),
+            "{compact:?}"
+        );
+        let wide = String::from_utf8(frame(&retained, 120, 28)).unwrap();
+        assert!(wide.contains(&format!(
+            "stale · saved unix 1700000000 · {} · refresh unavailable\x1b[0m",
+            "漢".repeat(20)
+        )));
     }
 }
 

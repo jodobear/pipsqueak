@@ -125,12 +125,23 @@ a missing terminal means incomplete. Add --tui for a frozen-list live feed until
 No owner profiles, discovery, automatic list refresh or home persistence.
 In --author mode, live feed runs until stop or EOF on stdin.
 With --author --tui press q to quit.
+--offline DIR --tui reads one trusted private immutable local fixture generation.
+No source, timeout, save, refresh, export or other mode options are accepted.
+Local j/k, [/] pages, g, v and q only. Saved data grants no network permission.
+
 ";
 
 fn execute(args: Vec<String>) -> Result<()> {
     if matches!(args.as_slice(), [flag] if flag == "--help" || flag == "-h") {
         std::io::stdout().write_all(HELP.as_bytes())?;
         return Ok(());
+    }
+    if applecider_timeline::offline::Options::requested(&args) {
+        let options = applecider_timeline::offline::Options::parse(args)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        return runtime.block_on(applecider_timeline::offline::run(options));
     }
     let config = Config::parse(args)?;
     let store = load_cache(&config)?;
