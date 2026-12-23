@@ -28,6 +28,27 @@ def reading_offset(screen):
                   and not footer.startswith('Draft')) else 0
 
 
+def validated_reading_offset(screen):
+    offset = reading_offset(screen)
+    if not offset:
+        return 0
+    secondary = screen.row_text(screen.grid[0]).startswith('Pipsqueak / secondary author')
+    home = screen.row_text(screen.grid[0]).startswith('Pipsqueak / home owner')
+    for index in range(2, screen.rows - 2):
+        cells = screen.grid[index]
+        text = screen.row_text(cells)
+        if index == screen.rows - 3 and text.startswith('coverage '):
+            continue
+        labels = {2: {'FEEDS'}, 4: {'g primary newest' if secondary else
+                                   'g home newest' if home else 'g newest'},
+                  6: {'b back'} if secondary else {'', 'a author'}}
+        require(text[:18].rstrip() in labels.get(index, {''}) and text[18:20] == '│ ',
+                'literal sidebar or gutter differs')
+        require(not any(dict(cell.style).get('7') for cell in cells[:20]),
+                'sidebar borrowed reverse style')
+    return offset
+
+
 def last_row_ready(screen, expected=None):
     return screen.row_text(screen.grid[-1]).rstrip() == (expected or FEED_HELP.get(screen.cols))
 

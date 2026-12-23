@@ -64,7 +64,7 @@ class LayoutTests(unittest.TestCase):
 
     def test_wrong_selected_id_and_pane_offset(self):
         screen = self.screen()
-        screen.grid[1][34] = Cell('f')
+        screen.grid[1][screen.row_text(screen.grid[1]).index('a' * 12)] = Cell('f')
         with self.assertRaises(Failure): self.check(screen)
         screen = self.screen()
         screen.grid[2][20] = Cell('>')
