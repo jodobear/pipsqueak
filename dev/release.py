@@ -3,8 +3,10 @@
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 import tomllib
@@ -43,21 +45,71 @@ def validate(version):
     return manifest, notes
 
 
+def neutral_member(member):
+    member.uid = member.gid = 0
+    member.uname = member.gname = ""
+    return member
+
+
+def check_compiler_configuration():
+    cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")).resolve()
+    directories = [Path.cwd(), *Path.cwd().parents]
+    configs = {directory / ".cargo" / name for directory in directories
+               for name in ("config", "config.toml")}
+    configs.update(cargo_home / name for name in ("config", "config.toml"))
+    if "RUSTC_WRAPPER" not in os.environ and os.environ.get("CARGO_BUILD_RUSTC_WRAPPER"):
+        raise ValueError("Set RUSTC_WRAPPER explicitly for release preparation")
+    for path in sorted(configs):
+        if not path.is_file():
+            continue
+        config = tomllib.loads(path.read_text())
+        if "include" in config:
+            raise ValueError("Release preparation does not support Cargo config includes")
+        if "RUSTC_WRAPPER" not in os.environ and config.get("build", {}).get("rustc-wrapper"):
+            raise ValueError("Set RUSTC_WRAPPER explicitly for release preparation")
+
+
+def compiler_environment(scratch):
+    check_compiler_configuration()
+    env = os.environ.copy()
+    roots = [(Path.home(), "/build/home"),
+             (Path(tempfile.gettempdir()), "/build/tmp"),
+             (Path(env.get("CARGO_HOME", Path.home() / ".cargo")), "/cargo"),
+             (Path(env.get("RUSTUP_HOME", Path.home() / ".rustup")), "/rustup"),
+             (Path.cwd(), "/src/applecider-timeline"), (scratch, "/build")]
+    flags = ["--remap-path-prefix=" + str(path.resolve()) + "=" + replacement
+             for path, replacement in roots]
+    wrapper = scratch / "release-rustc"
+    # Cargo has already selected global/target/config flags when it invokes this
+    # wrapper. Do not replace either rustflags environment variable.
+    original = env.get("RUSTC_WRAPPER")
+    if original and "/" in original:
+        original = str(Path.cwd() / original)
+    wrapper.write_text("#!" + sys.executable + "\n"
+                       "import os, sys\n"
+                       "command = " + repr([original] if original else []) + " + sys.argv[1:] + " + repr(flags) + "\n"
+                       "os.execvpe(command[0], command, os.environ)\n")
+    wrapper.chmod(0o700)
+    env["RUSTC_WRAPPER"] = str(wrapper)
+    return env
+
+
 def build_artifacts(package, version, output, scratch):
     metadata = json.loads(run("cargo", "metadata", "--locked", "--no-deps", "--format-version=1"))
     targets = next(p for p in metadata["packages"] if p["name"] == package)["targets"]
     binaries = [t["name"] for t in targets if "bin" in t["kind"]]
     if not binaries:
         raise ValueError("No client binaries found")
-    run("cargo", "build", "--locked", "--release", "--bins", "--target", "x86_64-unknown-linux-gnu", "--target-dir", str(scratch / "target"))
+    run("cargo", "build", "--locked", "--release", "--bins", "--target", "x86_64-unknown-linux-gnu", "--target-dir", str(scratch / "target"), env=compiler_environment(scratch))
     with tarfile.open(output / f"{package}-{version}-x86_64-unknown-linux-gnu.tar.gz", "w:gz") as stream:
         for binary in binaries:
-            stream.add(scratch / "target/x86_64-unknown-linux-gnu/release" / binary, arcname=binary)
+            stream.add(scratch / "target/x86_64-unknown-linux-gnu/release" / binary, arcname=binary, filter=neutral_member)
     run("git", "archive", "--format=tar.gz", f"--prefix={package}-{version}/", "-o", str(output / f"{package}-{version}-source.tar.gz"), "HEAD")
 
 
 def prepare(version, output):
     manifest, notes = validate(version)
+    check_compiler_configuration()
     toolchain = run("rustc", "-Vv").strip()
     host = next((line[6:] for line in toolchain.splitlines() if line.startswith("host: ")), "")
     if host != "x86_64-unknown-linux-gnu":

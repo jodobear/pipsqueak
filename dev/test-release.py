@@ -60,6 +60,64 @@ class ReleaseTests(unittest.TestCase):
             self.assertFalse(output.exists())
 
 
+class CompilerEnvironmentChecks(unittest.TestCase):
+    def check_compiler_wrapper_preserves_flags_and_explicit_wrapper(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            values = {'HOME': str(root), 'CARGO_HOME': str(root / 'cargo'),
+                      'PATH': str(root) + os.pathsep + os.defpath,
+                      'RUSTFLAGS': '--cfg global_flag',
+                      'CARGO_ENCODED_RUSTFLAGS': '--cfg\x1fencoded_flag',
+                      'RUSTC_WORKSPACE_WRAPPER': 'workspace-wrapper',
+                      'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS': '--cfg target_flag'}
+            original = root / 'caller-wrapper'
+            dispatch = root / 'dispatch'
+            dispatch.write_text('#!' + sys.executable + '\nimport os, sys\n'
+                                'os.environ["CALLER_WRAPPER_SEEN"] = "yes" if os.path.basename(sys.argv[0]) == "caller-wrapper" else "wrong dispatch"\n'
+                                'os.execvpe(sys.argv[1], sys.argv[1:], os.environ)\n')
+            original.symlink_to(dispatch.name)
+            original.chmod(0o700)
+            child = root / 'dependency'
+            child.mkdir()
+            for mode in ('none', 'absolute', 'relative', 'bare'):
+                scratch = root / mode
+                scratch.mkdir()
+                wrappers = {'absolute': str(original), 'relative': './caller-wrapper',
+                            'bare': 'caller-wrapper'}
+                env = dict(values, **({'RUSTC_WRAPPER': wrappers[mode]} if mode != 'none' else {}))
+                with patch.dict(os.environ, env, clear=True), patch.object(Path, 'cwd', return_value=root):
+                    child_env = release.compiler_environment(scratch)
+                for key, value in values.items():
+                    self.assertEqual(child_env[key], value)
+                source = 'import os,sys,json;print(json.dumps([sys.argv[1:],os.environ.get("CALLER_WRAPPER_SEEN")]))'
+                output = subprocess.check_output([child_env['RUSTC_WRAPPER'], sys.executable,
+                                                  '-c', source, '--cfg', 'resolved_flag'],
+                                                 cwd=child, env=child_env, text=True)
+                arguments, seen = json.loads(output)
+                self.assertEqual(arguments[:2], ['--cfg', 'resolved_flag'])
+                self.assertEqual(seen, 'yes' if mode != 'none' else None)
+                self.assertEqual(len(arguments[2:]), 6)
+                self.assertTrue(all(item.startswith('--remap-path-prefix=') for item in arguments[2:]))
+
+    def check_implicit_wrapper_and_config_include_refused_before_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            config = root / '.cargo/config.toml'
+            config.parent.mkdir()
+            output = root / 'output'
+            for content in ('include = "other.toml"\n', '[build]\nrustc-wrapper = "private-wrapper"\n'):
+                config.write_text(content)
+                with patch.dict(os.environ, {'CARGO_HOME': str(root / '.cargo')}, clear=True), \
+                     patch.object(Path, 'cwd', return_value=root), \
+                     patch.object(release, 'validate', return_value=({}, '')), \
+                     patch.object(release, 'run') as command:
+                    expected = 'config includes' if content.startswith('include') else 'Set RUSTC_WRAPPER explicitly'
+                    with self.assertRaisesRegex(ValueError, expected):
+                        release.prepare('0.1.0', output)
+                    command.assert_not_called()
+                    self.assertFalse(output.exists())
+
+
 class PublishTests(unittest.TestCase):
     def validate(self, conclusion='success', workflow='.github/workflows/release.yml', tag_sha='a' * 40, tag_type='tag'):
         workflow_file = Path(__file__).resolve().parent.parent / '.github/workflows/publish.yml'
@@ -109,7 +167,7 @@ class PreparationTests(unittest.TestCase):
         self.runner.start()
         self.addCleanup(self.runner.stop)
 
-    def command(self, *args):
+    def command(self, *args, **kwargs):
         self.commands.append(args)
         if args[:2] == ('git', 'status'):
             return ''
@@ -150,6 +208,9 @@ class PreparationTests(unittest.TestCase):
         raise AssertionError(args)
 
     def test_successful_preparation_artifacts_and_checksums(self):
+        compiler = CompilerEnvironmentChecks()
+        compiler.check_compiler_wrapper_preserves_flags_and_explicit_wrapper()
+        compiler.check_implicit_wrapper_and_config_include_refused_before_output()
         output = self.root / 'out'
         release.prepare('0.1.0', output)
         identity = json.loads((output / 'release.json').read_text())
@@ -171,6 +232,8 @@ class PreparationTests(unittest.TestCase):
             with tarfile.open(output / f'{self.package}-0.1.0-{self.host}.tar.gz') as stream:
                 self.assertEqual(stream.extractfile(self.package).read(), b'fixture binary\n')
                 self.assertEqual(stream.getmember(self.package).mode & 0o111, 0o111)
+                member = stream.getmember(self.package)
+                self.assertEqual((member.uid, member.gid, member.uname, member.gname), (0, 0, '', ''))
             self.assertTrue((output / f'{self.package}-0.1.0-source.tar.gz').is_file())
             build = next(c for c in self.commands if c[:2] == ('cargo', 'build'))
             self.assertIn('--target', build)
