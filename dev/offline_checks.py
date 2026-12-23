@@ -1,5 +1,6 @@
 """Independent saved-note order, selection and read-only process checks."""
 import hashlib
+from layout_oracle import reading_offset
 import json
 import os
 import stat
@@ -28,11 +29,12 @@ def ordered(events, owner):
 def selected(screen, event):
     require('selected ' + event['id'][:12] in screen.row_text(screen.grid[1]),
             'offline selected identity differs')
+    offset = reading_offset(screen)
     row, _ = screen.token(event['content'])
-    require(row > 1 and dict(screen.grid[row - 1][0].style).get('7')
-            and screen.row_text(screen.grid[row - 1]).startswith('>'),
+    require(row > 1 and dict(screen.grid[row - 1][offset].style).get('7')
+            and screen.row_text(screen.grid[row - 1])[offset:].startswith('>'),
             'offline selection borrowed another row')
-    metadata = screen.row_text(screen.grid[row - 1]).rstrip()
+    metadata = screen.row_text(screen.grid[row - 1])[offset:].rstrip()
     require(metadata == '> by ' + event['pubkey'][:12] + '  ·  unix ' + str(event['created_at']),
             'offline selected author or timestamp differs')
     reverse_selected(screen)

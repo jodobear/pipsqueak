@@ -1,6 +1,8 @@
 """PTY acceptance for explicit secondary demand and bounded manual history."""
 from pathlib import Path
-import asyncio, json, sys, struct, hashlib, re
+import asyncio
+import json, sys, struct, hashlib, re
+from layout_oracle import reading_offset
 import thread_acceptance as ta
 from history_checks import close_peers, receipt
 from history_acceptance import retired
@@ -111,7 +113,7 @@ async def interrupted_secondary(image, out):
                 await c.wait(lambda: screen.drawn_after_resize and last_row_ready(screen, footer),
                              f'secondary resize to {cols}')
                 row = screen.row_text(screen.grid[2]).rstrip()
-                require(dict(screen.grid[2][0].style).get('7'), 'lost selection')
+                require(dict(screen.grid[2][reading_offset(screen)].style).get('7'), 'lost selection')
                 if cols >= 80:
                     require(all(part in warning() for part in ('coverage unresolved', 'primary live',
                             '1/1', 'secondary', 'interrupted')), 'clipped interruption')

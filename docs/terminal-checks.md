@@ -399,3 +399,21 @@ and receive a primary event while editing. One exports from the full note.
 The other selects a nested reply. Require the reviewed author, root, parent,
 timestamp and text to match the unsigned file. Check each subscription closes
 and the hint receives no contact.
+
+## Wide feed reading pane
+
+At 120 columns and 12 rows or larger, the feed reserves 18 columns for existing
+navigation hints and a two-column divider. Notes use the remaining width, with
+three preview rows and a blank row between cards. The selected heading alone is
+reversed. Header, coverage warning, status and shortcut rows keep the full width.
+At smaller sizes, in threads, full notes and the editor, the existing layout stays.
+
+The sidebar does not add routes or keys. In the configured secondary feed,
+`g` still closes the child and returns to the primary newest page. `b` returns
+without changing the primary selection. Author labels still come from verified
+keys; a primary profile name cannot label the secondary author.
+
+Run `python3 -B dev/test-layout.py` and `python3 -O -B dev/test-layout.py`, then
+`dev/check-hierarchy` with the built executable. The checker compares every row
+at 120×28 and 80×24, including the reading pane's selected style and the unchanged
+13×8 warning. Unit checks cover the 119/120-column and 11/12-row boundaries.
