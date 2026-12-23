@@ -177,6 +177,15 @@ impl<R: tokio::io::AsyncRead + Unpin> App<R> {
         send_stop: bool,
         exit_timeout: Duration,
     ) -> Result<Vec<Value>, String> {
+        self.try_finish_observed(send_stop, exit_timeout, None)
+            .await
+    }
+    async fn try_finish_observed(
+        &mut self,
+        send_stop: bool,
+        exit_timeout: Duration,
+        phase: Option<&str>,
+    ) -> Result<Vec<Value>, String> {
         // One deadline includes stop write, stopped acquisition, exit and stdout EOF.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         self.output.deadline = deadline;
@@ -218,14 +227,101 @@ impl<R: tokio::io::AsyncRead + Unpin> App<R> {
         })
         .await
         .unwrap_or_else(|_| Err("finish deadline".into()));
-        if result.is_err() {
-            self.reap_failure().await?;
+        if let Err(caller) = &result {
+            let Some(phase) = phase else {
+                self.reap_failure().await?;
+                return result;
+            };
+            // Sample the child before kill/reap can erase its original exit cause.
+            // Drain only stderr bytes already available. No new wait or deadline.
+            let pid = self.child.id();
+            let status = self.child.try_wait();
+            let mut diagnostic = Vec::new();
+            let mut stderr_state = "missing";
+            if let Some(stderr) = self.child.stderr.as_mut() {
+                std::future::poll_fn(|cx| {
+                    loop {
+                        if diagnostic.len() == 4097 {
+                            stderr_state = "budget";
+                            break;
+                        }
+                        let mut bytes = [0; 512];
+                        let capacity = bytes.len().min(4097 - diagnostic.len());
+                        let mut buffer = tokio::io::ReadBuf::new(&mut bytes[..capacity]);
+                        match tokio::io::AsyncRead::poll_read(
+                            std::pin::Pin::new(&mut *stderr),
+                            cx,
+                            &mut buffer,
+                        ) {
+                            std::task::Poll::Pending => {
+                                stderr_state = "pending";
+                                break;
+                            }
+                            std::task::Poll::Ready(Err(error)) => {
+                                eprintln!("finish child pid={pid:?} stderr_read_error={error}");
+                                stderr_state = "read-error";
+                                break;
+                            }
+                            std::task::Poll::Ready(Ok(())) => {
+                                if buffer.filled().is_empty() {
+                                    stderr_state = "eof";
+                                    break;
+                                }
+                                diagnostic.extend_from_slice(buffer.filled());
+                            }
+                        }
+                    }
+                    std::task::Poll::Ready(())
+                })
+                .await;
+            }
+            eprintln!(
+                "finish before_cleanup phase={phase} pid={pid:?} caller_error={caller:?} child_status={status:?} stderr_state={stderr_state} stderr={:?}",
+                String::from_utf8_lossy(&diagnostic)
+            );
+            let cleanup = self.reap_failure().await;
+            eprintln!("finish after_cleanup phase={phase} pid={pid:?} cleanup={cleanup:?}");
+            return Err(format!(
+                "{caller}; phase={phase}; child_status={status:?}; stderr_state={stderr_state}; stderr={:?}; cleanup={cleanup:?}",
+                String::from_utf8_lossy(&diagnostic)
+            ));
         }
         result
     }
     async fn finish(&mut self, send_stop: bool) -> Vec<Value> {
         self.try_finish(send_stop).await.unwrap()
     }
+}
+
+#[tokio::test]
+async fn checkpoint_failure_observer_preserves_eof_child_diagnostic_and_phase() {
+    let mut command = Command::new("/bin/sh");
+    command.args([
+        "-c",
+        "printf 'controlled checkpoint diagnostic\\n' >&2; exit 23",
+    ]);
+    let mut app = App::spawn(command);
+    // Synchronize on real exit. Do not guess when stderr became available.
+    let status = timeout(Duration::from_secs(3), app.child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.code(), Some(23));
+    let error = app
+        .try_finish_observed(false, Duration::from_secs(3), Some("controlled/EOF"))
+        .await
+        .unwrap_err();
+    assert!(error.starts_with("unexpected stdout EOF;"), "{error}");
+    assert!(error.contains("phase=controlled/EOF"), "{error}");
+    assert!(error.contains("child_status=Ok(Some("), "{error}");
+    assert!(error.contains("stderr_state=eof"), "{error}");
+    assert!(
+        error.contains("controlled checkpoint diagnostic"),
+        "{error}"
+    );
+    assert!(error.contains("cleanup=Ok(())"), "{error}");
+    assert_eq!(app.child.try_wait().unwrap().unwrap().code(), Some(23));
+    assert!(app.input.is_none());
 }
 
 #[tokio::test]
@@ -3368,13 +3464,24 @@ async fn checkpoint_two_process_live_restore_keeps_sources_and_fresh_scope() {
     let mut options = args(&cache, std::slice::from_ref(&old_url), 1000);
     options.extend(["--checkpoint-out".into(), saved.to_str().unwrap().into()]);
     let mut app = App::start(&options);
+    eprintln!(
+        "checkpoint phase=A pid={:?} action=start-save",
+        app.child.id()
+    );
     loop {
         let r = app.next().await;
         if r["type"] == "snapshot" && r["ids"] == json!([ID]) {
             break;
         }
     }
-    app.finish(true).await;
+    eprintln!(
+        "checkpoint phase=A pid={:?} action=stop-save",
+        app.child.id()
+    );
+    app.try_finish_observed(true, Duration::from_secs(3), Some("A/save"))
+        .await
+        .unwrap();
+    eprintln!("checkpoint phase=A action=stopped-save");
     timeout(Duration::from_secs(3), peer)
         .await
         .unwrap()
@@ -3390,6 +3497,10 @@ async fn checkpoint_two_process_live_restore_keeps_sources_and_fresh_scope() {
     options[0] = "--checkpoint-in".into();
     options[1] = saved.to_str().unwrap().into();
     let mut app = App::start(&options);
+    eprintln!(
+        "checkpoint phase=B pid={:?} action=start-restore",
+        app.child.id()
+    );
     assert_eq!(
         app.next().await,
         json!({"type":"snapshot","phase":"cache","ids":[ID]})
@@ -3401,7 +3512,14 @@ async fn checkpoint_two_process_live_restore_keeps_sources_and_fresh_scope() {
             break;
         }
     }
-    app.finish(false).await;
+    eprintln!(
+        "checkpoint phase=B pid={:?} action=eof-restore",
+        app.child.id()
+    );
+    app.try_finish_observed(false, Duration::from_secs(3), Some("B/restore"))
+        .await
+        .unwrap();
+    eprintln!("checkpoint phase=B action=stopped-restore");
     timeout(Duration::from_secs(3), peer)
         .await
         .unwrap()
