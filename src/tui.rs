@@ -989,6 +989,7 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
         .secondary
         .as_ref()
         .filter(|child| !child.continuity.is_empty());
+    let editing = feed.editor.as_ref().is_some_and(Editor::active);
     let mut continuity = if feed.history.is_empty() && feed.history_gaps == 0 {
         if feed.secondary.is_some() && !feed.continuity.is_empty() {
             let detail = feed
@@ -1000,6 +1001,13 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             feed.continuity.clone()
         }
     } else {
+        let history = if editing {
+            feed.history
+                .strip_suffix(" · h next page")
+                .unwrap_or(&feed.history)
+        } else {
+            &feed.history
+        };
         let mut parts = vec!["coverage unresolved".to_owned()];
         let detail = feed
             .continuity
@@ -1007,7 +1015,7 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             .unwrap_or(&feed.continuity);
         let (retry, source) = detail.split_once(" · last source ").unwrap_or((detail, ""));
         if feed.secondary.is_some() {
-            parts.push(format!("primary history {}", feed.history));
+            parts.push(format!("primary history {history}"));
             parts.push(format!("gaps {}", feed.history_gaps));
             if !retry.is_empty() {
                 parts.push(
@@ -1020,7 +1028,7 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             if !retry.is_empty() {
                 parts.push(retry.to_owned());
             }
-            parts.push(format!("history {}", feed.history));
+            parts.push(format!("history {history}"));
             let detail = format!("{} unresolved gaps", feed.history_gaps);
             let long = format!("{} · {detail}", parts.join(" · "));
             parts.push(if long.chars().count() < columns {
@@ -1034,7 +1042,12 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
         if interruption.is_none() && warning.chars().count() >= columns {
             // Drop the paging hint before losing a gap count or a live outcome.
             let compact = |parts: &[String]| parts.join(" ").replace(" · h next page", "");
-            warning = compact(&parts);
+            if is_secondary && retry.is_empty() {
+                warning = warning.replace(" · ", " ");
+            }
+            if warning.chars().count() >= columns {
+                warning = compact(&parts);
+            }
             while parts.len() > 1 && warning.chars().count() >= columns {
                 parts.pop();
                 warning = compact(&parts);
@@ -1216,7 +1229,7 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
     }
     lines.push((
         false,
-        if feed.editor.as_ref().is_some_and(Editor::active) {
+        if editing {
             "Editing unsigned reply".into()
         } else if columns < 35 || rows < 7 {
             let notice = if view.retry_exhausted {
@@ -4002,6 +4015,84 @@ mod tests {
             output.view.borrow_mut().close_secondary();
             let text = String::from_utf8(frame(&output.view.borrow(), 80, 28)).unwrap();
             assert!(text.contains(outcome), "default feed outcome lost: {text}");
+        }
+    }
+
+    #[test]
+    fn secondary_view_shows_the_ready_history_key_at_63_columns() {
+        use super::thread_tests::{fixtures, verified};
+
+        let (bundle, extra) = fixtures();
+        let primary = verified(&bundle["root"]);
+        let secondary = verified(&extra["events"]["cross"]);
+        let mut output = Projection::default();
+        output.timeline(&page(&[primary])).unwrap();
+        output.view.borrow_mut().manual_history = true;
+        output.view.borrow_mut().secondary_author = Some(secondary.as_event().pubkey.clone());
+        output.secondary_timeline(0, &page(&[secondary])).unwrap();
+        output.view.borrow_mut().open_secondary();
+        output.emit(json!({"type":"history-ready"})).unwrap();
+
+        let at = |output: &Projection, cols, rows| {
+            String::from_utf8(frame(&output.view.borrow(), cols, rows)).unwrap()
+        };
+        for cols in [56, 80, 120, 63, 60, 61] {
+            let text = at(&output, cols, 8);
+            let row = |n: usize| {
+                text.split_once(&format!("\x1b[{n};1H"))
+                    .unwrap()
+                    .1
+                    .split_once("\x1b[0m")
+                    .unwrap()
+                    .0
+            };
+            let warning = row(6);
+            let keys = row(8);
+            assert!(row(1).contains("secondary author"));
+            assert!(row(3).starts_with("\x1b[7m> by "));
+            assert!(row(7).starts_with("Status: "));
+            for part in ["coverage unresolved", "primary history ready", "gaps 0"] {
+                assert!(warning.contains(part), "{cols}: {warning:?}");
+            }
+            for key in ["q quit", "back", "j/k", "[/] pages", "replies", "n nested"] {
+                assert!(keys.contains(key), "{cols}: {keys:?}");
+            }
+            assert_eq!(warning.contains("h next page"), cols >= 61, "{warning:?}");
+            if cols >= 63 {
+                assert!(keys.contains("g newest"));
+            }
+            if cols >= 80 {
+                assert!(keys.contains("v full"));
+            }
+        }
+
+        {
+            let mut view = output.view.borrow_mut();
+            view.cached = true;
+            view.editor = Some(draft_editor());
+        }
+        let mut keys = Keys::default();
+        keys.consume(b"ch", &mut output.view.borrow_mut());
+        for cols in [63, 80, 120] {
+            let text = at(&output, cols, 8);
+            assert!(text.contains("Editing unsigned reply"));
+            assert!(text.contains("primary history ready") && text.contains("gaps 0"));
+            assert!(!text.contains("h next page") && !text.contains("h history"));
+        }
+        keys.consume(b"\x07", &mut output.view.borrow_mut());
+        assert!(at(&output, 63, 8).contains("h next page"));
+
+        let tiny = at(&output, 13, 8);
+        assert!(tiny.contains("\x1b[6;1H! unresolved\x1b[0m"));
+        assert!(tiny.ends_with("\x1b[8;1Hq quit\x1b[0m"));
+        assert!(at(&output, 31, 1).ends_with("coverage unresolved\x1b[0m"));
+        for record in [
+            json!({"type":"history-request"}),
+            json!({"type":"history-end","end":"traversal-ended"}),
+        ] {
+            output.emit(record).unwrap();
+            let text = at(&output, 63, 8);
+            assert!(!text.contains("h next page") && !text.contains("h history"));
         }
     }
 
