@@ -65,6 +65,27 @@ class HomeChecks(unittest.TestCase):
         with self.assertRaises(Exception):
             selected(screen, event, narrow=True)
 
+    def test_real_wide_home_rejects_a_sidebar_note(self):
+        screen = Screen(28, 120)
+        def put(row, column, text):
+            for char in text:
+                screen.grid[row][column] = Cell(char)
+                column += 1
+        put(0, 0, 'Pipsqueak / home owner aaaaaaaaaaaa · 1 authors · list bbbbbbbbbbbb')
+        for row in range(2, 26):
+            put(row, 0, {2: 'FEEDS', 4: 'g home newest'}.get(row, '').ljust(18) + '│ ')
+        event = dict(id=ROOT, pubkey=AUTHORS[0], created_at=1700000000, content='HC_REAL')
+        put(2, 20, '> by ' + event['pubkey'][:12] + '  ·  unix 1700000000')
+        put(3, 22, event['content'])
+        self.assertEqual(visible_rows(screen, [event]), [event])
+        put(12, 0, 'by cccccccccccc · unix 1700000001')
+        put(13, 0, 'HC_UNGRANTED')
+        with self.assertRaises(Exception): visible_rows(screen, [event])
+        for row in (12, 13):
+            screen.grid[row] = [Cell() for _ in range(120)]
+            put(row, 0, '                  │ ')
+        self.assertEqual(visible_rows(screen, [event]), [event])
+
     def test_visible_content_needs_its_own_author_and_timestamp(self):
         screen = Screen(8, 120)
         event = dict(id=ROOT, pubkey=AUTHORS[0], created_at=1700000000, content='HC000')

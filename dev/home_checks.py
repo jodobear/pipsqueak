@@ -1,5 +1,5 @@
 """Independent wire, retained-order and frame checks for synthetic home peers."""
-from layout_oracle import reading_offset
+from layout_oracle import validated_reading_offset
 import json
 import re
 from terminal_vt import require
@@ -55,7 +55,7 @@ def ordered(rows, authors):
 
 
 def selected(screen, event, narrow=False):
-    offset = reading_offset(screen)
+    offset = validated_reading_offset(screen)
     row, _ = screen.token(event['content'])
     require(row > 0 and dict(screen.grid[row - 1][offset].style).get('7')
             and screen.row_text(screen.grid[row - 1])[offset:].startswith('>'),
@@ -70,7 +70,7 @@ def visible_rows(screen, rows):
     require(len({event['content'] for event in rows}) == len(rows), 'unique fixture content')
     by_content = {event['content']: event for event in rows}
     visible = []
-    offset = reading_offset(screen)
+    offset = validated_reading_offset(screen)
     for index, cells in enumerate(screen.grid):
         metadata = screen.row_text(cells)[offset:].rstrip()
         if not re.match(r'^[ >]*by ', metadata):
