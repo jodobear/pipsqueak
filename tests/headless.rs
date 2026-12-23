@@ -5074,11 +5074,12 @@ impl App {
     async fn finish_finite(&mut self, terminal: &str) -> Result<(Vec<Value>, i32, String), String> {
         // EOF precedes the finite operation, unlike the live stop contract.
         self.input.take();
+        let mut stderr = self.child.stderr.take();
         let mut diagnostic = Vec::new();
         let result: Result<_, String> = async {
             let rows = self.output.until(terminal).await?;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-            let stderr = self.child.stderr.as_mut().ok_or("missing stderr")?;
+            let stderr = stderr.as_mut().ok_or("missing stderr")?;
             let mut stderr = stderr.take(4097);
             let mut tail = [0];
             let (status, bytes, _) = timeout_at(deadline, async {
@@ -5108,7 +5109,10 @@ impl App {
         .await;
         match result {
             Ok(finished) => Ok(finished),
-            Err(error) => Err(self.observe_failure(terminal, &error, diagnostic).await),
+            Err(error) => {
+                self.child.stderr = stderr;
+                Err(self.observe_failure(terminal, &error, diagnostic).await)
+            }
         }
     }
 }
