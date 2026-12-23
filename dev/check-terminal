@@ -14,7 +14,7 @@ import time
 from terminal_pty import Terminal
 from terminal_relay import Relay
 from terminal_vt import Failure, require
-from layout_oracle import validated_reading_offset
+from layout_oracle import reading_offset, validated_reading_offset
 
 ROOT = Path(__file__).resolve().parent
 
@@ -271,6 +271,9 @@ def wrapped_note_body(screen, event):
 
 
 def hostile_repaint(screen, event, guard, attack):
+    if not reading_offset(screen):
+        # Preserve the original repaint witness outside the new wide-feed layout.
+        return all(token in screen.text() for token in (attack['prefix'], attack['suffix'], guard['content']))
     try:
         require('selected ' + event['id'][:12] in screen.row_text(screen.grid[1]),
                 'signed attack selection')
