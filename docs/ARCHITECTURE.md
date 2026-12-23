@@ -1,0 +1,77 @@
+# Timeline architecture
+
+## Current implementation
+
+Observation baseline: app revision `29b2c0e0ed7b92c235803bc99751d33b1b4b8da7`. Update this section when implementation changes.
+
+Native library and CLI share an internal [runtime](../src/lib.rs). [TUI](../src/tui.rs) projects verified SDK timelines through that runtime. Separate modules handle history, gaps, threads, composition and retained pages.
+
+Applecider owns event verification, store ordering and network primitives. Runtime coordinates SDK/store and relay-pool lifetimes. Existing contracts cover cache-first output, interruption, unresolved history, cancellation and stale-view callbacks.
+
+Reusable app interface remains incomplete. Config construction uses CLI arguments. Interactive command/update interfaces remain private. Terminal view mixes app state with layout/editor state. Native filesystem, socket and terminal dependencies remain coupled to library compilation. Native tests establish no Android or browser support.
+
+## Intended ownership
+
+| Module | Owns |
+|---|---|
+| Applecider library/SDK | Protocol rules, verification, canonical storage/order and reusable coordination |
+| Timeline core | Feed selection policy, view sessions, conversations, history intent, structured state/outcomes and demand lifetimes |
+| Platform adapter | Runtime/transport and persistence integration, host lifecycle and future signer integration |
+| UI | Focus, navigation, layout, scrolling, rendering, keyboard/touch input and presentation |
+
+Use existing SDK interfaces directly where they suffice. Core should hide repeated client workflow complexity behind a small interface. A wrapper that merely renames SDK calls adds little value.
+
+## Shared interface
+
+Proposed capabilities, not frozen Rust signatures:
+
+- Construct validated session options without CLI argument strings.
+- Open/change an explicitly scoped feed or conversation.
+- Request bounded history and observe structured outcomes.
+- Observe current ordered rows and per-source progress.
+- Release one view; stop whole session separately.
+- Supply supported platform adapters where implementation genuinely differs.
+
+No key codes, terminal dimensions, color names or terminal-formatted strings in shared commands/state. Keep JSONL serialization in its output adapter. Structured status must retain uncertainty; UI chooses wording.
+
+Replace implicit terminal-presence decisions with explicit session capabilities when extracting affected behavior. Preserve existing headless/TUI differences until acceptance defines intentional changes.
+
+## Lifetimes and state
+
+One shared session should reuse SDK storage and compatible demand. Closing a view retires its own work and excludes late callbacks. Already accepted shared events can remain legitimate. Selection uses stable event IDs; each UI owns viewport position, focus and scroll offsets.
+
+Share event data and workflow semantics; keep each window's navigation state separate. Shared core must not require every open UI to select the same event. Use per-view handles or equivalent ownership only when actual consumers need them.
+
+Core reports retained data, gaps and source outcomes. It never equates EOSE, a bounded page or reconnect with complete history. Coalesced latest-state updates need explicit semantics; an event audit stream is a separate contract.
+
+Define queue limits, cancellation, lag and shutdown behavior when adding any new command/update channel. Preserve existing slow-output and cleanup acceptance.
+
+## Platform strategy
+
+Feed definitions distinguish following, latest, configured relay/global and discovery. Treat ranking sources and refresh policy as explicit app decisions. Keep trend windows, provenance and partial results observable. Reusable ranking/list rules belong upstream only when concrete callers need them.
+
+Composition is an app workflow; established SDK/library operations own event construction and signing integration. Hosts control account access and destination approval. Delivery outcomes must preserve accepted/rejected/unknown distinctions. DMs need reviewed protocol/library support, scoped access and separate acceptance before support claims. Do not design new cryptography.
+
+Theme roles, hit testing, focus and mouse/keyboard mappings belong in UI. Mouse and keyboard invoke the same semantic actions. Terminal images/animation/playback require capability-specific adapters and text/link fallbacks. Media fetches have separate source policy and resource limits; no network request follows merely from rendering a URL. Do not create a generic media/plugin framework before implementing a concrete workflow.
+
+Keep current repo initially. Isolate terminal dependencies before promoting core to a separate crate. Do not freeze a framework interface before another UI exercises it.
+
+Android requires actual target builds and a small host integration trial. Browser design must choose browser-executed Rust or a server-hosted core, then establish transport, storage, runtime and network-policy limits. Shared source does not imply identical platform capabilities.
+
+Host suspension differs from closing a view. Adapters must expose real lifecycle constraints. Platform support requires target-specific functional and responsiveness evidence.
+
+## Incremental extraction
+
+For each extraction, preserve the current accepted workflows:
+
+1. Record final behavior baseline and unsupported cases.
+2. Add typed config; keep CLI parsing as its adapter.
+3. Extract app commands/state needed by actual workflows.
+4. Isolate native terminal/file integration where required.
+5. Validate another UI with cached feed, live update, thread open/close and stop.
+
+Keep each step independently usable. Move callers and preserve their acceptance together. SDK changes and UI redesign remain separate review questions.
+
+No generic plugin registry, universal navigation model, blanket trait layer or cross-platform support claim in this extraction.
+
+See [product direction](PRODUCT.md) and [output/lifecycle contract](resilience.md). Detailed TUI UX remains separate design work.

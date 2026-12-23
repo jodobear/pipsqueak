@@ -5,6 +5,10 @@ Linux native CLI; opt-in `--tui` with bounded startup history.
 SDK owns verification, storage, sorting, relay pool. Exact SDK rev pinned in
 Cargo.toml; Cargo.lock committed. No SDK internals used.
 
+[Product direction](docs/PRODUCT.md) defines intended workflows and platform goals.
+[Architecture](docs/ARCHITECTURE.md) describes current implementation and shared-core ownership.
+Android, web and richer social workflows remain future work.
+
 ## Run
 
 Rust 1.100.1 via rust-toolchain.toml. Use `--help` for source options and exit controls.
