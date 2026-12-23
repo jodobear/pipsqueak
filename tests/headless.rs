@@ -158,12 +158,55 @@ impl<R: tokio::io::AsyncRead + Unpin> App<R> {
             .map_err(|e| e.to_string())?;
         Ok(())
     }
+    async fn observe_failure(
+        &mut self,
+        phase: &str,
+        caller: &str,
+        mut diagnostic: Vec<u8>,
+    ) -> String {
+        // Sample before closing stdin or killing the child can change its status.
+        let pid = self.child.id();
+        let status = self.child.try_wait();
+        // Tokio's child pipe is nonblocking. Read only bytes already available,
+        // including any prefix consumed by a finite operation.
+        let stderr_state = if let Some(stderr) = &self.child.stderr {
+            let mut buf = [0; 512];
+            loop {
+                let capacity = buf.len().min(4097 - diagnostic.len());
+                if capacity == 0 {
+                    break "budget";
+                }
+                match rustix::io::read(stderr, &mut buf[..capacity]) {
+                    Ok(0) => break "eof",
+                    Ok(n) => diagnostic.extend_from_slice(&buf[..n]),
+                    Err(rustix::io::Errno::AGAIN) => break "pending",
+                    Err(e) => {
+                        eprintln!("finish child pid={pid:?} stderr_read_error={e}");
+                        break "read-error";
+                    }
+                }
+            }
+        } else {
+            "missing"
+        };
+        let stderr = String::from_utf8_lossy(&diagnostic);
+        eprintln!(
+            "finish before_cleanup phase={phase} pid={pid:?} caller_error={caller:?} child_status={status:?} stderr_state={stderr_state} stderr={stderr:?}"
+        );
+        let cleanup = self.reap_failure().await;
+        let reaped = self.child.try_wait();
+        eprintln!(
+            "finish after_cleanup phase={phase} pid={pid:?} cleanup={cleanup:?} reaped={reaped:?}"
+        );
+        format!(
+            "{caller}; phase={phase}; child_status={status:?}; stderr_state={stderr_state}; stderr={stderr:?}; cleanup={cleanup:?}; reaped={reaped:?}"
+        )
+    }
     async fn try_next(&mut self) -> Result<Value, String> {
-        let result = self.output.next().await;
-        if result.is_err() {
-            self.reap_failure().await?;
+        match self.output.next().await {
+            Ok(record) => Ok(record),
+            Err(error) => Err(self.observe_failure("receive", &error, Vec::new()).await),
         }
-        result
     }
     async fn next(&mut self) -> Value {
         self.try_next().await.unwrap()
@@ -177,14 +220,22 @@ impl<R: tokio::io::AsyncRead + Unpin> App<R> {
         send_stop: bool,
         exit_timeout: Duration,
     ) -> Result<Vec<Value>, String> {
-        self.try_finish_observed(send_stop, exit_timeout, None)
-            .await
+        self.try_finish_observed(
+            send_stop,
+            exit_timeout,
+            if send_stop {
+                "finish/stop"
+            } else {
+                "finish/EOF"
+            },
+        )
+        .await
     }
     async fn try_finish_observed(
         &mut self,
         send_stop: bool,
         exit_timeout: Duration,
-        phase: Option<&str>,
+        phase: &str,
     ) -> Result<Vec<Value>, String> {
         // One deadline includes stop write, stopped acquisition, exit and stdout EOF.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -227,66 +278,10 @@ impl<R: tokio::io::AsyncRead + Unpin> App<R> {
         })
         .await
         .unwrap_or_else(|_| Err("finish deadline".into()));
-        if let Err(caller) = &result {
-            let Some(phase) = phase else {
-                self.reap_failure().await?;
-                return result;
-            };
-            // Sample the child before kill/reap can erase its original exit cause.
-            // Drain only stderr bytes already available. No new wait or deadline.
-            let pid = self.child.id();
-            let status = self.child.try_wait();
-            let mut diagnostic = Vec::new();
-            let mut stderr_state = "missing";
-            if let Some(stderr) = self.child.stderr.as_mut() {
-                std::future::poll_fn(|cx| {
-                    loop {
-                        if diagnostic.len() == 4097 {
-                            stderr_state = "budget";
-                            break;
-                        }
-                        let mut bytes = [0; 512];
-                        let capacity = bytes.len().min(4097 - diagnostic.len());
-                        let mut buffer = tokio::io::ReadBuf::new(&mut bytes[..capacity]);
-                        match tokio::io::AsyncRead::poll_read(
-                            std::pin::Pin::new(&mut *stderr),
-                            cx,
-                            &mut buffer,
-                        ) {
-                            std::task::Poll::Pending => {
-                                stderr_state = "pending";
-                                break;
-                            }
-                            std::task::Poll::Ready(Err(error)) => {
-                                eprintln!("finish child pid={pid:?} stderr_read_error={error}");
-                                stderr_state = "read-error";
-                                break;
-                            }
-                            std::task::Poll::Ready(Ok(())) => {
-                                if buffer.filled().is_empty() {
-                                    stderr_state = "eof";
-                                    break;
-                                }
-                                diagnostic.extend_from_slice(buffer.filled());
-                            }
-                        }
-                    }
-                    std::task::Poll::Ready(())
-                })
-                .await;
-            }
-            eprintln!(
-                "finish before_cleanup phase={phase} pid={pid:?} caller_error={caller:?} child_status={status:?} stderr_state={stderr_state} stderr={:?}",
-                String::from_utf8_lossy(&diagnostic)
-            );
-            let cleanup = self.reap_failure().await;
-            eprintln!("finish after_cleanup phase={phase} pid={pid:?} cleanup={cleanup:?}");
-            return Err(format!(
-                "{caller}; phase={phase}; child_status={status:?}; stderr_state={stderr_state}; stderr={:?}; cleanup={cleanup:?}",
-                String::from_utf8_lossy(&diagnostic)
-            ));
+        match result {
+            Ok(records) => Ok(records),
+            Err(error) => Err(self.observe_failure(phase, &error, Vec::new()).await),
         }
-        result
     }
     async fn finish(&mut self, send_stop: bool) -> Vec<Value> {
         self.try_finish(send_stop).await.unwrap()
@@ -308,7 +303,7 @@ async fn checkpoint_failure_observer_preserves_eof_child_diagnostic_and_phase() 
         .unwrap();
     assert_eq!(status.code(), Some(23));
     let error = app
-        .try_finish_observed(false, Duration::from_secs(3), Some("controlled/EOF"))
+        .try_finish_observed(false, Duration::from_secs(3), "controlled/EOF")
         .await
         .unwrap_err();
     assert!(error.starts_with("unexpected stdout EOF;"), "{error}");
@@ -322,6 +317,94 @@ async fn checkpoint_failure_observer_preserves_eof_child_diagnostic_and_phase() 
     assert!(error.contains("cleanup=Ok(())"), "{error}");
     assert_eq!(app.child.try_wait().unwrap().unwrap().code(), Some(23));
     assert!(app.input.is_none());
+}
+
+#[tokio::test]
+async fn failure_observer_reaps_live_child_and_releases_listener() {
+    use std::os::{fd::OwnedFd, unix::process::ExitStatusExt};
+    use tokio::net::TcpStream;
+
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = socket.local_addr().unwrap();
+    // Only the child owns the listener. EOF on stdout precedes its exit.
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "printf 'still running' >&2; exec 1>&-; exec sleep 30"])
+        .stdin(Stdio::from(OwnedFd::from(socket)))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut app = App {
+        input: None,
+        output: Output::new(child.stdout.take().unwrap()),
+        child,
+    };
+    let connect = || timeout(Duration::from_secs(1), TcpStream::connect(addr));
+    drop(connect().await.unwrap().unwrap());
+    let error = app.try_next().await.unwrap_err();
+    assert!(app.child.id().is_none());
+    let status = app.child.try_wait().unwrap().unwrap();
+    assert_eq!(status.signal(), Some(9));
+    assert_eq!(
+        connect().await.unwrap().unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionRefused
+    );
+    assert!(
+        error.starts_with("unexpected stdout EOF; phase=receive;"),
+        "{error}"
+    );
+    assert!(error.contains("child_status=Ok(None)"), "{error}");
+    assert!(error.contains("stderr_state=pending"), "{error}");
+    assert!(error.contains("still running"), "{error}");
+    assert!(error.contains("cleanup=Ok(())"), "{error}");
+    assert!(
+        error.contains(&format!("reaped=Ok(Some({status:?}))")),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn failure_observer_records_plain_finish_and_finite_tail() {
+    for phase in ["finish/EOF", "follows-end"] {
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            r#"printf '%s\n' '{"type":"follows-end"}' '{}'; printf 'known error' >&2; exit 23"#,
+        ]);
+        let mut app = App::spawn(command);
+        let status = timeout(Duration::from_secs(3), app.child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.code(), Some(23));
+        let (error, caller) = if phase == "finish/EOF" {
+            (
+                app.try_finish(false).await.unwrap_err(),
+                "unexpected stdout EOF",
+            )
+        } else {
+            (
+                app.finish_preview().await.unwrap_err(),
+                "preview terminal must be final",
+            )
+        };
+        assert!(
+            error.starts_with(&format!("{caller}; phase={phase};")),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("child_status=Ok(Some({status:?}))")),
+            "{error}"
+        );
+        assert!(error.contains("stderr_state=eof"), "{error}");
+        assert!(error.contains("known error"), "{error}");
+        assert!(error.contains("cleanup=Ok(())"), "{error}");
+        assert!(
+            error.contains(&format!("reaped=Ok(Some({status:?}))")),
+            "{error}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -377,6 +460,35 @@ async fn harness_valid_history_and_finish_reap_child() {
 }
 
 #[tokio::test]
+async fn failure_observer_bounds_finite_stderr() {
+    let mut command = Command::new("/bin/sh");
+    command.args([
+        "-c",
+        r#"printf '%s\n' '{"type":"follows-end"}'; printf '%04100d' 0 >&2"#,
+    ]);
+    let mut app = App::spawn(command);
+    let error = app.finish_preview().await.unwrap_err();
+    assert!(
+        error.starts_with("preview diagnostic budget; phase=follows-end;"),
+        "{error}"
+    );
+    assert!(error.contains("stderr_state=budget"), "{error}");
+    assert!(
+        error.contains(&format!("stderr={:?};", "0".repeat(4097))),
+        "{error}"
+    );
+    assert!(app.child.id().is_none());
+}
+
+fn assert_harness_error(error: String, caller: &str, phase: &str) {
+    let (actual, detail) = error.split_once("; phase=").unwrap();
+    assert_eq!(actual, caller);
+    assert!(detail.starts_with(&format!("{phase};")), "{error}");
+    assert!(detail.contains("cleanup=Ok(())"), "{error}");
+    assert!(detail.contains("reaped=Ok(Some("), "{error}");
+}
+
+#[tokio::test]
 async fn harness_wrong_records_reap_on_acquisition_and_finish_failure() {
     for finish in [false, true] {
         let mut command = Command::new("/bin/sh");
@@ -387,16 +499,21 @@ async fn harness_wrong_records_reap_on_acquisition_and_finish_failure() {
         let mut app = App::spawn(command);
         if finish {
             // Finish uses its fixed record budget, independent of acquisition.
-            assert_eq!(
+            assert_harness_error(
                 app.try_finish(true).await.unwrap_err(),
-                "output record budget"
+                "output record budget",
+                "finish/stop",
             );
         } else {
             app.output.records_left = 3;
             for _ in 0..3 {
                 app.try_next().await.unwrap();
             }
-            assert_eq!(app.try_next().await.unwrap_err(), "output record budget");
+            assert_harness_error(
+                app.try_next().await.unwrap_err(),
+                "output record budget",
+                "receive",
+            );
         }
         assert!(app.child.id().is_none(), "failed child must be reaped");
     }
@@ -433,7 +550,11 @@ async fn harness_finish_deadline_reaps_child_waiting_for_more_stdin() {
         "IFS= read -r stop && [ \"$stop\" = stop ] || exit 7; printf '%s\n' '{\"type\":\"stopped\"}'; read -r again",
     ]);
     let mut app = App::spawn(command);
-    assert_eq!(app.try_finish(true).await.unwrap_err(), "finish deadline");
+    assert_harness_error(
+        app.try_finish(true).await.unwrap_err(),
+        "finish deadline",
+        "finish/stop",
+    );
     assert!(app.child.id().is_none());
 }
 
@@ -478,13 +599,21 @@ async fn harness_pipe_adapter_stall_wrong_records_and_valid_finish() {
         };
         if mode == "stall" {
             app.output.deadline = tokio::time::Instant::now() + Duration::from_millis(50);
-            assert_eq!(app.try_next().await.unwrap_err(), "output deadline");
+            assert_harness_error(
+                app.try_next().await.unwrap_err(),
+                "output deadline",
+                "receive",
+            );
         } else if mode == "wrong" {
             app.output.records_left = 3;
             for _ in 0..3 {
                 assert_eq!(app.try_next().await.unwrap()["type"], "wrong");
             }
-            assert_eq!(app.try_next().await.unwrap_err(), "output record budget");
+            assert_harness_error(
+                app.try_next().await.unwrap_err(),
+                "output record budget",
+                "receive",
+            );
         } else {
             assert_eq!(app.next().await["type"], "history-end");
             app.try_finish_with_exit_timeout(true, Duration::from_secs(1))
@@ -2503,8 +2632,12 @@ async fn blocked_stdout_case(checkpoint: bool) {
         let status = match timeout(Duration::from_millis(1000), app.child.wait()).await {
             Ok(Ok(status)) => status,
             result => {
-                app.reap_failure().await.unwrap();
-                panic!("must exit BEFORE stdout rescue drain: {result:?}");
+                let error = format!("must exit BEFORE stdout rescue drain: {result:?}");
+                panic!(
+                    "{}",
+                    app.observe_failure("blocked/exit", &error, Vec::new())
+                        .await
+                );
             }
         };
         assert!(!status.success());
@@ -3479,7 +3612,7 @@ async fn checkpoint_two_process_live_restore_keeps_sources_and_fresh_scope() {
         "checkpoint phase=A pid={:?} action=stop-save",
         app.child.id()
     );
-    app.try_finish_observed(true, Duration::from_secs(3), Some("A/save"))
+    app.try_finish_observed(true, Duration::from_secs(3), "A/save")
         .await
         .unwrap();
     eprintln!("checkpoint phase=A action=stopped-save");
@@ -3517,7 +3650,7 @@ async fn checkpoint_two_process_live_restore_keeps_sources_and_fresh_scope() {
         "checkpoint phase=B pid={:?} action=eof-restore",
         app.child.id()
     );
-    app.try_finish_observed(false, Duration::from_secs(3), Some("B/restore"))
+    app.try_finish_observed(false, Duration::from_secs(3), "B/restore")
         .await
         .unwrap();
     eprintln!("checkpoint phase=B action=stopped-restore");
@@ -4134,7 +4267,9 @@ impl GapRestart {
                 break record;
             }
         };
-        app.finish(true).await;
+        app.try_finish_observed(true, Duration::from_secs(3), "gap/save")
+            .await
+            .unwrap();
         let finite = |requests: Vec<Value>| {
             requests
                 .into_iter()
@@ -4939,12 +5074,12 @@ impl App {
     async fn finish_finite(&mut self, terminal: &str) -> Result<(Vec<Value>, i32, String), String> {
         // EOF precedes the finite operation, unlike the live stop contract.
         self.input.take();
-        let result = async {
+        let mut diagnostic = Vec::new();
+        let result: Result<_, String> = async {
             let rows = self.output.until(terminal).await?;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-            let stderr = self.child.stderr.take().ok_or("missing stderr")?;
+            let stderr = self.child.stderr.as_mut().ok_or("missing stderr")?;
             let mut stderr = stderr.take(4097);
-            let mut diagnostic = Vec::new();
             let mut tail = [0];
             let (status, bytes, _) = timeout_at(deadline, async {
                 tokio::try_join!(
@@ -4965,15 +5100,16 @@ impl App {
             Ok((
                 rows,
                 status.code().unwrap_or(-1),
-                String::from_utf8(diagnostic).map_err(|e| e.to_string())?,
+                std::str::from_utf8(&diagnostic)
+                    .map_err(|e| e.to_string())?
+                    .to_owned(),
             ))
         }
         .await;
-        if let Err(error) = result {
-            let cleanup = self.reap_failure().await;
-            return Err(format!("{error}; cleanup {cleanup:?}"));
+        match result {
+            Ok(finished) => Ok(finished),
+            Err(error) => Err(self.observe_failure(terminal, &error, diagnostic).await),
         }
-        result
     }
 }
 
