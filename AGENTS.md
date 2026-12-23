@@ -14,6 +14,8 @@ Keep the headless suite runnable before adding UI. Exercise cache-first renderin
 
 ## SDK replay
 
+Each Rust suite emits `SDK_SUITE NAME` before its test output. Keep names unique and stable across SDK revisions. Preserve the full log, including ignored tests. Applecider's paired replay compares test names and outcomes within each suite. Record retries and any manual correction separately from the final passing attempt. For measured tasks, use the [shared closeout procedure](https://github.com/jodobear/rustic-applesauce/blob/master/docs/TESTING.md#tool-checks-and-task-measurements) with project `timeline`. Keep records private.
+
 Use reviewed commits only. The runner executes SDK code with access to this checkout. Run normal [native checks](README.md#checks) at the app pin first. Then run `dev/check-sdk /path/to/sdk FULL_SDK_SHA` from this repo. Both trees come from committed snapshots. Uncommitted changes are excluded. Requires Bash, Git, tar, Python 3 and the pinned Rust toolchain. Populate the native Cargo cache first. Replay runs Cargo locked and offline.
 
 Alternatively run **Native checks** manually on the reviewed app branch with the full SDK commit. Run local checks at the app pin and record the revisions and results in the PR for independent review. Pushes and PRs do not start hosted checks. Manual runs also replay the headless, TUI and selected-thread checks against the candidate. Cargo metadata must select the archived SDK, the remaining dependency lock must hold and at least one headless test must pass. If dependencies change, review the lock update separately before claiming compatibility. Record the two commits and test counts privately.
