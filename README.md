@@ -12,6 +12,7 @@ Selected relays learn your IP, author selector and queries, including opened
 threads. With `--author --tui`, press `q` outside the editor, or Ctrl-C while editing.
 Without `--tui`, author sessions emit JSONL to stdout and stop on `stop` or stdin EOF.
 Finite preview/home commands ignore stdin and have their own terminal records.
+`--home --tui` instead stays live until `q` or Ctrl-C.
 Public sessions start empty.
 See [public source restrictions](#public-reads) before choosing a relay.
 
@@ -23,13 +24,26 @@ See [public source restrictions](#public-reads) before choosing a relay.
 | Unsigned reply review/export | Loopback only | Never signs or publishes | [Draft review](#export-an-unsigned-reply) |
 | Verified follow-list preview | Public read | Finite, explicit sources; no followed-note demand | [Follow-list preview](docs/follows.md) |
 | Finite follows-based home page | Public read | Complete valid nonempty list before bounded note demand; no profiles or live updates | [Finite home](docs/home.md) |
-| Offline session browser and live home feed | Unsupported | No offline browser or terminal home mode yet | [Limits and next slice](#limits-and-next-slice) |
+| Live frozen-list home | Public read | Explicit terminal stop, no owner profiles or automatic list refresh | [Live home](docs/home.md#live-terminal-home) |
+| Offline session browser | Unsupported | No offline browser yet | [Limits and next slice](#limits-and-next-slice) |
+
+For a frozen feed of one person's selected follows:
+
+```sh
+cargo run --release --locked -- --home "$READ_OWNER" --tui \
+  --public-read "$RELAY_WSS" --timeout-ms 10000
+```
+
+Each chosen source learns your IP, owner and selected follow set. The list must
+resolve completely before note interest. It stays frozen until the session ends.
+No owner profiles, automatic list refresh or public persistence. Press `q` to stop.
+See [live home](docs/home.md#live-terminal-home) for source outcomes and limits.
 
 ### Next
 
-Live terminal home and offline browsing are planned. `--author` selects one author;
+Offline browsing is planned. `--author` selects one author;
 `--follows-preview` only inspects a bounded list. `--home` reads one finite note
-page after successful list resolution. See
+page after successful list resolution, or a live feed with `--tui`. See
 [limits and next slice](#limits-and-next-slice). Default-branch support does not
 imply a published release.
 
@@ -44,7 +58,8 @@ Android, web and richer social workflows remain future work.
 ## Run
 
 Rust 1.100.1 via rust-toolchain.toml. Use `--help` for source options and exit controls.
-For loopback reads, supply an existing cache (empty allowed) or a trusted checkpoint.
+For loopback `--author` reads, supply an existing cache (empty allowed) or a trusted checkpoint.
+`--follows-preview` and `--home` accept explicit `--relay` sources without a cache.
 Each UTF-8 JSONL row must be signed kind-1 event. Entire cache verified before
 network contact. Invalid row, invalid selector, invalid URL: stderr + exit 1.
 
@@ -75,7 +90,7 @@ stdin does not block author stop/shutdown. That runtime cancels active reads and
 awaits SDK + pool drivers. Normal author exit is 0 with final record
 `{"type":"stopped"}`.
 
-Finite `--follows-preview` and `--home` ignore stdin, including EOF and `stop`.
+Finite `--follows-preview` and `--home` without `--tui` ignore stdin, including EOF and `stop`.
 Ctrl-C cancels pending work. Their final records are `follows-end` and `home-end`,
 respectively. Missing required records or a missing terminal means incomplete.
 
@@ -113,7 +128,7 @@ cancel a preview. Ctrl-C cancels. See [bounds, parts and incomplete results](doc
 With `--author`, add `--tui` to either source mode. Requires terminal stdin/stdout. Both use
 the same verified ingestion and canonical ordering.
 Initially shows up to 50 newest retained notes.
-For loopback reads, cache verification precedes terminal setup. Cached note text reaches terminal
+For loopback `--author` reads, cache verification precedes terminal setup. Cached note text reaches terminal
 before first network contact. Headless invocation and JSONL stay available
 without `--tui`.
 
@@ -205,7 +220,7 @@ the primary page and selection. No secondary profile is requested or borrowed
 from the primary author. Reopen explicitly after interruption. Only primary
 feeds reconnect automatically when configured.
 
-For loopback reads, opt in to primary-feed reconnect with `--reconnect-attempts 1`, up to 3.
+For loopback `--author` reads, opt in to primary-feed reconnect with `--reconnect-attempts 1`, up to 3.
 Default 0 disables reconnect. The same typed interruption policy and lifetime
 budget as headless mode apply. Cached rows and selection remain local across
 reconnect; replay does not prove gap coverage. A persistent continuity footer

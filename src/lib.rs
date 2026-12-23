@@ -85,6 +85,8 @@ enum Purpose {
 #[derive(Debug)]
 pub struct Config {
     purpose: Purpose,
+    home_authors: Option<Vec<String>>,
+    home_deadline: Option<tokio::time::Instant>,
     mode: ReadMode,
     tui: bool,
     draft: Option<compose::Options>,
@@ -204,7 +206,7 @@ impl Config {
             }
         }
         if matches!(purpose, Purpose::FollowsPreview | Purpose::Home)
-            && (tui
+            && ((tui && purpose == Purpose::FollowsPreview)
                 || cache.is_some()
                 || checkpoint_in.is_some()
                 || checkpoint_out.is_some()
@@ -278,6 +280,8 @@ impl Config {
         }
         Ok(Self {
             purpose,
+            home_authors: None,
+            home_deadline: None,
             mode,
             tui,
             draft,
@@ -317,7 +321,13 @@ impl Config {
     }
 
     fn filter(&self, kind: u64, limit: usize) -> Filter {
-        Self::author_filter(&self.author, kind, limit)
+        let mut filter = Self::author_filter(&self.author, kind, limit);
+        if kind == 1
+            && let Some(authors) = &self.home_authors
+        {
+            filter.authors = Some(authors.clone());
+        }
+        filter
     }
 
     fn author_filter(author: &str, kind: u64, limit: usize) -> Filter {
@@ -661,7 +671,7 @@ async fn run_inner(
     cache_ready: impl Future<Output = Result<()>>,
 ) -> Result<Recovered> {
     // Library callers can inject a store. Even an empty one may retain private rank history.
-    if config.public_read() {
+    if config.public_read() || config.home_authors.is_some() {
         store = fresh_store()?;
     }
     tokio::pin!(stop);
@@ -741,6 +751,10 @@ async fn run_inner(
                 return Ok(Recovered {store, gaps});
             }
             result = &mut cache_ready => { result?; break; }
+            () = async {
+                if let Some(deadline) = config.home_deadline { tokio::time::sleep_until(deadline).await; }
+                else { std::future::pending().await }
+            } => return Err("home startup deadline elapsed before the selected feed frame".into()),
             command = async { ui_commands.as_mut().unwrap().recv().await }, if ui_commands.is_some() => {
                 match command {
                     Some(crate::ui_command::Command::Secondary { generation, open }) => pending_secondary = Some((generation, open)),
@@ -757,6 +771,12 @@ async fn run_inner(
             }
         }
     }
+    if config
+        .home_deadline
+        .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+    {
+        return Err("home startup deadline elapsed before note admission".into());
+    }
     let factory = match config.mode {
         ReadMode::Public => ReadRelayFactory::public(&config.relays)?,
         ReadMode::Loopback => ReadRelayFactory::loopback(),
@@ -772,7 +792,14 @@ async fn run_inner(
     let reads = Capacity::new(MAX_RELAYS * 3 + 2)?;
     let (client, owner) = WebSocketClient::open(store, reads, now);
     let owner = tokio::spawn(owner);
-    let network = tokio::spawn(network);
+    // A home lease must be granted and observed before the original cutoff.
+    // The inert pool cannot turn an unobserved late SDK grant into wire demand.
+    let (network_start, network_ready) = tokio::sync::oneshot::channel();
+    let mut network_start = Some(network_start);
+    let network = tokio::spawn(drive_network_after_start(network, network_ready));
+    if config.home_deadline.is_none() {
+        let _ = network_start.take().unwrap().send(());
+    }
     let (thread_tx, mut thread_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut thread = thread::Session::default();
     if let Some(command) = pending_thread {
@@ -803,10 +830,22 @@ async fn run_inner(
     for (relay, url) in relays.iter().zip(&config.relays) {
         let follow_client = client.clone();
         let filter = filter.clone();
-        follows.push(admit(url, follow_client, relay, filter, Duration::ZERO));
-        let client = client.clone();
-        let profile = config.filter(0, 1);
-        profiles.push(async move { (url, client.refresh(relay, profile, config.timeout).await) });
+        if config.home_deadline.is_none() {
+            follows.push(admit(
+                url,
+                follow_client,
+                relay,
+                filter,
+                Duration::ZERO,
+                None,
+            ));
+        }
+        if config.home_authors.is_none() {
+            let client = client.clone();
+            let profile = config.filter(0, 1);
+            profiles
+                .push(async move { (url, client.refresh(relay, profile, config.timeout).await) });
+        }
     }
     let (history_tx, mut history_rx) = tokio::sync::mpsc::channel(1);
     let (history_start_tx, history_start_rx) = tokio::sync::oneshot::channel();
@@ -842,8 +881,18 @@ async fn run_inner(
     });
     let mut live = FuturesUnordered::new();
     let outcome: Result<()> = async {
+        if let Some(deadline) = config.home_deadline {
+            let admitted = tokio::select! { biased;
+                result = &mut stop => { result?; return Ok(()); }
+                result = admit_home(&config.relays, &relays, client.clone(), filter.clone(), deadline, &mut network_start) => result?,
+            };
+            for (url, lease) in admitted {
+                emit_report(out, "live", url, &lease.report())?;
+                live.push(watch_live(url, lease));
+            }
+        }
         // Local watch grants no network demand. Keep unreadable current metadata visible.
-        let mut profile_watch = if interactive {
+        let mut profile_watch = if interactive && config.home_authors.is_none() {
             Some(tokio::select! {
                 biased;
                 result = &mut stop => { result?; return Ok(()); }
@@ -966,7 +1015,7 @@ async fn run_inner(
                                         let delay = Duration::from_millis(100 * (1 << (*used - 1)));
                                         emit(out, json!({"type":"live-retry","relay":url,"scope":"primary-live","attempt":*used,"limit":config.reconnect_attempts,"backoff_ms":delay.as_millis(),"filter":filter,"coverage":"unresolved"}))?;
                                         let index = config.relays.iter().position(|r| r == url).expect("configured source");
-                                        follows.push(admit(url, client.clone(), &relays[index], filter.clone(), delay));
+                                        follows.push(admit(url, client.clone(), &relays[index], filter.clone(), delay, None));
                                     } else {
                                         emit(out, json!({"type":"live-exhausted","relay":url,"detail":detail,"scope":"primary-live","attempts":*used,"limit":config.reconnect_attempts,"coverage":"unresolved"}))?;
                                     }
@@ -1001,6 +1050,11 @@ async fn run_inner(
     drop(live);
     drop(snapshots);
     client.shutdown();
+    if network_start.is_some() {
+        // Shutdown the inert pool before allowing its driver to drain canceled work.
+        pool.shutdown();
+        network_start.take();
+    }
     let stopped = owner.await;
     // Drain bounded history output after SDK shutdown settles admitted pages.
     let mut history_cleanup = Ok(());
@@ -1080,20 +1134,74 @@ fn live_end(r: &RelayFetch<applecider::client::FetchError<Socket>>) -> (String, 
     (cause.to_string(), interrupted)
 }
 
+async fn drive_network_after_start<E>(
+    network: impl Future<Output = std::result::Result<(), E>>,
+    ready: tokio::sync::oneshot::Receiver<()>,
+) -> std::result::Result<(), E> {
+    if ready.await.is_err() {
+        // Dropping the inert SDK pool driver retires its unpolled operations.
+        return Ok(());
+    }
+    network.await
+}
+
+async fn admit_home<'a>(
+    urls: &'a [String],
+    relays: &'a [applecider::relay::PooledRelay<Socket>],
+    client: WebSocketClient,
+    filter: Filter,
+    deadline: tokio::time::Instant,
+    network_start: &mut Option<tokio::sync::oneshot::Sender<()>>,
+) -> Result<Vec<(&'a str, Live)>> {
+    let mut pending = FuturesUnordered::new();
+    for (url, relay) in urls.iter().zip(relays) {
+        pending.push(admit(
+            url,
+            client.clone(),
+            relay,
+            filter.clone(),
+            Duration::ZERO,
+            Some(deadline),
+        ));
+    }
+    let mut admitted = Vec::with_capacity(urls.len());
+    while let Some((url, result)) = pending.next().await {
+        admitted.push((url, result?));
+    }
+    if tokio::time::Instant::now() >= deadline {
+        return Err("home startup deadline elapsed before starting note transport".into());
+    }
+    let _ = network_start
+        .take()
+        .ok_or("home note transport already started")?
+        .send(());
+    Ok(admitted)
+}
+
 async fn admit<'a>(
     url: &'a str,
     client: WebSocketClient,
     relay: &'a applecider::relay::PooledRelay<Socket>,
     filter: Filter,
     delay: Duration,
-) -> (
-    &'a str,
-    std::result::Result<Live, applecider::sdk::ReadError>,
-) {
+    deadline: Option<tokio::time::Instant>,
+) -> (&'a str, Result<Live>) {
     if !delay.is_zero() {
         tokio::time::sleep(delay).await;
     }
-    (url, client.follow(relay, filter).await)
+    let result = if let Some(deadline) = deadline {
+        if tokio::time::Instant::now() >= deadline {
+            Err("home startup deadline elapsed before note admission".into())
+        } else {
+            match tokio::time::timeout_at(deadline, client.follow(relay, filter)).await {
+                Ok(result) if tokio::time::Instant::now() < deadline => result.map_err(Into::into),
+                _ => Err("home startup deadline elapsed during note admission".into()),
+            }
+        }
+    } else {
+        client.follow(relay, filter).await.map_err(Into::into)
+    };
+    (url, result)
 }
 
 #[cfg(test)]
@@ -1197,3 +1305,6 @@ mod interactive_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod home_live_tests;

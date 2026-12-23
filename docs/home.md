@@ -41,12 +41,45 @@ or required records remains incomplete. Partial list data never starts note work
 
 Pipe output keeps the 4,096-byte record, 1 MiB queue and 100 ms final drain bounds.
 A blocked or closed output can lose the terminal after network work occurred.
-Regular files retain their synchronous writer contract. Terminal home is separate;
-this finite slice refuses `--tui`, cache, checkpoint, draft, secondary, reconnect
-and history options.
+Regular files retain their synchronous writer contract. The machine slice remains finite;
+the terminal slice is opt-in. Both refuse cache, checkpoint, draft, secondary,
+reconnect and history options.
+
+## Live terminal home
+
+Add `--tui` to `--home`. The list remains frozen for that session. The original
+startup deadline covers the first frame, list resolution and initial note
+admissions. After admission, live note interest remains until explicit stop.
+Press q to stop, including during list resolution. An empty selected list stays
+visible without note requests. Incomplete resolution exits without a note feed.
+
+The heading identifies the list owner and selected list. Each row retains its
+own author and timestamp; the owner supplies no borrowed profile label. No
+profile requests or watches run. Use local retained pages, full-note viewing and
+direct/nested conversations as in the ordinary terminal feed. A conversation-only
+author stays outside the home feed. History, secondary, reconnect, drafts and
+persistence remain unavailable in home mode.
+
+The warning reports pending initial sources, including a silent source after the
+startup deadline, and interrupted sources. EOSE does not establish complete
+history. Coverage remains unresolved. Notes accepted from healthy sources remain
+visible when another source fails. Existing store bounds, view cancellation,
+selection, terminal sanitization and restoration contracts apply.
 
 If resolution fails to write a complete list terminal, home propagates that error
 without trying to append a replacement terminal to a partial JSONL row. A
 `blocked-list` terminal follows only a successfully emitted incomplete-list
 terminal. Transport failures that prevent that terminal also leave output
 incomplete.
+
+Initial home note transport stays inert until every local SDK lease has been
+observed before the original startup deadline. A queued call alone is not that
+observation. A late grant or canceled start does not release the transport.
+Once admitted, wire activity and EOSE may occur after the startup deadline.
+
+Run `python3 -B dev/test-home.py` and `python3 -O -B dev/test-home.py` for
+independent altered-wire and frame controls. After building, run
+`python3 -B dev/check-home --binary target/debug/applecider-timeline --out NEW_DIRECTORY`,
+then repeat with `-O` and another fresh directory. The signed two-peer cases
+require all 65 retained IDs, nested replies, distinct reopen IDs, stale callback
+exclusion, complete narrow fields, cancellation, refusal diagnostics and cleanup.

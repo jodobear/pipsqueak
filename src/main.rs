@@ -119,10 +119,11 @@ Preview accepts hex or canonical npub, sources and timeout only. Closed stdin
 is ignored. Ctrl-C cancels. It never requests profiles or notes. A final
 follows-end record gives the bounded result; missing terminal means incomplete.
 --home KEY resolves the same finite list, then requests one kind-1 page per source.
-Each chosen home source learns the owner and selected follow set. Home ignores
-stdin, including EOF and stop. Ctrl-C cancels. It has no ongoing follow, profiles
-or terminal view. Its finite home-end must be final; a missing terminal means
-incomplete. In --author mode, live feed runs until stop or EOF on stdin.
+Each chosen home source learns the owner and selected follow set. Finite home
+ignores stdin, including EOF and stop. Ctrl-C cancels. Its home-end must be final;
+a missing terminal means incomplete. Add --tui for a frozen-list live feed until q.
+No owner profiles, discovery, automatic list refresh or home persistence.
+In --author mode, live feed runs until stop or EOF on stdin.
 With --author --tui press q to quit.
 ";
 

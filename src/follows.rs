@@ -206,6 +206,23 @@ pub(crate) async fn resolve(
 ) -> Result<Selection> {
     let now = crate::now();
     let deadline = Instant::now() + config.timeout;
+    resolve_at(config, out, stop, now, deadline).await
+}
+pub(crate) async fn resolve_before(
+    config: &Config,
+    out: &mut impl Output,
+    stop: impl Future<Output = Result<()>>,
+    deadline: Instant,
+) -> Result<Selection> {
+    resolve_at(config, out, stop, crate::now(), deadline).await
+}
+async fn resolve_at(
+    config: &Config,
+    out: &mut impl Output,
+    stop: impl Future<Output = Result<()>>,
+    now: u64,
+    deadline: Instant,
+) -> Result<Selection> {
     let query = config.filter(3, 1);
     let mut sources = config
         .relays

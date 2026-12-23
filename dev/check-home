@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+"""Actual two-peer PTY acceptance for explicitly live home."""
+import argparse, asyncio, json, hashlib
+from pathlib import Path
+from home_acceptance import run
+p = argparse.ArgumentParser()
+p.add_argument('--binary', required=True)
+p.add_argument('--out', type=Path, required=True)
+args = p.parse_args()
+root = Path(__file__).resolve().parent
+manifest = json.loads((root / 'fixtures/home-manifest.json').read_text())
+for name, wanted in manifest['sha256'].items():
+    if hashlib.sha256((root / 'fixtures' / name).read_bytes()).hexdigest() != wanted:
+        raise RuntimeError('home fixture identity')
+asyncio.run(run(str(Path(args.binary).resolve()), args.out))
