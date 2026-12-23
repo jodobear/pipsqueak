@@ -10,11 +10,32 @@ on:
 permissions:
   contents: read
 jobs:
+  # Python only. Each mode gets its own machine because the thread suite needs
+  # a fixed port and the terminal suite has short deadlines.
+  terminal-harness:
+    name: Terminal harness controls (${{ matrix.mode }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: normal
+            python: python3 -B
+          - mode: optimized
+            python: python3 -O -B
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: ${{ matrix.python }} dev/test-terminal.py
+      - run: ${{ matrix.python }} dev/test-thread.py
+
   native:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      CARGO_BUILD_JOBS: 2
+      CARGO_BUILD_JOBS: 4
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -22,6 +43,12 @@ jobs:
           persist-credentials: false
       - name: Install pinned Rust
         run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # PRs read the shared cache. Only master and manual runs write it.
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - name: Check when CI may reuse a PR result
+        run: python3 -B dev/test-passed-pr.py
       - name: Release candidate controls
         run: python3 -B dev/test-release.py
       - run: cargo fmt --all -- --check
@@ -31,12 +58,6 @@ jobs:
         run: |
           python3 -B dev/test-check-sdk.py
           python3 -O -B dev/test-check-sdk.py
-      - name: Terminal harness controls
-        run: |
-          python3 -B dev/test-terminal.py
-          python3 -O -B dev/test-terminal.py
-          python3 -B dev/test-thread.py
-          python3 -O -B dev/test-thread.py
       - name: Selected-thread caller and SDK gates
         shell: bash
         run: |
