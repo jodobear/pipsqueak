@@ -11,7 +11,7 @@ use rustix::{
 use serde_json::Value;
 use std::{
     cell::RefCell,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{File, OpenOptions},
     io::{self, IsTerminal, Read, Write},
     os::unix::fs::OpenOptionsExt,
@@ -54,8 +54,19 @@ struct ProfileLabel {
     unreadable: bool,
 }
 
+struct HomeContext {
+    owner: String,
+    list_id: Option<String>,
+    authors: usize,
+    pending: BTreeSet<String>,
+    list_sources: BTreeMap<usize, String>,
+    skipped: BTreeSet<String>,
+    deadline: Instant,
+    deadline_seen: bool,
+}
 #[derive(Default)]
 struct View {
+    home: Option<HomeContext>,
     editor: Option<Editor>,
     page: Option<Timeline>,
     pages: crate::pages::Pages,
@@ -92,6 +103,18 @@ struct View {
     commands: Option<tokio::sync::mpsc::Sender<crate::thread::Command>>,
 }
 impl View {
+    fn refresh_home_deadline(&mut self) {
+        if let Some(home) = &mut self.home
+            && home.list_id.is_some()
+            && home.authors > 0
+            && !home.pending.is_empty()
+            && !home.deadline_seen
+            && Instant::now() >= home.deadline
+        {
+            home.deadline_seen = true;
+            self.generation += 1;
+        }
+    }
     fn active_child(&self) -> Option<&Self> {
         self.thread.as_deref().or(self.secondary.as_deref())
     }
@@ -510,6 +533,45 @@ impl Output for Projection {
         if kind != "snapshot" && kind != "secondary-snapshot" && kind != "stopped" {
             let mut view = self.view.borrow_mut();
             let relay = value["relay"].as_str().unwrap_or("");
+            let end = value["end"].as_str().unwrap_or("");
+            if kind == "follows-source"
+                && let Some(home) = &mut view.home
+                && let Some(index) = value["source"]
+                    .as_u64()
+                    .filter(|index| *index < crate::MAX_RELAYS as u64)
+            {
+                home.list_sources
+                    .insert(index as usize, terminal_text(end, 48));
+            }
+            let failed_home_follow =
+                kind == "error" && value["operation"] == "follow" && view.home.is_some();
+            if let Some(home) = &mut view.home
+                && ((kind == "live" && matches!(end, "eose" | "failed" | "closed" | "timeout"))
+                    || failed_home_follow
+                    || kind == "live-ended")
+            {
+                home.pending.remove(relay);
+            }
+            if let Some(home) = &mut view.home
+                && kind == "live"
+                && [
+                    "invalid",
+                    "unmatched",
+                    "dropped",
+                    "future_dated",
+                    "undecodable",
+                ]
+                .iter()
+                .any(|field| value[field].as_u64().is_some_and(|count| count > 0))
+            {
+                home.skipped.insert(relay.to_owned());
+            }
+            if view.home.is_some()
+                && (failed_home_follow
+                    || kind == "live" && matches!(end, "failed" | "closed" | "timeout"))
+            {
+                view.ended_sources.insert(relay.to_owned());
+            }
             match kind {
                 // A profile can finish after its feed has disconnected.
                 "live-ended" => {
@@ -518,7 +580,7 @@ impl Output for Projection {
                 "live-retry" => {
                     view.ended_sources.remove(relay);
                 }
-                "live-exhausted" => view.retry_exhausted = true,
+                "live-exhausted" if view.home.is_none() => view.retry_exhausted = true,
                 "history-request" => view.history = "pending".into(),
                 "history-ready" => view.history = "ready · h next page".into(),
                 "history-gap" => {
@@ -545,7 +607,10 @@ impl Output for Projection {
                     256,
                 );
             }
-            let end = value["end"].as_str().unwrap_or("");
+            let end = value["end"]
+                .as_str()
+                .or(value["status"].as_str())
+                .unwrap_or("");
             let detail = value["detail"].as_str().unwrap_or("");
             let mut status = format!("{kind} {end} {relay}");
             if !(detail.is_empty() || end == "eose" && detail == "Some(Eose)") {
@@ -981,6 +1046,24 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
                 view.root_id.as_deref().map_or("unknown", |id| &id[..12]),
                 feed.updates
             )
+        } else if let Some(home) = &feed.home {
+            let owner = &home.owner[..12];
+            let list = home.list_id.as_deref().map_or("pending", |id| &id[..12]);
+            [
+                format!(
+                    "Applecider / home owner {owner} · {} authors · list {list}",
+                    home.authors
+                ),
+                format!(
+                    "home owner {owner} · {} authors · list {list}",
+                    home.authors
+                ),
+                format!("Home · {} authors · list {list}", home.authors),
+                "Home".into(),
+            ]
+            .into_iter()
+            .find(|label| label.chars().count() < columns)
+            .unwrap_or_default()
         } else {
             "Applecider / verified feed".into()
         },
@@ -1068,6 +1151,51 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             continuity.push_str(" · older coverage unknown");
         }
     }
+    if let Some(home) = &feed.home {
+        let mut fields = vec!["coverage unresolved".to_owned()];
+        if home.list_id.is_none() {
+            fields.push("list pending".into());
+        } else if home.authors == 0 {
+            fields.push("empty list".into());
+        } else {
+            if !home.pending.is_empty() {
+                fields.push(format!("pending {}", home.pending.len()));
+            }
+            if !feed.ended_sources.is_empty() {
+                fields.push(format!("ended {}", feed.ended_sources.len()));
+            }
+            if home.deadline_seen && !home.pending.is_empty() {
+                fields.push("expired".into());
+            }
+            if home.pending.is_empty() && feed.ended_sources.is_empty() {
+                fields.push("initial EOSE".into());
+            }
+            if !home.skipped.is_empty() {
+                fields.push(format!("skipped {}", home.skipped.len()));
+            }
+        }
+        if feed.pages.used
+            || feed.pages.total() > crate::pages::SIZE
+            || view.pages.used
+            || view.pages.total() > crate::pages::SIZE
+        {
+            fields.push("older coverage unknown".into());
+        }
+        let width = columns.saturating_sub(1);
+        continuity = fields.join(" · ");
+        if continuity.chars().count() > width {
+            continuity = fields.join(" ");
+        }
+        if continuity.chars().count() > width {
+            fields[0] = "! unresolved".into();
+            continuity = fields.join(" ");
+        }
+        while fields.len() > 1 && continuity.chars().count() > width {
+            fields.pop();
+            continuity = fields.join(" ");
+        }
+    }
+
     let footer = if continuity.is_empty() { 2 } else { 3 };
     let count = view.page.as_ref().map_or(0, |p| p.events.len());
     lines.push((
@@ -1087,13 +1215,38 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
                 ))
         ),
     ));
+    if feed.home.is_some() {
+        let position = if count == 0 { 0 } else { view.index() + 1 };
+        let selected = view
+            .page
+            .as_ref()
+            .and_then(|page| page.events.get(view.index()))
+            .map_or_else(String::new, |event| {
+                format!(" · selected {}", &event.as_event().id[..12])
+            });
+        lines[1].1 = [
+            format!(
+                "{count} notes · {} new · {position}/{count}{selected}",
+                view.updates
+            ),
+            format!("{position}/{count}{selected}"),
+            format!("{position}/{count} · +{}", view.updates),
+            format!("{position}/{count}"),
+        ]
+        .into_iter()
+        .find(|label| label.chars().count() < columns)
+        .unwrap_or_default();
+    }
     if view.pages.used || view.pages.total() > crate::pages::SIZE {
-        lines[1].1.push_str(&format!(
+        let retained = format!(
             " · retained {}-{} / {}",
             if count == 0 { 0 } else { view.pages.start + 1 },
             view.pages.start + count,
             view.pages.total()
-        ));
+        );
+        if feed.home.is_none() || lines[1].1.chars().count() + retained.chars().count() < columns {
+            lines[1].1.push_str(&retained);
+        }
     }
     if let Some(notice) = view.thread_notice {
         use crate::thread::Notice;
@@ -1232,10 +1385,23 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
         if editing {
             "Editing unsigned reply".into()
         } else if columns < 35 || rows < 7 {
-            let notice = if view.retry_exhausted {
+            let source_view = if feed.home.is_some() { feed } else { view };
+            let notice = if source_view.retry_exhausted && feed.home.is_none() {
                 "Retry limit"
-            } else if !view.ended_sources.is_empty() {
+            } else if !source_view.ended_sources.is_empty() {
                 "Source ended"
+            } else if let Some(home) = &feed.home {
+                if home.list_id.is_none() {
+                    "List pending"
+                } else if home.authors == 0 {
+                    "Empty list"
+                } else if !home.pending.is_empty() {
+                    "Home pending"
+                } else if !home.skipped.is_empty() {
+                    "Rows skipped"
+                } else {
+                    "Initial EOSE"
+                }
             } else {
                 "Small screen"
             };
@@ -1514,6 +1680,7 @@ async fn interact(
                 projection.cache_ready.notify_one();
             }
             let size = terminal.size()?;
+            projection.view.borrow_mut().refresh_home_deadline();
             let generation = projection.view.borrow().generation;
             if projection.view.borrow().page.is_some() && rendered != Some((size, generation)) {
                 let view = projection.view.borrow();
@@ -1535,49 +1702,149 @@ async fn interact(
 /// Reuses the headless runtime's verified ingestion, driver ownership and shutdown.
 /// Frames coalesce; terminal writes never block the runtime. Exit drains for 200 ms.
 pub async fn run_tui(mut config: Config, store: EventStore) -> Result<()> {
-    if config.home() {
+    if config.home() && !config.tui() {
         return Err("finite home has no terminal view".into());
     }
     if config.preview() {
         return Err("follow-list preview has no terminal view".into());
     }
+    let store = if config.home() {
+        crate::fresh_store()?
+    } else {
+        store
+    };
     let store = crate::Recovered::start(&config, store)?;
     let mut signals = Signals::open()?;
     let mut terminal = Terminal::open(&signals)?;
-    let projection = Projection::default();
+    let mut projection = Projection::default();
     terminal.paste = config.draft.is_some();
+    let home_deadline = config.home().then(|| Instant::now() + config.timeout);
     let (ui_tx, ui_rx) = tokio::sync::mpsc::channel(256);
+    let mut deferred_ui = None;
     {
         let mut view = projection.view.borrow_mut();
         view.editor = config.draft.take().map(Editor::new);
-        view.ui_sender = Some(ui_tx);
+        if config.home() {
+            deferred_ui = Some(ui_tx);
+        } else {
+            view.ui_sender = Some(ui_tx);
+        }
         view.secondary_author = config.secondary.clone();
         view.manual_history = config.manual_history;
     }
     *projection.ui_commands.borrow_mut() = Some(ui_rx);
     let (commands_tx, commands_rx) = tokio::sync::mpsc::channel(256);
-    projection.view.borrow_mut().commands = Some(commands_tx);
+    let mut deferred_threads = None;
+    if config.home() {
+        deferred_threads = Some(commands_tx);
+    } else {
+        projection.view.borrow_mut().commands = Some(commands_tx);
+    }
     *projection.commands.borrow_mut() = Some(commands_rx);
     projection.view.borrow_mut().status = match config.mode {
         crate::ReadMode::Loopback => "Cache verified · connecting after first frame",
         crate::ReadMode::Public => "Public read · connecting after first frame",
     }
     .into();
-    let (stop_tx, stop_rx) = oneshot::channel();
+    if let Some(deadline) = home_deadline {
+        projection.timeline(&store.store.timeline(
+            &config.filter(1, 50),
+            applecider::streams::Capacity::new(50)?,
+        ))?;
+        let mut view = projection.view.borrow_mut();
+        view.home = Some(HomeContext {
+            owner: config.author.clone(),
+            list_id: None,
+            authors: 0,
+            pending: BTreeSet::new(),
+            list_sources: BTreeMap::new(),
+            skipped: BTreeSet::new(),
+            deadline,
+            deadline_seen: false,
+        });
+        view.status = "Resolving home list after first frame".into();
+        view.continuity = "coverage unresolved".into();
+    }
+    let (stop_tx, stop_rx) = oneshot::channel::<Result<()>>();
     let (_, close_rx) = oneshot::channel();
     let mut output = projection.clone();
     let checkpoint = config.checkpoint_out.clone();
-    let runtime = crate::run_inner(
-        config,
-        store,
-        &mut output,
-        async { stop_rx.await? },
-        close_rx,
-        async {
+    let runtime = async {
+        let stopped = std::cell::Cell::new(false);
+        let stop = async {
+            let result = stop_rx.await?;
+            if result.is_ok() {
+                stopped.set(true);
+            }
+            result
+        };
+        tokio::pin!(stop);
+        if let Some(deadline) = home_deadline {
+            tokio::select! {biased;
+                result=&mut stop=>{result?;return Ok(store);}
+                result=tokio::time::timeout_at(deadline,projection.cache_ready.notified())=>{
+                    result.map_err(|_|"home startup deadline elapsed before first frame")?;
+                }
+            }
+            let selection =
+                crate::follows::resolve_before(&config, &mut output, &mut stop, deadline).await;
+            if stopped.get() {
+                return Ok(store);
+            }
+            let selected = selection.map_err(|error| {
+                let view = projection.view.borrow();
+                let sources = view
+                    .home
+                    .as_ref()
+                    .map(|home| {
+                        home.list_sources
+                            .iter()
+                            .map(|(index, end)| format!("source {index}: {end}"))
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    })
+                    .unwrap_or_default();
+                format!(
+                    "home list resolution failed: {error}; {}; {sources}",
+                    view.status
+                )
+            })?;
+            {
+                let mut view = projection.view.borrow_mut();
+                let home = view.home.as_mut().ok_or("missing home context")?;
+                home.list_id = Some(selected.event_id);
+                home.authors = selected.authors.len();
+                home.pending = if selected.authors.is_empty() {
+                    BTreeSet::new()
+                } else {
+                    config.relays.iter().cloned().collect()
+                };
+                view.status = if selected.authors.is_empty() {
+                    "Empty selected list · no note requests"
+                } else {
+                    "Selected list verified · awaiting first feed frame"
+                }
+                .into();
+                view.cached = false;
+                view.generation += 1;
+            }
+            projection.changed.notify_one();
+            if selected.authors.is_empty() {
+                stop.await?;
+                return Ok(store);
+            }
+            config.home_authors = Some(selected.authors);
+            config.home_deadline = Some(selected.deadline);
+            let mut view = projection.view.borrow_mut();
+            view.ui_sender = deferred_ui.take();
+            view.commands = deferred_threads.take();
+        }
+        crate::run_inner(config, store, &mut output, &mut stop, close_rx, async {
             projection.cache_ready.notified().await;
             Ok(())
-        },
-    );
+        })
+        .await
+    };
     let ui = async {
         let result = interact(&terminal, &projection, &mut signals).await;
         projection.view.borrow_mut().retire_thread();
@@ -2251,7 +2518,7 @@ mod tests {
         projection.view.borrow_mut().commands = Some(commands);
         *projection.commands.borrow_mut() = Some(receiver);
         let mut output = projection.clone();
-        let (stop_tx, stop_rx) = oneshot::channel();
+        let (stop_tx, stop_rx) = oneshot::channel::<Result<()>>();
         let (_, close_rx) = oneshot::channel();
         let store = crate::Recovered::start(&config, store).unwrap();
         let runtime = crate::run_inner(
@@ -4256,6 +4523,235 @@ mod tests {
                 }
             }
         }
+    }
+    fn home_context(deadline: Instant) -> HomeContext {
+        HomeContext {
+            owner: AUTHOR.into(),
+            list_id: Some("a".repeat(64)),
+            authors: 2,
+            pending: ["ws://127.0.0.1:1".into(), "ws://127.0.0.1:2".into()]
+                .into_iter()
+                .collect(),
+            list_sources: BTreeMap::new(),
+            skipped: BTreeSet::new(),
+            deadline,
+            deadline_seen: false,
+        }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn home_pending_warning_survives_healthy_source_and_narrow_frame() {
+        let projection = Projection::default();
+        projection.view.borrow_mut().home =
+            Some(home_context(Instant::now() + Duration::from_secs(1)));
+        projection.view.borrow_mut().timeline(&page(&notes()));
+        let mut output = projection.clone();
+        let pending = String::from_utf8(frame(&projection.view.borrow(), 13, 8)).unwrap();
+        assert!(pending.contains("Home pending"));
+        assert!(!pending.contains("Small screen"));
+        output
+            .emit(json!({"type":"live","relay":"ws://127.0.0.1:1","end":"eose"}))
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        projection.view.borrow_mut().refresh_home_deadline();
+        let before = projection.view.borrow().generation;
+        for _ in 0..100 {
+            projection.view.borrow_mut().refresh_home_deadline();
+        }
+        assert_eq!(
+            projection.view.borrow().generation,
+            before,
+            "expired warning must not generate idle redraws"
+        );
+        let wide = String::from_utf8(frame(&projection.view.borrow(), 120, 28)).unwrap();
+        assert!(wide.contains("pending 1"));
+        assert!(wide.contains("expired"));
+        let narrow = String::from_utf8(frame(&projection.view.borrow(), 13, 8)).unwrap();
+        assert!(narrow.contains("! unresolved"));
+        assert!(narrow.contains("Home pending"));
+        assert!(narrow.contains("q quit"));
+        // Preserve the whole outcome sequence emitted by the zero-retry runtime.
+        // The healthy sibling must not erase it, including inside a child view.
+        for kind in ["live-ended", "live-interrupted", "live-exhausted"] {
+            output
+                .emit(json!({"type":kind,"relay":"ws://127.0.0.1:1","attempts":0,"limit":0}))
+                .unwrap();
+            let mixed = String::from_utf8(frame(&projection.view.borrow(), 56, 12)).unwrap();
+            assert!(
+                mixed.contains("coverage unresolved · pending 1 · ended 1 · expired\x1b[0m")
+                    || mixed.contains("! unresolved pending 1 ended 1 expired\x1b[0m"),
+                "{mixed:?}"
+            );
+            assert!(!mixed.contains("initial EOSE"));
+            for width in [35, 36, 37] {
+                let narrow =
+                    String::from_utf8(frame(&projection.view.borrow(), width, 12)).unwrap();
+                assert!(
+                    narrow.contains("! unresolved pending 1 ended 1"),
+                    "{width}: {narrow:?}"
+                );
+            }
+            output
+                .emit(json!({"type":"live","relay":"ws://127.0.0.1:2","end":"update"}))
+                .unwrap();
+            let mut view = projection.view.borrow_mut();
+            view.pages.used = true;
+            view.open_thread();
+            let wide_thread = String::from_utf8(frame(&view, 120, 28)).unwrap();
+            assert!(wide_thread.contains("older coverage unknown"));
+            let narrow = String::from_utf8(frame(&view, 13, 8)).unwrap();
+            assert!(narrow.contains("Source ended"), "{narrow:?}");
+            assert!(narrow.contains("! unresolved"));
+            assert!(narrow.contains("q quit"));
+            assert!(!narrow.contains("Retry limit"));
+            assert!(!narrow.contains("Small screen"));
+            view.close_thread();
+        }
+        let complete = Projection::default();
+        complete.view.borrow_mut().home = Some(home_context(Instant::now()));
+        let mut output = complete.clone();
+        for relay in ["ws://127.0.0.1:1", "ws://127.0.0.1:2"] {
+            output
+                .emit(json!({"type":"live", "relay":relay, "end":"eose"}))
+                .unwrap();
+        }
+        let eose = String::from_utf8(frame(&complete.view.borrow(), 13, 8)).unwrap();
+        assert!(eose.contains("Initial EOSE"));
+        assert!(eose.contains("! unresolved"));
+        assert!(!eose.contains("Small screen"));
+        for end in ["failed", "closed", "timeout"] {
+            let transient = Projection::default();
+            transient.view.borrow_mut().home = Some(home_context(Instant::now()));
+            let mut output = transient.clone();
+            for relay in ["ws://127.0.0.1:1", "ws://127.0.0.1:2"] {
+                output
+                    .emit(json!({"type":"live", "relay":relay, "end":end}))
+                    .unwrap();
+            }
+            let rendered = String::from_utf8(frame(&transient.view.borrow(), 120, 28)).unwrap();
+            assert!(rendered.contains("ended 2"), "{rendered:?}");
+            assert!(!rendered.contains("initial EOSE"));
+        }
+    }
+
+    #[test]
+    fn home_list_source_outcomes_survive_partial_terminal() {
+        for end in ["unreadable", "failed", "deadline"] {
+            let projection = Projection::default();
+            projection.view.borrow_mut().home = Some(home_context(Instant::now()));
+            let mut output = projection.clone();
+            output
+                .emit(json!({"type":"follows-source","source":0,"end":"eose"}))
+                .unwrap();
+            output
+                .emit(json!({"type":"follows-source","source":1,"end":end}))
+                .unwrap();
+            output
+                .emit(json!({"type":"follows-end","status":"partial"}))
+                .unwrap();
+            let view = projection.view.borrow();
+            let sources = &view.home.as_ref().unwrap().list_sources;
+            assert_eq!(sources.get(&0).map(String::as_str), Some("eose"));
+            assert_eq!(sources.get(&1).map(String::as_str), Some(end));
+            assert!(view.status.starts_with("follows-end partial"));
+        }
+    }
+    #[test]
+    fn home_headings_and_pager_keep_whole_fields_on_narrow_frames() {
+        fn at(output: &str, row: usize, column: usize) -> &str {
+            output
+                .split_once(&format!("\x1b[{row};{column}H"))
+                .unwrap()
+                .1
+                .split_once(&format!("\x1b[{};1H", row + 1))
+                .unwrap()
+                .0
+        }
+        let mut view = View {
+            home: Some(home_context(Instant::now())),
+            ..Default::default()
+        };
+        view.timeline(&page(&notes()));
+        view.pages.used = true;
+        let expected = format!(
+            "home owner {} · 2 authors · list {}",
+            &AUTHOR[..12],
+            "a".repeat(12)
+        );
+        for columns in [56, 63] {
+            let rendered = String::from_utf8(frame(&view, columns, 24)).unwrap();
+            assert!(
+                at(&rendered, 1, 1).ends_with(&format!("{expected}\x1b[0m")),
+                "{rendered:?}"
+            );
+            let summary = at(&rendered, 2, 1);
+            assert!(summary.ends_with(&format!(
+                "selected {}\x1b[0m",
+                &view.selected.as_ref().unwrap()[..12]
+            )));
+            assert!(!summary.contains("retained"));
+        }
+        let tiny = String::from_utf8(frame(&view, 13, 8)).unwrap();
+        assert!(at(&tiny, 1, 1).ends_with("Home\x1b[0m"));
+        assert!(at(&tiny, 2, 1).ends_with("1/4 · +0\x1b[0m"));
+        assert!(tiny.contains("! unresolved"));
+        assert!(tiny.contains("q quit"));
+    }
+    #[tokio::test]
+    async fn home_rows_keep_their_author_and_empty_list_is_distinct() {
+        let notes = notes();
+        let mut view = View {
+            home: Some(home_context(Instant::now() + Duration::from_secs(1))),
+            ..Default::default()
+        };
+        view.timeline(&page(&notes));
+        let wide = String::from_utf8(frame(&view, 120, 28)).unwrap();
+        assert!(wide.contains(&format!("home owner {}", &AUTHOR[..12])));
+        assert!(wide.contains(&format!("by {}", &notes[0].as_event().pubkey[..12])));
+        assert!(!wide.contains(&format!("by {}", &AUTHOR[..12])));
+        let home = view.home.as_mut().unwrap();
+        home.authors = 0;
+        home.pending.clear();
+        view.timeline(&page(&[]));
+        let narrow = String::from_utf8(frame(&view, 13, 8)).unwrap();
+        assert!(narrow.contains("Empty list"));
+        assert!(narrow.contains("q quit"));
+    }
+    #[tokio::test]
+    async fn home_eviction_keeps_thread_root_and_returns_to_retained_feed() {
+        let notes = notes();
+        let mut store = EventStore::new().with_event_capacity(Capacity::new(2).unwrap());
+        for note in &notes[..2] {
+            store.insert(note.clone(), None, u64::MAX);
+        }
+        let filter = Filter {
+            authors: Some(vec![notes[0].as_event().pubkey.clone()]),
+            kinds: Some(vec![1]),
+            ..Default::default()
+        };
+        let mut view = View {
+            home: Some(home_context(Instant::now() + Duration::from_secs(1))),
+            ..Default::default()
+        };
+        view.retained_timeline(&store.timeline(&filter, Capacity::new(50).unwrap()));
+        let old = notes[1].as_event().id.clone();
+        assert_eq!(view.selected.as_ref(), Some(&old));
+        view.open_thread();
+        for note in &notes[2..] {
+            store.insert(note.clone(), None, u64::MAX);
+        }
+        view.retained_timeline(&store.timeline(&filter, Capacity::new(50).unwrap()));
+        assert_eq!(store.len(), 2);
+        assert_eq!(view.thread.as_ref().unwrap().root_id.as_ref(), Some(&old));
+        view.close_thread();
+        assert_eq!(view.selected.as_ref(), Some(&notes[3].as_event().id));
+        assert!(
+            view.page
+                .as_ref()
+                .unwrap()
+                .events
+                .iter()
+                .all(|event| event.as_event().id != old)
+        );
     }
 }
 

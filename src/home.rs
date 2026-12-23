@@ -340,7 +340,6 @@ mod tests {
         for extra in [
             vec!["--author", OWNER],
             vec!["--follows-preview", OWNER],
-            vec!["--tui"],
             vec!["--cache", "never-read"],
             vec!["--checkpoint-out", "never-written"],
             vec!["--secondary-author", OWNER],

@@ -1,0 +1,88 @@
+"""Independent wire, retained-order and frame checks for synthetic home peers."""
+import json
+import re
+from terminal_vt import require
+from scroll_checks import reverse_selected
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False)
+
+
+def request_role(message, owner, authors, roots):
+    require(type(message) is list and len(message) == 3 and message[0] == 'REQ',
+            'one filter per home request')
+    require(type(message[1]) is str and 1 <= len(message[1]) <= 64,
+            'bounded home subscription ID')
+    query = message[2]
+    require(type(query) is dict, 'home filter object')
+    require(type(query.get('limit')) is int, 'integer home request limit')
+    require(type(query.get('kinds')) is list and len(query['kinds']) == 1
+            and type(query['kinds'][0]) is int, 'integer home request kind')
+    if '#e' in query:
+        require(set(query) == {'#e', 'kinds', 'limit'}, 'home thread fields')
+        require(query['kinds'] == [1] and query['limit'] == 50, 'home thread kind/bound')
+        require(type(query['#e']) is list and len(query['#e']) == 1
+                and query['#e'][0] in roots, 'selected verified home root')
+        return 'thread:' + query['#e'][0]
+    require(set(query) == {'authors', 'kinds', 'limit'}, 'home list/feed fields')
+    require(type(query.get('authors')) is list
+            and all(type(key) is str for key in query['authors']), 'home author vector')
+    if canonical(query) == canonical(dict(authors=[owner], kinds=[3], limit=1)):
+        return 'list'
+    require(bool(authors), 'empty home list cannot grant note interest')
+    require(canonical(query) == canonical(dict(authors=authors, kinds=[1], limit=50)),
+            'exact frozen home feed scope')
+    return 'feed'
+
+
+def ordered(rows, authors):
+    retained = {}
+    for row in rows:
+        require(type(row) is dict, 'fixture event object')
+        if row.get('pubkey') not in authors or row.get('kind') != 1:
+            continue
+        require(type(row['kind']) is int and type(row.get('created_at')) is int
+                and row['created_at'] >= 0, 'strict fixture note kind/time')
+        identity = row.get('id')
+        require(type(identity) is str and len(identity) == 64
+                and all(ch in '0123456789abcdef' for ch in identity), 'fixture event ID')
+        if identity in retained:
+            require(canonical(retained[identity]) == canonical(row), 'conflicting duplicate fixture ID')
+        retained[identity] = row
+    return sorted(retained.values(), key=lambda event: (-event['created_at'], event['id']))
+
+
+def selected(screen, event, narrow=False):
+    row, _ = screen.token(event['content'])
+    require(row > 0 and dict(screen.grid[row - 1][0].style).get('7')
+            and screen.row_text(screen.grid[row - 1]).startswith('>'),
+            'selected note lost its own reverse metadata row')
+    if not narrow:
+        require('selected ' + event['id'][:12] in screen.row_text(screen.grid[1]),
+                'selected home ID differs')
+    reverse_selected(screen)
+
+
+def visible_rows(screen, rows):
+    require(len({event['content'] for event in rows}) == len(rows), 'unique fixture content')
+    by_content = {event['content']: event for event in rows}
+    visible = []
+    for index, cells in enumerate(screen.grid):
+        metadata = screen.row_text(cells).rstrip()
+        if not re.match(r'^[ >]*by ', metadata):
+            continue
+        match = re.fullmatch(r'[ >]*by ([0-9a-f]{12})\s+·\s+unix ([0-9]+)', metadata)
+        require(match is not None, 'complete exact metadata')
+        require(index + 1 < len(screen.grid), 'metadata without content')
+        content = screen.row_text(screen.grid[index + 1]).strip()
+        require(content in by_content, 'ungranted or unknown visible note')
+        event = by_content[content]
+        require(match[1] == event['pubkey'][:12], 'home row author differs')
+        require(match[2] == str(event['created_at']), 'home row timestamp differs')
+        visible.append(event)
+    require(bool(visible), 'no synthetic home content visible')
+    require(len({event['id'] for event in visible}) == len(visible), 'duplicate visible note')
+    expected = [event for event in rows if event['id'] in {row['id'] for row in visible}]
+    require(visible == expected, 'visible home order differs')
+    return visible

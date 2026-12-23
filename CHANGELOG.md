@@ -2,9 +2,14 @@
 
 ## [Unreleased]
 
+- Add opt-in `--home --tui` for a frozen verified follow list. Keep local pages,
+  note authors, nested conversations and source interruption warnings. Initial
+  note transport requires timely local leases. No owner profiles, automatic list
+  refresh or home persistence.
+
 - Add finite `--home` results from an explicitly scoped verified follow list.
   Keep the original shared deadline, exact author vector and partial source
-  outcomes. Empty or incomplete lists start no note work. No live terminal home.
+  outcomes. Empty or incomplete lists start no note work. Machine mode stays finite.
 
 - Add `--follows-preview` for a finite verified follow-list preview from explicit
   sources. Report bounded ordered parts and a final completeness record. Incomplete
