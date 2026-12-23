@@ -19,12 +19,13 @@ See [public source restrictions](#public-reads) before choosing a relay.
 | Retained pages, profiles and bounded history | Partial | Local pages do not establish complete history; repair needs an explicit grant | [Terminal feed](#terminal-feed), [history](#bounded-history) |
 | Trusted cache and checkpoint restart | Loopback only | Opt-in private files; saved gaps remain unresolved | [Restart](docs/restart.md) |
 | Unsigned reply review/export | Loopback only | Never signs or publishes | [Draft review](#export-an-unsigned-reply) |
-| Offline session browser and follows-based home feed | Unsupported | No offline browse or social-list mode yet | [Limits and next slice](#limits-and-next-slice) |
+| Verified follow-list preview | Public read | Finite, explicit sources; no followed-note demand | [Follow-list preview](docs/follows.md) |
+| Offline session browser and follows-based home feed | Unsupported | No offline browse or home mode yet | [Limits and next slice](#limits-and-next-slice) |
 
 ### Next
 
-A separate follow-list preview is planned. An npub currently selects one author,
-not the people they follow. See
+A home feed and offline browser are planned. `--author` selects one author;
+`--follows-preview` only inspects a bounded list. See
 [limits and next slice](#limits-and-next-slice). Default-branch support does not
 imply a published release.
 
@@ -88,6 +89,13 @@ session serves feed, profile, thread and optional history reads. Repair
 requires an explicitly configured second source. Stop the session to revoke
 access. The live feed stays open beyond the finite request timeout.
 The CLI waits up to 250 ms for outstanding resolver work after driver shutdown.
+
+## Preview a follow list
+
+Use `--follows-preview "$OWNER"` instead of `--author` with explicit source
+options and `--timeout-ms`. It makes finite kind-3 requests only. It never
+requests profiles or notes by the returned authors. Closed stdin does not
+cancel a preview. Ctrl-C cancels. See [bounds, parts and incomplete results](docs/follows.md).
 
 ## Terminal feed
 

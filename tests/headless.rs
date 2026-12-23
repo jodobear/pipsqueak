@@ -4818,3 +4818,807 @@ async fn npub_primary_preserves_two_peer_wire_filters_and_cached_ids() {
         }
     }
 }
+
+impl App {
+    async fn finish_preview(&mut self) -> Result<(Vec<Value>, i32, String), String> {
+        // EOF precedes the finite operation, unlike the live stop contract.
+        self.input.take();
+        let result = async {
+            let rows = self.output.until("follows-end").await?;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            let stderr = self.child.stderr.take().ok_or("missing stderr")?;
+            let mut stderr = stderr.take(4097);
+            let mut diagnostic = Vec::new();
+            let mut tail = [0];
+            let (status, bytes, _) = timeout_at(deadline, async {
+                tokio::try_join!(
+                    self.child.wait(),
+                    self.output.reader.read(&mut tail),
+                    stderr.read_to_end(&mut diagnostic)
+                )
+            })
+            .await
+            .map_err(|_| "preview finish deadline")?
+            .map_err(|e| e.to_string())?;
+            if bytes != 0 {
+                return Err("preview terminal must be final".into());
+            }
+            if diagnostic.len() > 4096 {
+                return Err("preview diagnostic budget".into());
+            }
+            Ok((
+                rows,
+                status.code().unwrap_or(-1),
+                String::from_utf8(diagnostic).map_err(|e| e.to_string())?,
+            ))
+        }
+        .await;
+        if let Err(error) = result {
+            let cleanup = self.reap_failure().await;
+            return Err(format!("{error}; cleanup {cleanup:?}"));
+        }
+        result
+    }
+}
+
+#[tokio::test]
+async fn follows_preview_selects_verified_list_with_exact_sources_and_no_note_demand() {
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag, Timestamp, ToBech32};
+    use std::sync::Arc;
+    use tokio::sync::{Barrier, oneshot};
+    let keys = Keys::generate();
+    let owner = keys.public_key().to_hex();
+    let npub = keys.public_key().to_bech32().unwrap();
+    let b = Keys::generate().public_key().to_hex();
+    let c = Keys::generate().public_key().to_hex();
+    let clock = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let sentinel = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    sentinel.set_nonblocking(true).unwrap();
+    let hint = format!("ws://{}", sentinel.local_addr().unwrap());
+    let signed = |second, tags: Vec<Vec<String>>| {
+        let tags = tags
+            .into_iter()
+            .map(|t| Tag::parse(t).unwrap())
+            .collect::<Vec<_>>();
+        serde_json::to_value(
+            EventBuilder::new(Kind::ContactList, "opaque, not JSON")
+                .tags(tags)
+                .custom_created_at(Timestamp::from_secs(second))
+                .finalize(&keys)
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let older = signed(clock - 2, vec![vec!["p".into(), b.clone()]]);
+    let ceiling = (0..129)
+        .map(|_| Keys::generate().public_key().to_hex())
+        .collect::<Vec<_>>();
+    for outcome in [
+        "ready",
+        "empty",
+        "malformed-p",
+        "future",
+        "ceiling",
+        "too-many-authors",
+        "duplicate-winner",
+        "newer-first",
+        "tie",
+    ] {
+        let tags = match outcome {
+            "empty" => vec![],
+            "ceiling" | "too-many-authors" => ceiling
+                [..if outcome == "ceiling" { 128 } else { 129 }]
+                .iter()
+                .map(|key| vec!["p".into(), key.clone()])
+                .collect(),
+            "malformed-p" => vec![vec!["p".into(), "short".into()]],
+            _ => vec![
+                vec!["p".into(), b.clone(), hint.clone(), "petname".into()],
+                vec!["p".into(), c.clone()],
+                vec!["p".into(), b.clone()],
+                vec!["x".into(), "short".into()],
+            ],
+        };
+        let newer = signed(
+            if outcome == "future" {
+                clock + 3600
+            } else {
+                clock - 1
+            },
+            tags,
+        );
+        let first = match outcome {
+            "duplicate-winner" | "newer-first" => newer.clone(),
+            "tie" => signed(clock - 1, vec![vec!["p".into(), c.clone()]]),
+            _ => older.clone(),
+        };
+        let first_wins =
+            outcome == "tie" && first["id"].as_str().unwrap() < newer["id"].as_str().unwrap();
+        let expected_id = if first_wins {
+            first["id"].clone()
+        } else {
+            newer["id"].clone()
+        };
+        let expected_sources = if outcome == "duplicate-winner" {
+            json!([0, 1])
+        } else if first_wins || outcome == "newer-first" {
+            json!([0])
+        } else {
+            json!([1])
+        };
+        let expected_status = if matches!(
+            outcome,
+            "ceiling" | "duplicate-winner" | "newer-first" | "tie"
+        ) {
+            "ready"
+        } else {
+            outcome
+        };
+        let expected_keys = match outcome {
+            "ceiling" => ceiling[..128].to_vec(),
+            "ready" | "duplicate-winner" | "newer-first" => vec![b.clone(), c.clone()],
+            "tie" => {
+                if first_wins {
+                    vec![c.clone()]
+                } else {
+                    vec![b.clone(), c.clone()]
+                }
+            }
+            _ => vec![],
+        };
+        let second = if outcome == "newer-first" {
+            older.clone()
+        } else {
+            newer.clone()
+        };
+        for reverse in [false, true] {
+            let mut urls = Vec::new();
+            let mut tasks = Vec::new();
+            let barrier = Arc::new(Barrier::new(2));
+            let (tx, rx) = oneshot::channel();
+            let mut tx = Some(tx);
+            let mut rx = Some(rx);
+            for (index, event) in [first.clone(), second.clone()].into_iter().enumerate() {
+                let (socket, url) = listener().await;
+                urls.push(url);
+                let owner = owner.clone();
+                let barrier = barrier.clone();
+                let first = (index == 0) != reverse;
+                let signal = if first { tx.take() } else { None };
+                let wait = if !first { rx.take() } else { None };
+                tasks.push(tokio::spawn(async move {
+                    let (stream, _) = socket.accept().await.unwrap();
+                    let mut ws = accept_async(stream).await.unwrap();
+                    let req: Value =
+                        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap())
+                            .unwrap();
+                    assert_eq!(req.as_array().unwrap().len(), 3);
+                    assert_eq!(req[0], "REQ");
+                    assert_eq!(req[2], json!({"authors":[owner],"kinds":[3],"limit":1}));
+                    barrier.wait().await;
+                    if let Some(wait) = wait {
+                        wait.await.unwrap();
+                    }
+                    ws.send(Message::Text(
+                        json!(["EVENT", req[1], event]).to_string().into(),
+                    ))
+                    .await
+                    .unwrap();
+                    ws.send(Message::Text(json!(["EOSE", req[1]]).to_string().into()))
+                        .await
+                        .unwrap();
+                    if let Some(signal) = signal {
+                        signal.send(()).unwrap();
+                    }
+                    let mut closes = 0;
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        assert_eq!(
+                            serde_json::from_str::<Value>(&text).unwrap(),
+                            json!(["CLOSE", req[1]])
+                        );
+                        closes += 1;
+                    }
+                    assert_eq!(closes, 1);
+                }));
+            }
+            let mut input = vec![
+                "--follows-preview".into(),
+                if reverse { npub.clone() } else { owner.clone() },
+                "--timeout-ms".into(),
+                "2000".into(),
+            ];
+            for url in &urls {
+                input.extend(["--relay".into(), url.clone()]);
+            }
+            let mut app = App::start(&input);
+            let result = app.finish_preview().await;
+            if let Err(error) = &result {
+                eprintln!("preview process failure: {error:?}");
+            }
+            let mut peer_errors = Vec::new();
+            for mut task in tasks {
+                match timeout(Duration::from_secs(3), &mut task).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => peer_errors.push(error.to_string()),
+                    Err(_) => {
+                        task.abort();
+                        let _ = task.await;
+                        peer_errors.push("peer retirement deadline".into());
+                    }
+                }
+            }
+            eprintln!("preview peer retirement errors: {peer_errors:?}");
+            assert!(peer_errors.is_empty());
+            assert_eq!(
+                sentinel.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            let (rows, exit, stderr) = result.unwrap();
+            assert_eq!(rows[0]["owner"], owner);
+            assert_eq!(
+                rows[0]["request"],
+                json!({"authors":[owner],"kinds":[3],"limit":1})
+            );
+            let end = rows.last().unwrap();
+            assert_eq!(end["type"], "follows-end");
+            assert_eq!(end["event_id"], expected_id);
+            assert_eq!(end["sources"], expected_sources);
+            assert_eq!(end["status"], expected_status);
+            let complete = matches!(expected_status, "ready" | "empty");
+            assert_eq!(end["complete"], complete);
+            assert_eq!(exit, if complete { 0 } else { 1 });
+            assert_eq!(stderr.is_empty(), complete);
+            let authors = rows
+                .iter()
+                .filter(|r| r["type"] == "follows-part")
+                .flat_map(|r| r["authors"].as_array().unwrap().clone())
+                .collect::<Vec<_>>();
+            assert_eq!(json!(authors), json!(expected_keys));
+            let parts = rows
+                .iter()
+                .filter(|r| r["type"] == "follows-part")
+                .collect::<Vec<_>>();
+            assert_eq!(end["parts"], expected_keys.len().div_ceil(32));
+            assert_eq!(parts.len(), expected_keys.len().div_ceil(32));
+            for (part, row) in parts.iter().enumerate() {
+                assert_eq!(row["part"], part);
+                assert_eq!(row["event_id"], expected_id);
+                assert_eq!(row["owner"], owner);
+                assert_eq!(
+                    row["authors"],
+                    json!(&expected_keys[part * 32..((part + 1) * 32).min(expected_keys.len())])
+                );
+            }
+            for (index, row) in rows
+                .iter()
+                .filter(|r| r["type"] == "follows-source")
+                .enumerate()
+            {
+                assert_eq!(
+                    row,
+                    &json!({"type":"follows-source","source":index,"relay":urls[index],"received":1,"end":"eose","complete":true})
+                );
+            }
+            assert_eq!(end["authors"], authors.len());
+            assert_eq!(
+                rows.iter()
+                    .filter(|r| r["type"] == "follows-source")
+                    .count(),
+                2
+            );
+            for row in rows {
+                assert!(serde_json::to_vec(&row).unwrap().len() < 4096);
+                assert!(!matches!(
+                    row["type"].as_str(),
+                    Some("snapshot" | "profile" | "live" | "stopped")
+                ));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn follows_preview_native_limit_counts_16384_original_bytes() {
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag};
+    let keys = Keys::generate();
+    let owner = keys.public_key().to_hex();
+    let followed = Keys::generate().public_key().to_hex();
+    let event = serde_json::to_value(
+        EventBuilder::new(Kind::ContactList, "opaque")
+            .tag(Tag::parse(["p", followed.as_str()]).unwrap())
+            .finalize(&keys)
+            .unwrap(),
+    )
+    .unwrap();
+    for (extra, fragmented) in [(0, false), (1, false), (0, true), (1, true)] {
+        let (peer, url) = listener().await;
+        let offered = event.clone();
+        let expected_owner = owner.clone();
+        let task = tokio::spawn(async move {
+            let (stream, _) = peer.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let request: Value =
+                serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(request.as_array().unwrap().len(), 3);
+            assert_eq!(request[0], "REQ");
+            assert_eq!(
+                request[2],
+                json!({"authors":[expected_owner],"kinds":[3],"limit":1})
+            );
+            let mut payload = json!(["EVENT", request[1], offered]).to_string();
+            assert!(payload.len() < 16384);
+            payload.push_str(&" ".repeat(16384 + extra - payload.len()));
+            let wire_bytes = payload.len();
+            assert_eq!(wire_bytes, 16384 + extra);
+            if fragmented {
+                use tokio_tungstenite::tungstenite::protocol::frame::{
+                    Frame,
+                    coding::{Data, OpCode},
+                };
+                let bytes = payload.into_bytes();
+                ws.send(Message::Frame(Frame::message(
+                    bytes[..8192].to_vec(),
+                    OpCode::Data(Data::Text),
+                    false,
+                )))
+                .await
+                .unwrap();
+                ws.send(Message::Frame(Frame::message(
+                    bytes[8192..].to_vec(),
+                    OpCode::Data(Data::Continue),
+                    true,
+                )))
+                .await
+                .unwrap();
+            } else {
+                ws.send(Message::Text(payload.into())).await.unwrap();
+            }
+            eprintln!("preview original message bytes={wire_bytes} fragmented={fragmented}");
+            let _ = ws
+                .send(Message::Text(
+                    json!(["EOSE", request[1]]).to_string().into(),
+                ))
+                .await;
+            let mut closes = 0;
+            while let Some(message) = ws.next().await {
+                match message {
+                    Ok(Message::Text(text)) => {
+                        assert_eq!(
+                            serde_json::from_str::<Value>(&text).unwrap(),
+                            json!(["CLOSE", request[1]])
+                        );
+                        closes += 1;
+                    }
+                    Ok(Message::Close(_)) | Err(_) => break,
+                    _ => {}
+                }
+            }
+            (wire_bytes, closes)
+        });
+        let mut app = App::start(&[
+            "--follows-preview".into(),
+            owner.clone(),
+            "--relay".into(),
+            url,
+            "--timeout-ms".into(),
+            "1000".into(),
+        ]);
+        let result = app.finish_preview().await;
+        if let Err(error) = &result {
+            eprintln!("native byte control +{extra} process failed: {error}");
+        }
+        let mut task = task;
+        let peer_result = match timeout(Duration::from_secs(3), &mut task).await {
+            Ok(result) => result.unwrap(),
+            Err(_) => {
+                task.abort();
+                let _ = task.await;
+                panic!("native byte control peer not retired");
+            }
+        };
+        let (rows, exit, diagnostic) = result.unwrap();
+        let end = rows.last().unwrap();
+        assert_eq!(peer_result.0, 16384 + extra);
+        assert_eq!(rows[0]["message_bytes"], 16384);
+        assert_eq!(rows[0]["frame_bytes"], 16384);
+        assert_eq!(exit, if extra == 0 { 0 } else { 1 }, "{diagnostic}");
+        assert_eq!(end["complete"], extra == 0);
+        let source = rows
+            .iter()
+            .find(|row| row["type"] == "follows-source")
+            .unwrap();
+        if extra == 0 {
+            assert_eq!(peer_result.1, 1);
+            assert_eq!(source["end"], "eose");
+            assert_eq!(source["received"], 1);
+            assert_eq!(end["event_id"], event["id"]);
+            assert!(diagnostic.is_empty());
+        } else {
+            // A failed transport cannot promise a wire CLOSE. It must retire.
+            assert!(peer_result.1 <= 1);
+            assert_eq!(source["received"], 0);
+            assert_eq!(source["complete"], false);
+            assert_eq!(end["event_id"], Value::Null);
+            assert!(!diagnostic.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn follows_preview_full_and_closed_stdout_retire_the_finite_reader() {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    use std::io::{Read, Write};
+    for closed in [false, true] {
+        let (listener, url) = listener().await;
+        let (read, write) = std::io::pipe().unwrap();
+        let mut read = Some(read);
+        let mut filler = write.try_clone().unwrap();
+        let flags = fcntl_getfl(&filler).unwrap();
+        fcntl_setfl(&filler, flags | OFlags::NONBLOCK).unwrap();
+        let mut filled = 0;
+        loop {
+            match filler.write(&[b' '; 4096]) {
+                Ok(n) => {
+                    assert_eq!(n, 4096);
+                    filled += n;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                other => panic!("fill preview stdout: {other:?}"),
+            }
+        }
+        assert!(filled >= 4096);
+        fcntl_setfl(&filler, flags).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+            .args([
+                "--follows-preview",
+                AUTHOR,
+                "--relay",
+                &url,
+                "--timeout-ms",
+                "2000",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(write))
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let result: Result<_, String> = async {
+            let (stream, _) = timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .map_err(|_| "preview admission timeout")?
+                .map_err(|e| e.to_string())?;
+            let mut ws = accept_async(stream).await.map_err(|e| e.to_string())?;
+            let request = timeout(Duration::from_secs(1), ws.next())
+                .await
+                .map_err(|_| "preview REQ timeout")?
+                .ok_or("preview disconnected")?
+                .map_err(|e| e.to_string())?;
+            let request: Value =
+                serde_json::from_str(request.to_text().map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+            assert_eq!(request[0], "REQ");
+            assert_eq!(
+                request[2],
+                json!({"authors":[AUTHOR],"kinds":[3],"limit":1})
+            );
+            if closed {
+                drop(read.take());
+            } else {
+                ws.send(Message::Text(
+                    json!(["EOSE", request[1]]).to_string().into(),
+                ))
+                .await
+                .map_err(|e| e.to_string())?;
+            }
+            let mut closes = 0;
+            timeout(Duration::from_secs(1), async {
+                while let Some(message) = ws.next().await {
+                    match message {
+                        Ok(Message::Text(text)) => {
+                            assert_eq!(
+                                serde_json::from_str::<Value>(&text).unwrap(),
+                                json!(["CLOSE", request[1]])
+                            );
+                            closes += 1;
+                        }
+                        Ok(Message::Close(_)) | Err(_) => break,
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .map_err(|_| "preview reader did not retire")?;
+            let status = timeout(Duration::from_secs(1), child.wait())
+                .await
+                .map_err(|_| "preview must exit before rescue")?
+                .map_err(|e| e.to_string())?;
+            let mut diagnostic = String::new();
+            child
+                .stderr
+                .take()
+                .unwrap()
+                .take(4097)
+                .read_to_string(&mut diagnostic)
+                .await
+                .map_err(|e| e.to_string())?;
+            if !closed {
+                drop(filler);
+                let mut bytes = Vec::new();
+                // The writer has exited. A blocking read must reach EOF without rescue.
+                let mut read = read.take().unwrap();
+                Read::read_to_end(&mut read, &mut bytes).map_err(|e| e.to_string())?;
+                assert_eq!(bytes.len(), filled);
+            }
+            Ok((status, diagnostic, closes))
+        }
+        .await;
+        if result.is_err() {
+            let _ = child.start_kill();
+            let _ = timeout(Duration::from_secs(1), child.wait()).await;
+        }
+        let (status, diagnostic, closes) = result.unwrap();
+        assert!(
+            !status.success(),
+            "required output cannot be reported successful"
+        );
+        assert_eq!(
+            closes, 1,
+            "finite interest withdrawn on its original session"
+        );
+        assert!(diagnostic.contains("stdout:"), "{diagnostic}");
+        if !closed {
+            assert!(
+                diagnostic.contains("shutdown drain timed out after 100 ms"),
+                "{diagnostic}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn follows_preview_refuses_other_modes_before_contact_or_files() {
+    let (peer, url) = listener().await;
+    let directory = CheckpointDir::new();
+    let destination = directory.0.join("must-not-exist");
+    let path = destination.to_str().unwrap();
+    let mut cases = vec![
+        vec!["--tui"],
+        vec!["--cache", path],
+        vec!["--checkpoint-in", path],
+        vec!["--checkpoint-out", path],
+        vec!["--draft-author", AUTHOR, "--draft-out", path],
+        vec!["--secondary-author", AUTHOR],
+        vec!["--reconnect-attempts", "0"],
+        vec!["--history-manual"],
+        vec!["--history-gaps-in", path],
+        vec!["--history-since", "100"],
+        vec!["--author", AUTHOR],
+        vec!["--follows-preview", AUTHOR],
+        vec!["--public-read", "wss://127.0.0.1:1"],
+    ];
+    cases.push(vec!["--timeout-ms", "0"]);
+    for extra in cases {
+        let mut args = vec![
+            "--follows-preview",
+            AUTHOR,
+            "--relay",
+            url.as_str(),
+            "--timeout-ms",
+            "1000",
+        ];
+        args.extend(extra);
+        let output = timeout(
+            Duration::from_secs(3),
+            Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+                .args(&args)
+                .stdin(Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert!(!output.stderr.is_empty());
+        assert!(!destination.exists(), "{args:?}");
+        assert!(
+            timeout(Duration::from_millis(1), peer.accept())
+                .await
+                .is_err(),
+            "refusal made contact: {args:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn follows_preview_incomplete_sources_never_become_successful_selection() {
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag};
+    let keys = Keys::generate();
+    let owner = keys.public_key().to_hex();
+    let followed = Keys::generate().public_key().to_hex();
+    let valid = serde_json::to_value(
+        EventBuilder::new(Kind::ContactList, "opaque")
+            .tag(Tag::parse(["p", followed.as_str()]).unwrap())
+            .finalize(&keys)
+            .unwrap(),
+    )
+    .unwrap();
+    for mode in [
+        "missing",
+        "invalid",
+        "unmatched",
+        "oversend",
+        "deadline",
+        "closed",
+        "foreign-closed",
+    ] {
+        let (peer, url) = listener().await;
+        let event = valid.clone();
+        let expected_owner = owner.clone();
+        let task = tokio::spawn(async move {
+            let (socket, _) = peer.accept().await.unwrap();
+            let mut ws = accept_async(socket).await.unwrap();
+            let request: Value =
+                serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(request[0], "REQ");
+            assert_eq!(request.as_array().unwrap().len(), 3);
+            assert_eq!(
+                request[2],
+                json!({"authors":[expected_owner],"kinds":[3],"limit":1})
+            );
+            if mode == "foreign-closed" {
+                let foreign = json!(["CLOSED", "foreign-subscription", "inert"]);
+                assert_ne!(request[1], "foreign-subscription");
+                eprintln!("preview source={mode} server_frame={foreign}");
+                ws.send(Message::Text(foreign.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            if mode == "closed" {
+                eprintln!(
+                    "preview source={mode} server_frame={}",
+                    json!(["CLOSED", request[1], "inert"])
+                );
+            }
+            match mode {
+                "missing" | "foreign-closed" => ws
+                    .send(Message::Text(
+                        json!(["EOSE", request[1]]).to_string().into(),
+                    ))
+                    .await
+                    .unwrap(),
+                "closed" => ws
+                    .send(Message::Text(
+                        json!(["CLOSED", request[1], "inert"]).to_string().into(),
+                    ))
+                    .await
+                    .unwrap(),
+                _ => {
+                    let mut offered = event;
+                    if mode == "invalid" {
+                        let sig = offered["sig"].as_str().unwrap();
+                        offered["sig"] = json!(format!(
+                            "{}{}",
+                            if sig.starts_with('0') { "1" } else { "0" },
+                            &sig[1..]
+                        ));
+                    }
+                    if mode == "unmatched" {
+                        offered = serde_json::from_str(NOTE).unwrap();
+                    }
+                    ws.send(Message::Text(
+                        json!(["EVENT", request[1], offered]).to_string().into(),
+                    ))
+                    .await
+                    .unwrap();
+                    if mode == "oversend" {
+                        ws.send(Message::Text(
+                            json!(["EVENT", request[1], offered]).to_string().into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    // No EOSE: deadline must not be replaced by a successful candidate.
+                }
+            }
+            let mut closes = 0;
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                eprintln!("preview source={mode} client_frame={text}");
+                assert_eq!(
+                    serde_json::from_str::<Value>(&text).unwrap(),
+                    json!(["CLOSE", request[1]])
+                );
+                closes += 1;
+            }
+            eprintln!("preview source={mode} wire_closes={closes}");
+            assert_eq!(closes, if mode == "closed" { 0 } else { 1 });
+            closes
+        });
+        let mut app = App::start(&[
+            "--follows-preview".into(),
+            owner.clone(),
+            "--relay".into(),
+            url.clone(),
+            "--timeout-ms".into(),
+            "1000".into(),
+        ]);
+        let result = app.finish_preview().await;
+        eprintln!("preview source={mode} raw_process_outcome={result:?}");
+        if let Err(error) = &result {
+            eprintln!("preview {mode} failure before semantic assertions: {error}");
+        }
+        let mut task = task;
+        let peer_result = match timeout(Duration::from_secs(3), &mut task).await {
+            Ok(result) => result,
+            Err(_) => {
+                task.abort();
+                let _ = task.await;
+                panic!("preview {mode} peer not retired");
+            }
+        };
+        assert_eq!(peer_result.unwrap(), if mode == "closed" { 0 } else { 1 });
+        let (rows, exit, diagnostic) = result.unwrap();
+        assert_eq!(exit, 1, "{mode}");
+        assert!(
+            diagnostic.contains("follow-list preview incomplete"),
+            "{mode}: {diagnostic}"
+        );
+        let source = rows
+            .iter()
+            .find(|row| row["type"] == "follows-source")
+            .unwrap();
+        let end = rows.last().unwrap();
+        assert_eq!(end["complete"], false);
+        assert_eq!(
+            end["status"],
+            if matches!(mode, "missing" | "foreign-closed") {
+                "missing"
+            } else {
+                "partial"
+            }
+        );
+        assert_eq!(
+            source["end"],
+            if matches!(mode, "missing" | "foreign-closed") {
+                "eose"
+            } else {
+                mode
+            }
+        );
+        assert_eq!(
+            source["complete"],
+            matches!(mode, "missing" | "foreign-closed")
+        );
+        assert_eq!(
+            source["received"],
+            match mode {
+                "missing" | "closed" | "foreign-closed" => 0,
+                "oversend" => 2,
+                _ => 1,
+            }
+        );
+        let has_candidate = matches!(mode, "oversend" | "deadline");
+        assert_eq!(
+            end["event_id"],
+            if has_candidate {
+                valid["id"].clone()
+            } else {
+                Value::Null
+            }
+        );
+        assert_eq!(end["authors"], usize::from(has_candidate));
+        assert_eq!(
+            end["sources"],
+            if has_candidate { json!([0]) } else { json!([]) }
+        );
+        assert!(rows.iter().all(|row| !matches!(
+            row["type"].as_str(),
+            Some("snapshot" | "profile" | "live" | "stopped")
+        )));
+    }
+}

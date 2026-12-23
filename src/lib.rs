@@ -29,6 +29,7 @@ pub use tui::{run_tui, terminal_text};
 use url::{Host, Url};
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+mod follows;
 mod gaps;
 mod history;
 mod pages;
@@ -73,8 +74,15 @@ impl ReadMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Purpose {
+    Author,
+    FollowsPreview,
+}
+
 #[derive(Debug)]
 pub struct Config {
+    purpose: Purpose,
     mode: ReadMode,
     tui: bool,
     draft: Option<compose::Options>,
@@ -96,6 +104,7 @@ impl Config {
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self> {
         let mut args = args.into_iter();
         let mut tui = false;
+        let mut purpose = Purpose::Author;
         let (mut draft_author, mut draft_out) = (None, None);
         let mut manual_history = false;
         let (mut cache, mut author, mut timeout) = (None, None, None);
@@ -135,6 +144,10 @@ impl Config {
                     checkpoint_out = Some(PathBuf::from(value))
                 }
                 "--author" if author.is_none() => author = Some(value),
+                "--follows-preview" if author.is_none() => {
+                    author = Some(value);
+                    purpose = Purpose::FollowsPreview;
+                }
                 "--timeout-ms" if timeout.is_none() => {
                     let ms: u64 = value.parse()?;
                     if !(1..=3_600_000).contains(&ms) {
@@ -184,6 +197,24 @@ impl Config {
                 _ => return Err(format!("unknown or repeated option: {flag}").into()),
             }
         }
+        if purpose == Purpose::FollowsPreview
+            && (tui
+                || cache.is_some()
+                || checkpoint_in.is_some()
+                || checkpoint_out.is_some()
+                || gaps_in.is_some()
+                || gaps_out.is_some()
+                || draft_author.is_some()
+                || draft_out.is_some()
+                || secondary.is_some()
+                || reconnect_attempts.is_some()
+                || manual_history
+                || !history_options.is_empty())
+        {
+            return Err(
+                "follow-list preview accepts only its owner, explicit sources and timeout".into(),
+            );
+        }
         let author = read_author(&author.ok_or("--author required")?)?;
         let secondary = secondary.as_deref().map(read_author).transpose()?;
         if let Some(other) = &secondary
@@ -220,7 +251,7 @@ impl Config {
             if reconnect_attempts.unwrap_or(0) != 0 {
                 return Err("--public-read does not retry connections".into());
             }
-        } else if cache.is_some() == checkpoint_in.is_some() {
+        } else if purpose == Purpose::Author && cache.is_some() == checkpoint_in.is_some() {
             return Err("exactly one of --cache or --checkpoint-in required".into());
         }
         let draft = compose::Options::parse(tui, draft_author, draft_out)?;
@@ -238,6 +269,7 @@ impl Config {
             }
         }
         Ok(Self {
+            purpose,
             mode,
             tui,
             draft,
@@ -259,6 +291,11 @@ impl Config {
     /// Whether the CLI should open the interactive terminal feed.
     pub fn tui(&self) -> bool {
         self.tui
+    }
+
+    /// Whether this invocation requests a finite follow-list preview.
+    pub fn preview(&self) -> bool {
+        self.purpose == Purpose::FollowsPreview
     }
 
     /// Whether this session uses only explicitly granted public WSS relays.
@@ -437,7 +474,7 @@ fn fresh_store() -> Result<EventStore> {
 /// Supplying an unrelated store bypasses startup validation and is unsupported
 /// for checkpoint configurations. Save rechecks the private parent as well.
 pub fn load_cache(config: &Config) -> Result<EventStore> {
-    if config.public_read() {
+    if config.public_read() || config.preview() {
         return fresh_store();
     }
     if let Some(input) = &config.gaps_in {
@@ -582,6 +619,9 @@ pub async fn run_with_commands(
     stop: impl Future<Output = Result<()>>,
     close_secondary: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<()> {
+    if config.preview() {
+        return follows::run(config, &mut output::Sync(out), stop).await;
+    }
     let checkpoint = config.checkpoint_out.clone();
     let mut writer = output::Sync(out);
     let store = Recovered::start(&config, store)?;

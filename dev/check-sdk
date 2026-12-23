@@ -49,6 +49,7 @@ replay_suite() {
 }
 
 replay_suite headless --test headless
+replay_suite follows --lib follows::tests
 replay_suite tui --lib tui::tests
 replay_suite thread --lib tui::thread_tests
 python3 -B dev/test-thread.py

@@ -4,7 +4,7 @@
 
 Observation baseline: app revision `29b2c0e0ed7b92c235803bc99751d33b1b4b8da7`. Update this section when implementation changes.
 
-Native library and CLI share an internal [runtime](../src/lib.rs). [TUI](../src/tui.rs) projects verified SDK timelines through that runtime. Separate modules handle history, gaps, threads, composition and retained pages.
+Native library and CLI share an internal [runtime](../src/lib.rs). [TUI](../src/tui.rs) projects verified SDK timelines through that runtime. Separate modules handle history, gaps, threads, composition and retained pages. The finite [follow-list preview](follows.md) uses a separate kind-3 request path and structured JSONL output. It shares source policy and SDK verification, but starts no followed-note demand.
 
 Applecider owns event verification, store ordering and network primitives. Runtime coordinates SDK/store and relay-pool lifetimes. Existing contracts cover cache-first output, interruption, unresolved history, cancellation and stale-view callbacks.
 

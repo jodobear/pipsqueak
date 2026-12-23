@@ -114,6 +114,10 @@ Restore with --history-gaps-in DIR, --checkpoint-in FILE and original
 --history-since, --history-until and --history-page-size. No automatic replay.
 For one restored second, also pass --repair-gap SECOND, --repair-page-size SIZE,
 --repair-relay URL, --history-requests N and --history-deadline-ms N.
+--follows-preview KEY instead of --author previews a finite kind-3 list.
+Preview accepts hex or canonical npub, sources and timeout only. Closed stdin
+is ignored. Ctrl-C cancels. It never requests profiles or notes. A final
+follows-end record gives the bounded result; missing terminal means incomplete.
 Live feed runs until stop or EOF on stdin. In --tui press q to quit.
 ";
 
@@ -125,6 +129,7 @@ fn execute(args: Vec<String>) -> Result<()> {
     let config = Config::parse(args)?;
     let store = load_cache(&config)?;
     let public = config.public_read();
+    let preview = config.preview();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -134,7 +139,15 @@ fn execute(args: Vec<String>) -> Result<()> {
             return applecider_timeline::run_tui(config, store).await;
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
-        run_stdout(config, store, stop_input(tx), rx).await
+        let stop = async {
+            if preview {
+                tokio::signal::ctrl_c().await?;
+                Ok(())
+            } else {
+                stop_input(tx).await
+            }
+        };
+        run_stdout(config, store, stop, rx).await
     });
     if public {
         // Both drivers have joined. A cancelled system resolver can still be blocking.

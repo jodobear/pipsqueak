@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- Add `--follows-preview` for a finite verified follow-list preview from explicit
+  sources. Report bounded ordered parts and a final completeness record. Incomplete
+  results stay preview-only. This command does not request followed notes.
+
 ## [0.1.0]
 
 Keep existing headless commands and JSONL consumers. Add `--tui` for the
