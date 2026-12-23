@@ -1052,13 +1052,13 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
         false,
         if view.depths.is_some() {
             format!(
-                "Applecider / nested replies · root {} · Feed: {} new",
+                "Pipsqueak / nested replies · root {} · Feed: {} new",
                 view.root_id.as_deref().map_or("unknown", |id| &id[..12]),
                 feed.updates
             )
         } else if is_secondary {
             format!(
-                "Applecider / secondary author {} · Feed: {} new",
+                "Pipsqueak / secondary author {} · Feed: {} new",
                 feed.secondary_author
                     .as_deref()
                     .map_or("unknown", |id| &id[..12]),
@@ -1066,7 +1066,7 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             )
         } else if thread.is_some() {
             format!(
-                "Applecider / direct replies · max depth 1 · root {} · Feed: {} new",
+                "Pipsqueak / direct replies · max depth 1 · root {} · Feed: {} new",
                 view.root_id.as_deref().map_or("unknown", |id| &id[..12]),
                 feed.updates
             )
@@ -1075,7 +1075,7 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             let list = home.list_id.as_deref().map_or("pending", |id| &id[..12]);
             [
                 format!(
-                    "Applecider / home owner {owner} · {} authors · list {list}",
+                    "Pipsqueak / home owner {owner} · {} authors · list {list}",
                     home.authors
                 ),
                 format!(
@@ -1091,7 +1091,7 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
         } else if let Some(info) = &feed.offline {
             [
                 format!(
-                    "Applecider / offline owner {} · saved unix {}",
+                    "Pipsqueak / offline owner {} · saved unix {}",
                     &info.owner[..12],
                     info.saved_at
                 ),
@@ -1102,7 +1102,7 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             .find(|label| whole_field_fits(label, columns))
             .unwrap_or_default()
         } else {
-            "Applecider / verified feed".into()
+            "Pipsqueak / verified feed".into()
         },
     )];
     let interruption = feed

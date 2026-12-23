@@ -397,7 +397,7 @@ class VerdictTests(unittest.TestCase):
             self.assertIsNone(check.metadata_witness(screen, events))
 
     def test_cache_error_wording(self):
-        for text in ('applecider-timeline: cache line 1: verification failed: bad signature',
+        for text in ('pipsqueak: cache line 1: verification failed: bad signature',
                      'invalid cache signature', 'Cache signature verification failed',
                      'failed to verify cache line 1', 'cache: invalid signature'):
             with self.subTest(text=text): check.require_cache_verification_error(text)

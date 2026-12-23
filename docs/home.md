@@ -1,7 +1,7 @@
 # Finite home page
 
 ```sh
-applecider-timeline --home "$OWNER" --public-read "$RELAY_WSS" --timeout-ms 3000
+pipsqueak --home "$OWNER" --public-read "$RELAY_WSS" --timeout-ms 3000
 ```
 
 This command resolves one bounded verified follow list, then requests
@@ -79,7 +79,7 @@ Once admitted, wire activity and EOSE may occur after the startup deadline.
 
 Run `python3 -B dev/test-home.py` and `python3 -O -B dev/test-home.py` for
 independent altered-wire and frame controls. After building, run
-`python3 -B dev/check-home --binary target/debug/applecider-timeline --out NEW_DIRECTORY`,
+`python3 -B dev/check-home --binary target/debug/pipsqueak --out NEW_DIRECTORY`,
 then repeat with `-O` and another fresh directory. The signed two-peer cases
 require all 65 retained IDs, nested replies, distinct reopen IDs, stale callback
 exclusion, complete narrow fields, cancellation, refusal diagnostics and cleanup.

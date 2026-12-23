@@ -70,7 +70,7 @@ async def main():
             'invalid-silence': b'',
             'invalid-generic': b'cache failed: unexpected problem\r\n',
             'invalid-no-cache': b'verification failed: invalid signature\r\n',
-            'invalid-baseline': b'applecider-timeline: cache line 1: verification failed: invalid signature\r\n',
+            'invalid-baseline': b'pipsqueak: cache line 1: verification failed: invalid signature\r\n',
         }
         os.write(1, messages.get(mode, b'invalid cache signature\r\n'))
         return 101 if mode == 'invalid-panic' else (0 if mode == 'invalid-zero' else 1)

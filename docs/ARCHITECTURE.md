@@ -1,4 +1,4 @@
-# Timeline architecture
+# Pipsqueak architecture
 
 ## Current implementation
 
@@ -17,7 +17,7 @@ Reusable app interface remains incomplete. Config construction uses CLI argument
 | Module | Owns |
 |---|---|
 | Applecider library/SDK | Protocol rules, verification, canonical storage/order and reusable coordination |
-| Timeline core | Feed selection policy, view sessions, conversations, history intent, structured state/outcomes and demand lifetimes |
+| Pipsqueak core | Feed selection policy, view sessions, conversations, history intent, structured state/outcomes and demand lifetimes |
 | Platform adapter | Runtime/transport and persistence integration, host lifecycle and future signer integration |
 | UI | Focus, navigation, layout, scrolling, rendering, keyboard/touch input and presentation |
 

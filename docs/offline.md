@@ -1,7 +1,7 @@
 # Trusted local fixture reader
 
 ```sh
-applecider-timeline --offline "$PRIVATE_GENERATION" --tui
+pipsqueak --offline "$PRIVATE_GENERATION" --tui
 ```
 
 This first reader accepts an already prepared, trusted, private and immutable
@@ -47,7 +47,7 @@ the wide status row after local movement. Fields that do not fit are omitted
 whole. Smaller grids may not fit every notice. Resize before interpreting them.
 
 Run `python3 -B dev/test-offline.py` and `python3 -O -B dev/test-offline.py`
-for altered observation controls. Run `python3 -B dev/check-offline --binary target/debug/applecider-timeline --out NEW_DIRECTORY`,
+for altered observation controls. Run `python3 -B dev/check-offline --binary target/debug/pipsqueak --out NEW_DIRECTORY`,
 then repeat with `-O` and another directory. The check prepares only synthetic
 private fixtures. It verifies exact retained IDs, paging, local-only actions,
 full-note return, narrow resizing, refusals before alternate screen, unchanged

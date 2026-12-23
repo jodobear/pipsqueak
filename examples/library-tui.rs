@@ -1,5 +1,5 @@
 //! Call the public terminal entry point directly, independently of CLI routing.
-use applecider_timeline::{Config, Result, load_cache, run_tui};
+use pipsqueak::{Config, Result, load_cache, run_tui};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {

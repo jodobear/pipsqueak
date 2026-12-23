@@ -1,4 +1,4 @@
-# applecider-timeline
+# Pipsqueak
 
 Read one author's verified notes in a Linux terminal. Supply their canonical lowercase npub or lowercase hex
 public key and a WSS relay you authorize. No login or signing key required.
@@ -292,7 +292,7 @@ parent and text. The quoted escaped copy shows trailing spaces. Enlarge the
 terminal if the review does not fit. A changed selection invalidates the draft.
 After the entire review appears, press Ctrl-Y separately to save and exit.
 
-After shutdown and successful terminal restoration, Timeline writes a private
+After shutdown and successful terminal restoration, Pipsqueak writes a private
 JSON line containing `pubkey`, `created_at`, `kind`, `tags` and `content`.
 The file requires a filesystem that supports hard links. Existing files are
 never replaced. A directory sync or staging cleanup error can leave a visible

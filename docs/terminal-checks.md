@@ -13,7 +13,7 @@ python3 -B dev/test-thread.py
 python3 -O -B dev/test-thread.py
 set -euo pipefail
 app_id=$(python3 -B dev/sdk_replay.py native-id)
-binary=$(cargo build --locked --bin applecider-timeline --message-format=json-render-diagnostics |
+binary=$(cargo build --locked --bin pipsqueak --message-format=json-render-diagnostics |
   python3 -B dev/sdk_replay.py executable "$app_id")
 work=$(mktemp -d "${TMPDIR:-/tmp}/timeline-terminal.XXXXXXXX")
 python3 -B dev/check-terminal --out "$work/keys" -- "$binary"

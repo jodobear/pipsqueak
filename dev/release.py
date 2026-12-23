@@ -76,7 +76,7 @@ def compiler_environment(scratch):
              (Path(tempfile.gettempdir()), "/build/tmp"),
              (Path(env.get("CARGO_HOME", Path.home() / ".cargo")), "/cargo"),
              (Path(env.get("RUSTUP_HOME", Path.home() / ".rustup")), "/rustup"),
-             (Path.cwd(), "/src/applecider-timeline"), (scratch, "/build")]
+             (Path.cwd(), "/src/pipsqueak"), (scratch, "/build")]
     flags = ["--remap-path-prefix=" + str(path.resolve()) + "=" + replacement
              for path, replacement in roots]
     wrapper = scratch / "release-rustc"

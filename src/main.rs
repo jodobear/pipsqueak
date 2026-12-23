@@ -1,4 +1,4 @@
-use applecider_timeline::{Config, Result, load_cache, run_stdout};
+use pipsqueak::{Config, Result, load_cache, run_stdout};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use std::{
     fs::File,
@@ -103,7 +103,7 @@ fn read_regular(
 }
 
 const HELP: &str = "\
-applecider-timeline --author HEX --timeout-ms N [--tui] SOURCE...
+pipsqueak --author HEX --timeout-ms N [--tui] SOURCE...
   --relay ws://IP:PORT/       Loopback only. Use --cache FILE or --checkpoint-in FILE.
   --public-read wss://host.name/   Lowercase DNS name, root path, no explicit port.
 Repeat one source option up to eight times. No mixing, redirects or implicit relays.
@@ -136,12 +136,12 @@ fn execute(args: Vec<String>) -> Result<()> {
         std::io::stdout().write_all(HELP.as_bytes())?;
         return Ok(());
     }
-    if applecider_timeline::offline::Options::requested(&args) {
-        let options = applecider_timeline::offline::Options::parse(args)?;
+    if pipsqueak::offline::Options::requested(&args) {
+        let options = pipsqueak::offline::Options::parse(args)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        return runtime.block_on(applecider_timeline::offline::run(options));
+        return runtime.block_on(pipsqueak::offline::run(options));
     }
     let config = Config::parse(args)?;
     let store = load_cache(&config)?;
@@ -153,7 +153,7 @@ fn execute(args: Vec<String>) -> Result<()> {
         .build()?;
     let result = runtime.block_on(async {
         if config.tui() {
-            return applecider_timeline::run_tui(config, store).await;
+            return pipsqueak::run_tui(config, store).await;
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
         let stop = async {
@@ -178,8 +178,8 @@ fn main() {
     let tui_requested = args.iter().any(|arg| arg == "--tui");
     if let Err(error) = execute(args) {
         let diagnostic = format!(
-            "applecider-timeline: {}\n",
-            applecider_timeline::terminal_text(&error.to_string(), 2048)
+            "pipsqueak: {}\n",
+            pipsqueak::terminal_text(&error.to_string(), 2048)
         );
         let regular = rustix::fs::fstat(std::io::stderr())
             .map(|stat| rustix::fs::FileType::from_raw_mode(stat.st_mode).is_file())
