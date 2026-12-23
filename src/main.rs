@@ -108,7 +108,7 @@ applecider-timeline --author HEX --timeout-ms N [--tui] SOURCE...
   --public-read wss://host.name/   Lowercase DNS name, root path, no explicit port.
 Repeat one source option up to eight times. No mixing, redirects or implicit relays.
 Public reads send REQ and CLOSE only. No AUTH, retries, cache, checkpoints or drafts.
-HEX is a 64-character lowercase public key. N is 1..=3600000 for finite reads.
+HEX is a 64-character lowercase public key. Read authors also accept canonical lowercase npub. N is 1..=3600000 for finite reads.
 Loopback only. Pair --history-gaps-out DIR with --checkpoint-out FILE and history.
 Restore with --history-gaps-in DIR, --checkpoint-in FILE and original
 --history-since, --history-until and --history-page-size. No automatic replay.

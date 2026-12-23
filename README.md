@@ -29,11 +29,15 @@ cargo run --locked -- \
 No credentials, fragments, redirects or implicit relays.
 Retries disabled by default. [Secondary view, reconnect and JSONL schema](docs/resilience.md).
 Repeat --relay for up to eight distinct endpoints. Timeout 1..=3600000 ms.
-Author must be exact lowercase 64-character hex. Duplicate options rejected,
+Read authors accept canonical lowercase `npub` or exact lowercase 64-character hex.
+Both normalize to hex before duplicate and history checks. `--draft-author` remains
+hex-only. An npub selects one author, not their follows. Duplicate options rejected,
 except repeated source options. Canonically duplicate relays rejected.
 
-Type `stop` then Enter, or close stdin. Other lines ignored; lines over 1024
-bytes fail. Silent stdin does not block stop/shutdown. Runtime cancels active
+Without `--tui`, type `stop` then Enter, or close stdin. In the TUI, `q` quits
+outside the editor; Ctrl-C exits even while editing. Other headless input lines
+are ignored. Lines over 1024 bytes fail. Silent stdin does not block stop/shutdown.
+Runtime cancels active
 reads, awaits SDK + pool drivers. Normal exit 0; final record `{"type":"stopped"}`.
 
 ## Public reads

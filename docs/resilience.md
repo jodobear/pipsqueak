@@ -19,7 +19,9 @@ cargo run --offline --locked -- \
 Example selectors only. Cache must exist; empty file allowed. Loopback relays
 must be caller-provided. No public traffic or signing required.
 
-`--secondary-author` accepts distinct exact lowercase 64-character hex author.
+`--secondary-author` accepts a canonical lowercase `npub` or exact lowercase
+64-character hex author. Both read selectors normalize to hex. The same key
+for primary and secondary is refused even when written in different encodings.
 One kind-1 follow, limit 50, first configured relay only. No secondary profile,
 history or reconnect. Cache verification includes every row; retain primary and
 secondary matches in same store. Each view selects its own author. Shared store
