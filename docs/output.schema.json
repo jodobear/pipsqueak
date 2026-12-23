@@ -1147,6 +1147,358 @@
           }
         }
       ]
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "owner",
+        "list_id",
+        "request",
+        "author_scope",
+        "authors",
+        "message_bytes",
+        "max_received_per_source",
+        "retained_limit"
+      ],
+      "properties": {
+        "type": {
+          "const": "home-start"
+        },
+        "owner": {
+          "$ref": "#/$defs/id"
+        },
+        "list_id": {
+          "$ref": "#/$defs/id"
+        },
+        "request": {
+          "const": {
+            "kinds": [
+              1
+            ],
+            "limit": 50
+          }
+        },
+        "author_scope": {
+          "const": "preceding-follows-parts"
+        },
+        "authors": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 128
+        },
+        "message_bytes": {
+          "const": 65536
+        },
+        "max_received_per_source": {
+          "const": 50
+        },
+        "retained_limit": {
+          "const": 400
+        }
+      },
+      "additionalProperties": true
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "source",
+        "relay",
+        "received",
+        "rejected",
+        "dropped",
+        "local_activated",
+        "end",
+        "complete",
+        "verified"
+      ],
+      "properties": {
+        "type": {
+          "const": "home-source"
+        },
+        "source": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 7
+        },
+        "relay": {
+          "type": "string"
+        },
+        "received": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 51
+        },
+        "rejected": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 51
+        },
+        "dropped": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 50
+        },
+        "local_activated": {
+          "type": "boolean"
+        },
+        "end": {
+          "enum": [
+            "eose",
+            "deadline",
+            "incomplete",
+            "failed",
+            "lagged",
+            "oversend",
+            "closed",
+            "unknown",
+            "cancelled"
+          ]
+        },
+        "complete": {
+          "type": "boolean"
+        },
+        "verified": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 50
+        }
+      },
+      "additionalProperties": true,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "end": {
+                "const": "eose"
+              },
+              "rejected": {
+                "const": 0
+              },
+              "dropped": {
+                "const": 0
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "complete": {
+                "const": true
+              },
+              "local_activated": {
+                "const": true
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "complete": {
+                "const": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "id",
+        "author",
+        "created_at",
+        "sources"
+      ],
+      "properties": {
+        "type": {
+          "const": "home-note"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "author": {
+          "$ref": "#/$defs/id"
+        },
+        "created_at": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sources": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 7
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "owner",
+        "status",
+        "complete",
+        "local_activated",
+        "retained",
+        "ids"
+      ],
+      "properties": {
+        "type": {
+          "const": "home-end"
+        },
+        "owner": {
+          "$ref": "#/$defs/id"
+        },
+        "list_id": {
+          "$ref": "#/$defs/id"
+        },
+        "status": {
+          "enum": [
+            "blocked-list",
+            "empty-list",
+            "deadline",
+            "cancelled",
+            "ready",
+            "no-notes",
+            "partial"
+          ]
+        },
+        "complete": {
+          "type": "boolean"
+        },
+        "local_activated": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 8
+        },
+        "retained": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 400
+        },
+        "ids": {
+          "type": "array",
+          "maxItems": 50,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/id"
+          }
+        }
+      },
+      "additionalProperties": true,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "enum": [
+                  "ready",
+                  "no-notes",
+                  "empty-list"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "complete": {
+                "const": true
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "complete": {
+                "const": false
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "enum": [
+                  "blocked-list",
+                  "empty-list",
+                  "deadline",
+                  "cancelled"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "local_activated": {
+                "const": 0
+              },
+              "retained": {
+                "const": 0
+              },
+              "ids": {
+                "maxItems": 0
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "ready"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "list_id"
+            ],
+            "properties": {
+              "local_activated": {
+                "minimum": 1
+              },
+              "retained": {
+                "minimum": 1
+              },
+              "ids": {
+                "minItems": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "no-notes"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "list_id"
+            ],
+            "properties": {
+              "local_activated": {
+                "minimum": 1
+              },
+              "retained": {
+                "const": 0
+              },
+              "ids": {
+                "maxItems": 0
+              }
+            }
+          }
+        }
+      ]
     }
   ],
   "$defs": {

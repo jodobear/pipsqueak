@@ -9,8 +9,10 @@ cargo run --release --locked -- --tui --author "$READ_AUTHOR" \
 ```
 
 Selected relays learn your IP, author selector and queries, including opened
-threads. Press `q` outside the editor, or Ctrl-C while editing. Without `--tui`, Timeline emits
-JSONL to stdout; type `stop` or close stdin to stop. Public sessions start empty.
+threads. With `--author --tui`, press `q` outside the editor, or Ctrl-C while editing.
+Without `--tui`, author sessions emit JSONL to stdout and stop on `stop` or stdin EOF.
+Finite preview/home commands ignore stdin and have their own terminal records.
+Public sessions start empty.
 See [public source restrictions](#public-reads) before choosing a relay.
 
 | Capability | Available now | Boundary | Contract |
@@ -20,12 +22,14 @@ See [public source restrictions](#public-reads) before choosing a relay.
 | Trusted cache and checkpoint restart | Loopback only | Opt-in private files; saved gaps remain unresolved | [Restart](docs/restart.md) |
 | Unsigned reply review/export | Loopback only | Never signs or publishes | [Draft review](#export-an-unsigned-reply) |
 | Verified follow-list preview | Public read | Finite, explicit sources; no followed-note demand | [Follow-list preview](docs/follows.md) |
-| Offline session browser and follows-based home feed | Unsupported | No offline browse or home mode yet | [Limits and next slice](#limits-and-next-slice) |
+| Finite follows-based home page | Public read | Complete valid nonempty list before bounded note demand; no profiles or live updates | [Finite home](docs/home.md) |
+| Offline session browser and live home feed | Unsupported | No offline browser or terminal home mode yet | [Limits and next slice](#limits-and-next-slice) |
 
 ### Next
 
-A home feed and offline browser are planned. `--author` selects one author;
-`--follows-preview` only inspects a bounded list. See
+Live terminal home and offline browsing are planned. `--author` selects one author;
+`--follows-preview` only inspects a bounded list. `--home` reads one finite note
+page after successful list resolution. See
 [limits and next slice](#limits-and-next-slice). Default-branch support does not
 imply a published release.
 
@@ -57,16 +61,23 @@ cargo run --locked -- \
 No credentials, fragments, redirects or implicit relays.
 Retries disabled by default. [Secondary view, reconnect and JSONL schema](docs/resilience.md).
 Repeat --relay for up to eight distinct endpoints. Timeout 1..=3600000 ms.
-Read authors accept canonical lowercase `npub` or exact lowercase 64-character hex.
-Both normalize to hex before duplicate and history checks. `--draft-author` remains
-hex-only. An npub selects one author, not their follows. Duplicate options rejected,
-except repeated source options. Canonically duplicate relays rejected.
+Read selectors accept canonical lowercase `npub` or exact lowercase 64-character
+hex. Both normalize to hex before duplicate and history checks. `--draft-author`
+remains hex-only. With `--author`, npub selects that author's notes, not their
+follows. `--follows-preview` and `--home` instead select the list owner. Duplicate
+options are rejected except repeated source options. Canonically duplicate relays
+are rejected.
 
-Without `--tui`, type `stop` then Enter, or close stdin. In the TUI, `q` quits
-outside the editor; Ctrl-C exits even while editing. Other headless input lines
-are ignored. Lines over 1024 bytes fail. Silent stdin does not block stop/shutdown.
-Runtime cancels active
-reads, awaits SDK + pool drivers. Normal exit 0; final record `{"type":"stopped"}`.
+In `--author` mode without `--tui`, type `stop` then Enter, or close stdin. With
+`--author --tui`, `q` quits outside the editor; Ctrl-C exits even while editing.
+Other headless author input lines are ignored. Lines over 1024 bytes fail. Silent
+stdin does not block author stop/shutdown. That runtime cancels active reads and
+awaits SDK + pool drivers. Normal author exit is 0 with final record
+`{"type":"stopped"}`.
+
+Finite `--follows-preview` and `--home` ignore stdin, including EOF and `stop`.
+Ctrl-C cancels pending work. Their final records are `follows-end` and `home-end`,
+respectively. Missing required records or a missing terminal means incomplete.
 
 ## Public reads
 
@@ -99,7 +110,7 @@ cancel a preview. Ctrl-C cancels. See [bounds, parts and incomplete results](doc
 
 ## Terminal feed
 
-Add `--tui` to either source mode. Requires terminal stdin/stdout. Both use
+With `--author`, add `--tui` to either source mode. Requires terminal stdin/stdout. Both use
 the same verified ingestion and canonical ordering.
 Initially shows up to 50 newest retained notes.
 For loopback reads, cache verification precedes terminal setup. Cached note text reaches terminal
@@ -301,7 +312,8 @@ Accepted counts frames, including duplicates; does not promise retained rows.
 Live EOSE leaves subscription active. `live-ended` marks ended report stream.
 `error` records carry operation, relay, detail separately from snapshots/status.
 CLI setup, stdin, output, driver errors use stderr + nonzero exit.
-Remote source failure remains visible while client stays live until stop.
+In author mode, remote source failure remains visible while the client stays live
+until stop. Finite home reports partial note outcomes and exits nonzero.
 EOSE proves no coverage. Debug detail strings are diagnostic, not stable API.
 
 ## Bounded history

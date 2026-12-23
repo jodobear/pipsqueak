@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- Add finite `--home` results from an explicitly scoped verified follow list.
+  Keep the original shared deadline, exact author vector and partial source
+  outcomes. Empty or incomplete lists start no note work. No live terminal home.
+
 - Add `--follows-preview` for a finite verified follow-list preview from explicit
   sources. Report bounded ordered parts and a final completeness record. Incomplete
   results stay preview-only. This command does not request followed notes.

@@ -426,6 +426,9 @@ pub async fn run_stdout(
             shared.stopping();
             result
         };
+        if config.home() {
+            return crate::home::run(config, &mut writer, stop).await;
+        }
         if config.preview() {
             return crate::follows::run(config, &mut writer, stop).await;
         }

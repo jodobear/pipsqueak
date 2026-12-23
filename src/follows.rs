@@ -175,11 +175,35 @@ fn authors(event: &VerifiedEvent, now: u64) -> std::result::Result<Vec<String>, 
     Ok(ordered)
 }
 
+pub(crate) struct Selection {
+    pub authors: Vec<String>,
+    pub event_id: String,
+    pub deadline: Instant,
+}
+
+// Construct only after a complete incomplete-list terminal was emitted.
+#[derive(Debug)]
+pub(crate) struct IncompleteList;
+impl std::fmt::Display for IncompleteList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("follow-list preview incomplete")
+    }
+}
+impl std::error::Error for IncompleteList {}
+
 pub(crate) async fn run(
     config: Config,
     out: &mut impl Output,
     stop: impl Future<Output = Result<()>>,
 ) -> Result<()> {
+    resolve(&config, out, stop).await.map(|_| ())
+}
+
+pub(crate) async fn resolve(
+    config: &Config,
+    out: &mut impl Output,
+    stop: impl Future<Output = Result<()>>,
+) -> Result<Selection> {
     let now = crate::now();
     let deadline = Instant::now() + config.timeout;
     let query = config.filter(3, 1);
@@ -219,12 +243,14 @@ pub(crate) async fn run(
         "max_request_bytes":REQUEST_BYTES,"timeout_ms":config.timeout.as_millis(),"at":now}),
     )?;
     tokio::pin!(stop);
+    let mut cancelled = false;
     if Instant::now() >= deadline {
         for source in &mut sources {
             source.end = "deadline";
         }
     } else if let Some(result) = stop.as_mut().now_or_never() {
         result?;
+        cancelled = true;
         for source in &mut sources {
             source.end = "cancelled";
         }
@@ -263,11 +289,12 @@ pub(crate) async fn run(
         }
         pool.shutdown();
         network.await??;
-        if let Some(Err(error)) = stopped {
-            return Err(error);
+        if let Some(result) = stopped {
+            result?;
+            cancelled = true;
         }
     }
-    let mut complete = sources.iter().all(|source| source.end == "eose");
+    let mut complete = !cancelled && sources.iter().all(|source| source.end == "eose");
     let mut store = EventStore::new().with_event_capacity(Capacity::new(crate::MAX_RELAYS)?);
     for source in &sources {
         if let Some(event) = &source.event {
@@ -331,9 +358,17 @@ pub(crate) async fn run(
         "complete":complete,"at":now}),
     )?;
     if !complete {
-        return Err("follow-list preview incomplete".into());
+        return Err(IncompleteList.into());
     }
-    Ok(())
+    Ok(Selection {
+        authors: keys,
+        event_id: selected
+            .ok_or("missing selected list")?
+            .as_event()
+            .id
+            .clone(),
+        deadline,
+    })
 }
 
 #[cfg(test)]

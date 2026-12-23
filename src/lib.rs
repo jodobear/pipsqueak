@@ -32,6 +32,7 @@ pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 mod follows;
 mod gaps;
 mod history;
+mod home;
 mod pages;
 mod ui_command;
 type Socket = applecider::relay::Nip01Codec<applecider::transport::ManagedSocket>;
@@ -78,6 +79,7 @@ impl ReadMode {
 enum Purpose {
     Author,
     FollowsPreview,
+    Home,
 }
 
 #[derive(Debug)]
@@ -144,6 +146,10 @@ impl Config {
                     checkpoint_out = Some(PathBuf::from(value))
                 }
                 "--author" if author.is_none() => author = Some(value),
+                "--home" if author.is_none() => {
+                    author = Some(value);
+                    purpose = Purpose::Home;
+                }
                 "--follows-preview" if author.is_none() => {
                     author = Some(value);
                     purpose = Purpose::FollowsPreview;
@@ -197,7 +203,7 @@ impl Config {
                 _ => return Err(format!("unknown or repeated option: {flag}").into()),
             }
         }
-        if purpose == Purpose::FollowsPreview
+        if matches!(purpose, Purpose::FollowsPreview | Purpose::Home)
             && (tui
                 || cache.is_some()
                 || checkpoint_in.is_some()
@@ -211,9 +217,11 @@ impl Config {
                 || manual_history
                 || !history_options.is_empty())
         {
-            return Err(
-                "follow-list preview accepts only its owner, explicit sources and timeout".into(),
-            );
+            return Err(if purpose == Purpose::Home {
+                "finite home accepts only its owner, explicit sources and timeout".into()
+            } else {
+                "follow-list preview accepts only its owner, explicit sources and timeout".into()
+            });
         }
         let author = read_author(&author.ok_or("--author required")?)?;
         let secondary = secondary.as_deref().map(read_author).transpose()?;
@@ -301,6 +309,11 @@ impl Config {
     /// Whether this session uses only explicitly granted public WSS relays.
     pub fn public_read(&self) -> bool {
         self.mode == ReadMode::Public
+    }
+
+    /// Whether this invocation requests finite machine home results.
+    pub fn home(&self) -> bool {
+        self.purpose == Purpose::Home
     }
 
     fn filter(&self, kind: u64, limit: usize) -> Filter {
@@ -474,7 +487,7 @@ fn fresh_store() -> Result<EventStore> {
 /// Supplying an unrelated store bypasses startup validation and is unsupported
 /// for checkpoint configurations. Save rechecks the private parent as well.
 pub fn load_cache(config: &Config) -> Result<EventStore> {
-    if config.public_read() || config.preview() {
+    if config.public_read() || config.preview() || config.home() {
         return fresh_store();
     }
     if let Some(input) = &config.gaps_in {
@@ -619,6 +632,9 @@ pub async fn run_with_commands(
     stop: impl Future<Output = Result<()>>,
     close_secondary: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<()> {
+    if config.home() {
+        return home::run(config, &mut output::Sync(out), stop).await;
+    }
     if config.preview() {
         return follows::run(config, &mut output::Sync(out), stop).await;
     }
