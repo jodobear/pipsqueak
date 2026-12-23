@@ -404,7 +404,9 @@ and the hint receives no contact.
 
 At 120 columns and 12 rows or larger, the feed reserves 18 columns for existing
 navigation hints and a two-column divider. Notes use the remaining width, with
-three preview rows and a blank row between cards. The selected heading alone is
+three preview rows and a blank row between cards. The last card can show fewer
+preview rows when its heading and at least one body row fit. A lone remaining row
+does not start a card. The selected heading alone is
 reversed. Header, coverage warning, status and shortcut rows keep the full width.
 At smaller sizes, in threads, full notes and the editor, the existing layout stays.
 

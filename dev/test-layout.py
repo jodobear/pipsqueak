@@ -62,6 +62,15 @@ class LayoutTests(unittest.TestCase):
                 screen.grid[row][column] = Cell(char, screen.grid[row][column].style)
                 with self.assertRaises(Failure): self.check(screen)
 
+    def test_wrong_selected_id_and_pane_offset(self):
+        screen = self.screen()
+        screen.grid[1][34] = Cell('f')
+        with self.assertRaises(Failure): self.check(screen)
+        screen = self.screen()
+        screen.grid[2][20] = Cell('>')
+        screen.grid[2][0] = Cell('F', (('7', True),))
+        with self.assertRaises(Failure): self.check(screen)
+
     def test_wrong_dimensions(self):
         screen = self.screen()
         screen.cols = 121

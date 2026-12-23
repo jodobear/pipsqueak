@@ -1332,7 +1332,11 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
         let slots = if view.full_note {
             1
         } else {
-            (body_rows / if sidebar { 5 } else { 3 }).max(1)
+            if sidebar {
+                ((body_rows + 3) / 5).max(1)
+            } else {
+                (body_rows / 3).max(1)
+            }
         };
         let start = view.index().saturating_sub(slots - 1);
         for (index, event) in page.events.iter().enumerate().skip(start).take(slots) {
@@ -2091,6 +2095,34 @@ mod tests {
                 .unwrap()
                 .contains("FEEDS")
         );
+    }
+
+    #[test]
+    fn social_feed_partial_card_preserves_metadata_and_body() {
+        let all = [notes(), notes()].concat();
+        let timeline = page(&all);
+        for (rows, index, visible) in [(12, 1, 2), (28, 4, 5), (16, 1, 2)] {
+            let mut view = View::default();
+            view.timeline(&timeline);
+            view.continuity = "coverage unresolved".into();
+            view.move_by(index);
+            let selected = view.selected.clone();
+            let text = String::from_utf8(frame(&view, 120, rows)).unwrap();
+            assert_eq!(text.matches("unix ").count(), visible, "{rows} rows");
+            let heading_row = 2 + 5 * (visible - 1);
+            let heading = text
+                .split(&format!("\x1b[{};1H", heading_row + 1))
+                .nth(1)
+                .unwrap();
+            assert!(heading.starts_with("                  │ \x1b[7m> by "));
+            let body = text
+                .split(&format!("\x1b[{};1H", heading_row + 2))
+                .nth(1)
+                .unwrap();
+            assert!(body.starts_with("                  │   Readable note "));
+            assert!(text.contains("coverage unresolved"));
+            assert_eq!(view.selected, selected);
+        }
     }
 
     fn draft_editor() -> Editor {
