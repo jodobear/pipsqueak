@@ -1052,7 +1052,7 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
         && rows >= 12
         && view.root_id.is_none()
         && !view.full_note
-        && feed.editor.is_none();
+        && !feed.editor.as_ref().is_some_and(Editor::active);
     let reading_columns = if sidebar { columns - 20 } else { columns };
     let mut lines: Vec<(bool, String)> = vec![(
         false,
@@ -2123,6 +2123,34 @@ mod tests {
             assert!(text.contains("coverage unresolved"));
             assert_eq!(view.selected, selected);
         }
+    }
+
+    #[test]
+    fn social_feed_idle_draft_configuration_keeps_pane_until_editing() {
+        let mut view = View {
+            cached: true,
+            editor: Some(draft_editor()),
+            ..Default::default()
+        };
+        view.timeline(&page(&notes()));
+        let selected = view.selected.clone();
+        assert!(
+            String::from_utf8(frame(&view, 120, 28))
+                .unwrap()
+                .contains("FEEDS")
+        );
+        let mut keys = Keys::default();
+        keys.consume(b"c", &mut view);
+        let editing = String::from_utf8(frame(&view, 120, 28)).unwrap();
+        assert!(editing.contains("Esc cancel · Ctrl-C quit"));
+        assert!(!editing.contains("FEEDS"));
+        keys.consume(b"\x07", &mut view);
+        assert!(
+            String::from_utf8(frame(&view, 120, 28))
+                .unwrap()
+                .contains("FEEDS")
+        );
+        assert_eq!(view.selected, selected);
     }
 
     fn draft_editor() -> Editor {

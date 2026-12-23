@@ -408,7 +408,9 @@ three preview rows and a blank row between cards. The last card can show fewer
 preview rows when its heading and at least one body row fit. A lone remaining row
 does not start a card. The selected heading alone is
 reversed. Header, coverage warning, status and shortcut rows keep the full width.
-At smaller sizes, in threads, full notes and the editor, the existing layout stays.
+At smaller sizes, in threads, full notes and the active editor, the existing layout stays.
+An idle `--draft-author`/`--draft-out` configuration keeps the feed pane; cancel
+restores it without changing selection.
 
 The sidebar does not add routes or keys. In the configured secondary feed,
 `g` still closes the child and returns to the primary newest page. `b` returns

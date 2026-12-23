@@ -25,7 +25,7 @@ def reading_offset(screen):
         'Pipsqueak / home owner', 'Pipsqueak / offline owner'))
     return 20 if (screen.cols >= 120 and screen.rows >= 12 and feed
                   and not footer.startswith('Full note')
-                  and not footer.startswith('Draft')) else 0
+                  and not footer.startswith('Esc')) else 0
 
 
 def validated_reading_offset(screen):
