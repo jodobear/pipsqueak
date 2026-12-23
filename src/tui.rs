@@ -989,6 +989,7 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
         .secondary
         .as_ref()
         .filter(|child| !child.continuity.is_empty());
+    let editing = feed.editor.as_ref().is_some_and(Editor::active);
     let mut continuity = if feed.history.is_empty() && feed.history_gaps == 0 {
         if feed.secondary.is_some() && !feed.continuity.is_empty() {
             let detail = feed
@@ -1000,6 +1001,13 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             feed.continuity.clone()
         }
     } else {
+        let history = if editing {
+            feed.history
+                .strip_suffix(" · h next page")
+                .unwrap_or(&feed.history)
+        } else {
+            &feed.history
+        };
         let mut parts = vec!["coverage unresolved".to_owned()];
         let detail = feed
             .continuity
@@ -1007,7 +1015,7 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             .unwrap_or(&feed.continuity);
         let (retry, source) = detail.split_once(" · last source ").unwrap_or((detail, ""));
         if feed.secondary.is_some() {
-            parts.push(format!("primary history {}", feed.history));
+            parts.push(format!("primary history {history}"));
             parts.push(format!("gaps {}", feed.history_gaps));
             if !retry.is_empty() {
                 parts.push(
@@ -1020,7 +1028,7 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             if !retry.is_empty() {
                 parts.push(retry.to_owned());
             }
-            parts.push(format!("history {}", feed.history));
+            parts.push(format!("history {history}"));
             let detail = format!("{} unresolved gaps", feed.history_gaps);
             let long = format!("{} · {detail}", parts.join(" · "));
             parts.push(if long.chars().count() < columns {
@@ -1221,7 +1229,7 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
     }
     lines.push((
         false,
-        if feed.editor.as_ref().is_some_and(Editor::active) {
+        if editing {
             "Editing unsigned reply".into()
         } else if columns < 35 || rows < 7 {
             let notice = if view.retry_exhausted {
@@ -4049,19 +4057,30 @@ mod tests {
             for key in ["q quit", "back", "j/k", "[/] pages", "replies", "n nested"] {
                 assert!(keys.contains(key), "{cols}: {keys:?}");
             }
+            assert_eq!(warning.contains("h next page"), cols >= 61, "{warning:?}");
+            if cols >= 63 {
+                assert!(keys.contains("g newest"));
+            }
             if cols >= 80 {
-                assert!(warning.contains("h next page"));
-            }
-            if cols == 60 {
-                assert!(!warning.contains("h next page"));
-            }
-            if cols == 61 || cols == 63 {
-                assert!(
-                    warning.contains("h next page") || keys.contains("h history"),
-                    "{warning:?} {keys:?}"
-                );
+                assert!(keys.contains("v full"));
             }
         }
+
+        {
+            let mut view = output.view.borrow_mut();
+            view.cached = true;
+            view.editor = Some(draft_editor());
+        }
+        let mut keys = Keys::default();
+        keys.consume(b"ch", &mut output.view.borrow_mut());
+        for cols in [63, 80, 120] {
+            let text = at(&output, cols, 8);
+            assert!(text.contains("Editing unsigned reply"));
+            assert!(text.contains("primary history ready") && text.contains("gaps 0"));
+            assert!(!text.contains("h next page") && !text.contains("h history"));
+        }
+        keys.consume(b"\x07", &mut output.view.borrow_mut());
+        assert!(at(&output, 63, 8).contains("h next page"));
 
         let tiny = at(&output, 13, 8);
         assert!(tiny.contains("\x1b[6;1H! unresolved\x1b[0m"));

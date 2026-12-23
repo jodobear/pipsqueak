@@ -84,7 +84,8 @@ In a direct or nested thread, press `b` or Escape to return before paging
 or opening another thread. Author and manual history hints depend on the
 configured reads. In the secondary feed, a compact warning keeps
 `h next page` visible when the primary history state and gap count fit
-alongside it. Source warnings take priority. The editor shows its own controls.
+alongside it. Source warnings take priority. While editing a reply, `h`
+enters text and the paging hint disappears.
 A narrow note row shortens the author prefix to keep the whole Unix time
 or omits the time. If a secondary source stops, its warning takes priority
 over the last primary source URL.
