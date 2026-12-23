@@ -25,7 +25,7 @@ See [public source restrictions](#public-reads) before choosing a relay.
 | Verified follow-list preview | Public read | Finite, explicit sources; no followed-note demand | [Follow-list preview](docs/follows.md) |
 | Finite follows-based home page | Public read | Complete valid nonempty list before bounded note demand; no profiles or live updates | [Finite home](docs/home.md) |
 | Live frozen-list home | Public read | Explicit terminal stop, no owner profiles or automatic list refresh | [Live home](docs/home.md#live-terminal-home) |
-| Offline session browser | Unsupported | No offline browser yet | [Limits and next slice](#limits-and-next-slice) |
+| Offline session browser | Trusted local fixtures | One saved author, private immutable generation; no contact, save or refresh | [Offline reader](docs/offline.md) |
 
 For a frozen feed of one person's selected follows:
 
@@ -41,7 +41,8 @@ See [live home](docs/home.md#live-terminal-home) for source outcomes and limits.
 
 ### Next
 
-Offline browsing is planned. `--author` selects one author;
+Home persistence and public exchange remain planned. Trusted single-author
+fixtures can be browsed with `--offline DIR --tui`. `--author` selects one author;
 `--follows-preview` only inspects a bounded list. `--home` reads one finite note
 page after successful list resolution, or a live feed with `--tui`. See
 [limits and next slice](#limits-and-next-slice). Default-branch support does not

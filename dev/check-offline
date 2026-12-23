@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""Trusted synthetic offline generations, real owned PTYs, no relay server."""
+import argparse
+import asyncio
+import copy
+import hashlib
+import json
+import os
+import subprocess
+from pathlib import Path
+import termios
+import time
+from terminal_pty import Terminal
+from terminal_vt import Failure, require
+from scroll_checks import reverse_selected
+from layout_oracle import full_note_ready
+from offline_checks import ordered, selected, files
+
+ROOT = Path(__file__).resolve().parent
+OWNER = '79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798'
+HELP = {
+    120: 'j/k ↑/↓ move · g newest · q quit · v full · [/] pages',
+    80: 'j/k ↑/↓ move · g newest · q quit · v full · [/] pages',
+    56: 'j/k ↑/↓ move · g newest · q quit · v full · [/] pages',
+    63: 'j/k ↑/↓ move · g newest · q quit · v full · [/] pages',
+    13: 'q quit · j/k',
+}
+
+
+def prepare(directory, events, gaps=False, basis='synthetic fixture timestamp'):
+    directory.mkdir(mode=0o700)
+    image = dict(version=1, capacity=65536, revision=len(events), current=[], cutoffs=[],
+                 rows=[dict(event=event, revision=index + 1, seen_on=[])
+                       for index, event in enumerate(events)])
+    state = directory / 'state'
+    state.write_text(json.dumps(image, separators=(',', ':')))
+    state.chmod(0o600)
+    stat = state.stat()
+    records = []
+    if gaps:
+        second = events[0]['created_at']
+        records = [dict(version=1, primary='ws://127.0.0.1:43211/',
+                        query=dict(authors=[OWNER], kinds=[1], since=second,
+                                   until=second + 2, limit=7), second=second)]
+    metadata = dict(fixture_version=0,
+                    binding=dict(name='state', device=stat.st_dev, inode=stat.st_ino,
+                                 sha256=hashlib.sha256(state.read_bytes()).hexdigest(),
+                                 revision=len(events)),
+                    owner=OWNER, authors=[OWNER], saved_at=1700004005,
+                    time_basis=basis, stale=True,
+                    network_permission=False,
+                    coverage='unresolved' if gaps else 'unknown', gaps=records)
+    path = directory / 'metadata.json'
+    path.write_text(json.dumps(metadata))
+    path.chmod(0o600)
+    return metadata
+
+
+class LocalCase:
+    def __init__(self, binary, directory, generation, extra=()):
+        self.directory, self.generation = directory, generation
+        self.binary, self.extra = binary, extra
+        self.tty = None
+        self.capture = None
+        self.before = files(generation)
+        self.visited = []
+
+    async def __aenter__(self):
+        self.directory.mkdir()
+        self.capture = (self.directory / 'terminal.bin').open('wb')
+        command = [self.binary, '--offline', str(self.generation), '--tui', *self.extra]
+        (self.directory / 'command.json').write_text(json.dumps(command) + '\n')
+        try:
+            self.tty = Terminal(command, capture=self.capture)
+        except BaseException:
+            self.capture.close()
+            raise
+        return self
+
+    async def __aexit__(self, kind, original, traceback):
+        errors = []
+        if self.tty is not None:
+            try:
+                self.tty.close()
+            except BaseException as error:
+                errors.append(error)
+        if self.capture is not None:
+            try:
+                self.capture.close()
+            except BaseException as error:
+                errors.append(error)
+        try:
+            require(files(self.generation) == self.before, 'offline input changed or output created')
+            if self.tty is not None:
+                (self.directory / 'process.json').write_text(json.dumps(dict(
+                    pid=self.tty.child.pid, exit=self.tty.child.returncode,
+                    reaped=self.tty.child.returncode is not None)) + '\n')
+            (self.directory / 'visited.json').write_text(json.dumps(self.visited) + '\n')
+        except BaseException as error:
+            errors.append(error)
+        if errors:
+            raise BaseExceptionGroup('offline body and cleanup',
+                                     ([original] if original is not None else []) + errors)
+
+    def ready(self):
+        return self.tty.screen.row_text(self.tty.screen.grid[-1]).rstrip() == HELP[self.tty.screen.cols]
+
+    async def wait(self, predicate, label):
+        deadline = time.monotonic() + 3
+        while True:
+            self.tty.pump(0)
+            if predicate():
+                return
+            require(self.tty.poll_exit() is None, label + ': unexpected exit')
+            require(time.monotonic() < deadline, label + ': deadline')
+            await asyncio.sleep(.005)
+
+    def identity(self, event):
+        try:
+            selected(self.tty.screen, event)
+        except Failure:
+            return False
+        return self.ready()
+
+    async def finish(self, expected=0, quit_key=True):
+        if quit_key:
+            self.tty.send(b'q')
+        deadline = time.monotonic() + 3
+        while self.tty.poll_exit() is None:
+            self.tty.pump(0)
+            require(time.monotonic() < deadline, 'offline exit deadline')
+            await asyncio.sleep(.005)
+        self.tty.pump(0)
+        require(self.tty.exit_status == expected, 'offline exit status')
+        require(termios.tcgetattr(self.tty.slave) == self.tty.before, 'offline terminal restoration')
+        self.tty.screen.finish()
+
+
+async def positive(binary, out, name, events, gaps=False, basis='synthetic fixture timestamp'):
+    generation = out / (name + '-generation')
+    prepare(generation, events, gaps, basis)
+    expected = ordered(events, OWNER)
+    async with LocalCase(binary, out / name, generation) as case:
+        if not expected:
+            # Empty view still has the complete offline-only footer.
+            await case.wait(lambda: case.ready() and 'No cached notes.' in case.tty.screen.text(),
+                            'empty offline generation')
+        else:
+            await case.wait(lambda: case.identity(expected[0]), 'offline first exact note')
+            for start in range(0, len(expected), 50):
+                if start:
+                    case.tty.send(b'[')
+                for index, event in enumerate(expected[start:start + 50]):
+                    if index:
+                        case.tty.send(b'j')
+                    await case.wait(lambda: case.identity(event), 'offline local note ' + event['id'])
+                    case.visited.append(event['id'])
+            require(case.visited == [row['id'] for row in expected], 'offline full retained order')
+            case.tty.send(b'g')
+            await case.wait(lambda: case.identity(expected[0]), 'offline explicit newest')
+            case.tty.send(b'\rnhac')
+            await case.wait(lambda: case.identity(expected[0])
+                            and basis in case.tty.screen.text(),
+                            'offline keys preserve scope and saved basis')
+            require('replies' not in case.tty.screen.row_text(case.tty.screen.grid[-1]),
+                    'offline advertised network action')
+            case.tty.send(b'v')
+            await case.wait(lambda: case.tty.screen.row_text(case.tty.screen.grid[-1]).startswith('Full note'),
+                            'offline full note')
+            case.tty.send(b'JKv')
+            await case.wait(lambda: case.identity(expected[0]), 'offline return from full note')
+            for width in [56, 63]:
+                case.tty.resize(24,width)
+                await case.wait(lambda: case.tty.screen.drawn_after_resize and case.identity(expected[0]),
+                                'offline whole fields '+str(width))
+                if len(expected)>50:
+                    summary=case.tty.screen.row_text(case.tty.screen.grid[1]).rstrip()
+                    require(summary.endswith('selected '+expected[0]['id'][:12]),'partial offline pager')
+                if basis=='漢'*20:
+                    require(case.tty.screen.row_text(case.tty.screen.grid[-2]).rstrip()=='stale unix 1700004005',
+                            'wide-character saved basis must fit whole or be omitted')
+            case.tty.resize(8, 13)
+            await case.wait(lambda: case.tty.screen.drawn_after_resize and case.ready()
+                            and ('! unresolved' if gaps else '! unknown') in case.tty.screen.text()
+                            and ('stale g1' if gaps else 'stale g0') in case.tty.screen.text(),
+                            'offline tiny exact stale and coverage')
+            case.tty.resize(24, 80)
+            await case.wait(lambda: case.tty.screen.drawn_after_resize and case.identity(expected[0]),
+                            'offline selection after tiny resize')
+        await case.finish()
+
+
+async def refusal(binary, out, name, events, mutate):
+    generation = out / (name + '-generation')
+    metadata = prepare(generation, events)
+    mutate(generation, metadata)
+    async with LocalCase(binary, out / name, generation) as case:
+        await case.finish(expected=1, quit_key=False)
+        require(b'\x1b[?1049h' not in case.tty.raw, 'offline refusal occurred after terminal setup')
+        require(not any(event['content'].encode() in case.tty.raw for event in events),
+                'offline refusal displayed note content')
+
+
+async def scrolling(binary,out):
+    path=ROOT/'fixtures/scroll-note.json'
+    manifest=json.loads((ROOT/'fixtures/scroll-manifest.json').read_text())
+    require(hashlib.sha256(path.read_bytes()).hexdigest()==manifest['sha256'],'offline long-note fixture identity')
+    note=json.loads(path.read_text())
+    require(note['pubkey']==OWNER,'offline long-note owner')
+    generation=out/'scroll-generation';prepare(generation,[note])
+    async with LocalCase(binary,out/'scroll',generation) as case:
+        identity='selected '+note['id'][:12]
+        await case.wait(lambda:case.ready()and identity in case.tty.screen.row_text(case.tty.screen.grid[1])and'SCROLL_START'in case.tty.screen.text(),'offline long-note summary')
+        require('SCROLL_END'not in case.tty.screen.text(),'long-note summary did not clip')
+        reverse_selected(case.tty.screen)
+        case.tty.send(b'v')
+        await case.wait(lambda:full_note_ready(case.tty.screen)and'SCROLL_START'in case.tty.screen.text(),'offline complete full-note start')
+        case.tty.send(b'J'*512)
+        await case.wait(lambda:full_note_ready(case.tty.screen)and'SCROLL_END'in case.tty.screen.text()and'SCROLL_START'not in case.tty.screen.text(),'offline separately observed down scroll')
+        require(identity in case.tty.screen.text(),'offline down scroll changed selected ID')
+        reverse_selected(case.tty.screen)
+        case.tty.send(b'K'*512)
+        await case.wait(lambda:full_note_ready(case.tty.screen)and'SCROLL_START'in case.tty.screen.text()and'SCROLL_END'not in case.tty.screen.text(),'offline separately observed up scroll')
+        case.tty.resize(24,80)
+        await case.wait(lambda:case.tty.screen.drawn_after_resize and full_note_ready(case.tty.screen),'offline full-note resize')
+        case.tty.send(b'J'*512)
+        await case.wait(lambda:full_note_ready(case.tty.screen)and'SCROLL_END'in case.tty.screen.text(),'offline down scroll after resize')
+        case.tty.send(b'K'*512)
+        await case.wait(lambda:full_note_ready(case.tty.screen)and'SCROLL_START'in case.tty.screen.text(),'offline up scroll after resize')
+        case.tty.send(b'v')
+        await case.wait(lambda:case.ready()and identity in case.tty.screen.text()and'SCROLL_START'in case.tty.screen.text(),'offline long-note return')
+        await case.finish()
+
+
+async def author_value_control(binary, out, events):
+    directory=out/'author-value-generation'
+    directory.mkdir(mode=0o700)
+    (directory/'--offline').write_text(json.dumps(events[0])+'\n')
+    (directory/'stop').write_text('stop\n')
+    before=files(directory)
+    command=[binary,'--cache','--offline','--author',OWNER,'--relay','ws://127.0.0.1:9','--timeout-ms','1000']
+    with (directory/'stop').open('rb') as stop:
+        result=subprocess.run(command,cwd=directory,stdin=stop,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=3)
+    (out/'author-value.json').write_text(json.dumps(dict(command=command,exit=result.returncode,stdout=result.stdout.decode(),stderr=result.stderr.decode()),indent=2)+'\n')
+    require(result.returncode==0,'literal cache filename changed original author route')
+    records=[json.loads(line) for line in result.stdout.splitlines()]
+    require(records[0]==dict(type='snapshot',phase='cache',ids=[events[0]['id']]) and records[-1]==dict(type='stopped'),'original ready-stop output contract')
+    require(files(directory)==before,'author argv control changed inputs')
+
+
+async def run(binary, out):
+    out.mkdir()
+    fixture = (ROOT / 'fixtures/pages.jsonl').read_bytes()
+    manifest = json.loads((ROOT / 'fixtures/pages-manifest.json').read_text())
+    require(hashlib.sha256(fixture).hexdigest() == manifest['sha256'], 'offline signed fixture hash')
+    bundle = [json.loads(line) for line in fixture.splitlines()]
+    require(len(bundle) == manifest['records'], 'offline signed fixture count')
+    events = [event for event in bundle if event['pubkey'] == OWNER]
+    require(len(events) == 122, 'signed offline fixture inventory')
+    rows = []
+    cases = [('empty', lambda: positive(binary, out, 'empty', [])),
+             ('one', lambda: positive(binary, out, 'one', events[:1])),
+             ('ties-pages', lambda: positive(binary, out, 'ties-pages', events)),
+             ('gaps', lambda: positive(binary, out, 'gaps', events[:8], True)),
+             ('wide-basis',lambda:positive(binary,out,'wide-basis',events[:1],basis='漢'*20))]
+    def metadata_change(field, value):
+        def mutate(directory, meta):
+            meta[field] = value
+            (directory / 'metadata.json').write_text(json.dumps(meta))
+        return mutate
+    changes = [('version', metadata_change('fixture_version', 1)),
+               ('saved-type', metadata_change('saved_at', True)),
+               ('positional-binding', lambda directory, meta: metadata_change('binding', [meta['binding'][key] for key in ('name', 'device', 'inode', 'sha256', 'revision')])(directory, meta)),
+               ('owner', metadata_change('owner', 'f' * 64)),
+               ('network', metadata_change('network_permission', True)),
+               ('unknown-policy', metadata_change('coverage', 'complete')),
+               ('missing', lambda directory, meta: (directory / 'metadata.json').unlink())]
+    def forged(directory, meta):
+        path = directory / 'state'
+        image = json.loads(path.read_text())
+        image['rows'][0]['event']['content'] = 'OFFLINE_FORGED_MUST_NOT_RENDER'
+        path.write_text(json.dumps(image))
+        meta['binding']['sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
+        (directory / 'metadata.json').write_text(json.dumps(meta))
+    changes.append(('forged', forged))
+    def fifo(directory, meta):
+        (directory/'metadata.json').unlink()
+        os.mkfifo(directory/'metadata.json',0o600)
+    changes.append(('fifo',fifo))
+    def corrupt(directory, meta):
+        (directory/'state').write_bytes(b'{')
+        meta['binding']['sha256']=hashlib.sha256(b'{').hexdigest()
+        (directory/'metadata.json').write_text(json.dumps(meta))
+    changes.append(('corrupt-state',corrupt))
+    changes.append(('nonprivate',lambda directory, meta: directory.chmod(0o755)))
+    for name, mutate in changes:
+        cases.append((name, lambda name=name, mutate=mutate:
+                      refusal(binary, out, name, events[:1], mutate)))
+    def invalid_empty(directory, meta):
+        meta['owner']='f'*64
+        meta['authors']=['f'*64]
+        (directory/'metadata.json').write_text(json.dumps(meta))
+    cases.append(('invalid-empty-key',lambda:refusal(binary,out,'invalid-empty-key',[],invalid_empty)))
+    cases.append(('author-value',lambda:author_value_control(binary,out,events)))
+    cases.append(('scroll',lambda:scrolling(binary,out)))
+    for name, case in cases:
+        try:
+            await case()
+            rows.append(dict(name=name, passed=True))
+        except BaseException as error:
+            rows.append(dict(name=name, passed=False, error=repr(error)))
+            (out / 'results.json').write_text(json.dumps(rows, indent=2) + '\n')
+            raise
+        (out / 'results.json').write_text(json.dumps(rows, indent=2) + '\n')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--binary', type=Path, required=True)
+    parser.add_argument('--out', type=Path, required=True)
+    args = parser.parse_args()
+    asyncio.run(run(str(args.binary.resolve()), args.out))

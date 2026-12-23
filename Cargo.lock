@@ -35,9 +35,11 @@ name = "applecider-timeline"
 version = "0.1.0"
 dependencies = [
  "applecider",
+ "bitcoin_hashes 1.2.0",
  "futures",
  "nostr",
  "rustix",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-tungstenite",

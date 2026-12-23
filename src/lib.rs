@@ -33,6 +33,7 @@ mod follows;
 mod gaps;
 mod history;
 mod home;
+pub mod offline;
 mod pages;
 mod ui_command;
 type Socket = applecider::relay::Nip01Codec<applecider::transport::ManagedSocket>;
