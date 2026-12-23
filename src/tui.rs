@@ -1535,6 +1535,9 @@ async fn interact(
 /// Reuses the headless runtime's verified ingestion, driver ownership and shutdown.
 /// Frames coalesce; terminal writes never block the runtime. Exit drains for 200 ms.
 pub async fn run_tui(mut config: Config, store: EventStore) -> Result<()> {
+    if config.home() {
+        return Err("finite home has no terminal view".into());
+    }
     if config.preview() {
         return Err("follow-list preview has no terminal view".into());
     }

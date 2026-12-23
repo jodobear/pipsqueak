@@ -118,7 +118,12 @@ For one restored second, also pass --repair-gap SECOND, --repair-page-size SIZE,
 Preview accepts hex or canonical npub, sources and timeout only. Closed stdin
 is ignored. Ctrl-C cancels. It never requests profiles or notes. A final
 follows-end record gives the bounded result; missing terminal means incomplete.
-Live feed runs until stop or EOF on stdin. In --tui press q to quit.
+--home KEY resolves the same finite list, then requests one kind-1 page per source.
+Each chosen home source learns the owner and selected follow set. Home ignores
+stdin, including EOF and stop. Ctrl-C cancels. It has no ongoing follow, profiles
+or terminal view. Its finite home-end must be final; a missing terminal means
+incomplete. In --author mode, live feed runs until stop or EOF on stdin.
+With --author --tui press q to quit.
 ";
 
 fn execute(args: Vec<String>) -> Result<()> {
@@ -129,7 +134,7 @@ fn execute(args: Vec<String>) -> Result<()> {
     let config = Config::parse(args)?;
     let store = load_cache(&config)?;
     let public = config.public_read();
-    let preview = config.preview();
+    let preview = config.preview() || config.home();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

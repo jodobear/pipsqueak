@@ -4821,10 +4821,13 @@ async fn npub_primary_preserves_two_peer_wire_filters_and_cached_ids() {
 
 impl App {
     async fn finish_preview(&mut self) -> Result<(Vec<Value>, i32, String), String> {
+        self.finish_finite("follows-end").await
+    }
+    async fn finish_finite(&mut self, terminal: &str) -> Result<(Vec<Value>, i32, String), String> {
         // EOF precedes the finite operation, unlike the live stop contract.
         self.input.take();
         let result = async {
-            let rows = self.output.until("follows-end").await?;
+            let rows = self.output.until(terminal).await?;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
             let stderr = self.child.stderr.take().ok_or("missing stderr")?;
             let mut stderr = stderr.take(4097);
@@ -5621,4 +5624,847 @@ async fn follows_preview_incomplete_sources_never_become_successful_selection() 
             Some("snapshot" | "profile" | "live" | "stopped")
         )));
     }
+}
+
+#[tokio::test]
+async fn finite_home_scopes_two_peers_counts_candidates_and_retains_exact_notes() {
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag, Timestamp};
+    let owner = Keys::generate();
+    let authors = [Keys::generate(), Keys::generate()];
+    let outsider = Keys::generate();
+    let author_keys = authors
+        .iter()
+        .map(|k| k.public_key().to_hex())
+        .collect::<Vec<_>>();
+    let list = serde_json::to_value(
+        EventBuilder::new(Kind::ContactList, "inert")
+            .tags(
+                author_keys
+                    .iter()
+                    .chain(author_keys.iter().take(1))
+                    .map(|key| Tag::parse(["p", key.as_str()]).unwrap()),
+            )
+            .finalize(&owner)
+            .unwrap(),
+    )
+    .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let notes = authors
+        .iter()
+        .enumerate()
+        .map(|(source, key)| {
+            (0..25)
+                .map(|i| {
+                    serde_json::to_value(
+                        EventBuilder::new(Kind::TextNote, format!("source-{source}-note-{i}"))
+                            .custom_created_at(Timestamp::from_secs(now - 5 - i / 3))
+                            .finalize(key)
+                            .unwrap(),
+                    )
+                    .unwrap()
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let unrelated = serde_json::to_value(
+        EventBuilder::new(Kind::TextNote, "outside scope")
+            .finalize(&outsider)
+            .unwrap(),
+    )
+    .unwrap();
+    let mut ordered = notes.iter().flatten().cloned().collect::<Vec<_>>();
+    ordered.sort_by(|a, b| {
+        b["created_at"]
+            .as_u64()
+            .unwrap()
+            .cmp(&a["created_at"].as_u64().unwrap())
+            .then_with(|| a["id"].as_str().unwrap().cmp(b["id"].as_str().unwrap()))
+    });
+    let expected_ids = ordered
+        .iter()
+        .map(|row| row["id"].clone())
+        .collect::<Vec<_>>();
+    for mode in ["ready", "invalid", "oversend", "closed"] {
+        let expected_ids = if mode == "closed" {
+            ordered
+                .iter()
+                .filter(|row| row["pubkey"] == author_keys[0])
+                .map(|row| row["id"].clone())
+                .collect::<Vec<_>>()
+        } else {
+            expected_ids.clone()
+        };
+        let mut urls = Vec::new();
+        let mut tasks = Vec::new();
+        for source in 0..2 {
+            let (peer, url) = listener().await;
+            urls.push(url);
+            let owner_hex = owner.public_key().to_hex();
+            let keys = author_keys.clone();
+            let list = list.clone();
+            let offered = notes[source].clone();
+            let shared = notes[0][0].clone();
+            let unrelated = unrelated.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut requests = Vec::new();
+                let mut closes = Vec::new();
+                for phase in 0..2 {
+                    let (socket, _) = peer.accept().await.unwrap();
+                    let mut ws = accept_async(socket).await.unwrap();
+                    let request: Value =
+                        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap())
+                            .unwrap();
+                    assert_eq!(request[0], "REQ");
+                    assert_eq!(request.as_array().unwrap().len(), 3);
+                    let expected = if phase == 0 {
+                        json!({"authors":[owner_hex],"kinds":[3],"limit":1})
+                    } else {
+                        json!({"authors":keys,"kinds":[1],"limit":50})
+                    };
+                    assert_eq!(request[2], expected);
+                    let mut events = if phase == 0 {
+                        vec![list.clone()]
+                    } else {
+                        offered.clone()
+                    };
+                    if phase == 1 {
+                        events.push(shared.clone());
+                        if mode == "invalid" {
+                            events.push(unrelated.clone());
+                        }
+                        if mode == "oversend" {
+                            events.resize(51, shared.clone());
+                        }
+                    }
+                    let server_closed = phase == 1 && source == 1 && mode == "closed";
+                    if server_closed {
+                        events.clear();
+                    }
+                    for event in events {
+                        ws.send(Message::Text(
+                            json!(["EVENT", request[1], event]).to_string().into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    let terminal = if server_closed {
+                        json!(["CLOSED", request[1], "inert"])
+                    } else {
+                        json!(["EOSE", request[1]])
+                    };
+                    ws.send(Message::Text(terminal.to_string().into()))
+                        .await
+                        .unwrap();
+                    let mut phase_closes = 0;
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        assert_eq!(
+                            serde_json::from_str::<Value>(&text).unwrap(),
+                            json!(["CLOSE", request[1]])
+                        );
+                        phase_closes += 1;
+                    }
+                    requests.push(request);
+                    closes.push(phase_closes);
+                }
+                assert!(
+                    timeout(Duration::from_millis(1), peer.accept())
+                        .await
+                        .is_err()
+                );
+                (requests, closes)
+            }));
+        }
+        let mut input = vec![
+            "--home".into(),
+            owner.public_key().to_hex(),
+            "--timeout-ms".into(),
+            "2000".into(),
+        ];
+        for url in &urls {
+            input.extend(["--relay".into(), url.clone()]);
+        }
+        let mut app = App::start(&input);
+        let outcome = app.finish_finite("home-end").await;
+        eprintln!("home mode={mode} raw_process_outcome={outcome:?}");
+        let mut receipts = Vec::new();
+        let mut failed = false;
+        for mut task in tasks {
+            match timeout(Duration::from_secs(3), &mut task).await {
+                Ok(receipt) => match receipt {
+                    Ok(receipt) => receipts.push(receipt),
+                    Err(error) => {
+                        eprintln!("home peer failed: {error}");
+                        failed = true;
+                    }
+                },
+                Err(_) => {
+                    task.abort();
+                    let _ = task.await;
+                    failed = true;
+                }
+            }
+        }
+        assert!(!failed, "home peer failure after cleanup");
+        for (source, (requests, closes)) in receipts.into_iter().enumerate() {
+            assert_eq!(requests.len(), 2);
+            assert_eq!(
+                closes,
+                vec![1, usize::from(!(mode == "closed" && source == 1))]
+            );
+        }
+        let (rows, exit, diagnostic) = outcome.unwrap();
+        assert_eq!(exit, if mode == "ready" { 0 } else { 1 }, "{diagnostic}");
+        assert_eq!(diagnostic.is_empty(), mode == "ready");
+        let terminal = rows.last().unwrap();
+        assert_eq!(terminal["complete"], mode == "ready");
+        assert_eq!(
+            terminal["status"],
+            if mode == "ready" { "ready" } else { "partial" }
+        );
+        assert_eq!(terminal["retained"], expected_ids.len());
+        assert_eq!(terminal["ids"], json!(expected_ids));
+        assert_eq!(terminal["local_activated"], 2);
+        let retained = rows
+            .iter()
+            .filter(|row| row["type"] == "home-note")
+            .collect::<Vec<_>>();
+        assert_eq!(retained.len(), expected_ids.len());
+        assert_eq!(
+            retained
+                .iter()
+                .map(|row| row["id"].clone())
+                .collect::<Vec<_>>(),
+            expected_ids
+        );
+        for row in retained {
+            let original = notes
+                .iter()
+                .flatten()
+                .find(|note| note["id"] == row["id"])
+                .unwrap();
+            assert_eq!(row["author"], original["pubkey"]);
+            assert_eq!(row["created_at"], original["created_at"]);
+            let source = usize::from(original["pubkey"] == author_keys[1]);
+            assert_eq!(
+                row["sources"],
+                if row["id"] == notes[0][0]["id"] && mode != "closed" {
+                    json!([0, 1])
+                } else {
+                    json!([source])
+                }
+            );
+        }
+        let sources = rows
+            .iter()
+            .filter(|row| row["type"] == "home-source")
+            .collect::<Vec<_>>();
+        assert_eq!(sources.len(), 2);
+        for (index, row) in sources.iter().enumerate() {
+            assert_eq!(row["relay"], urls[index]);
+            if mode == "closed" && index == 1 {
+                assert_eq!(row["received"], 0);
+                assert_eq!(row["verified"], 0);
+                assert_eq!(row["rejected"], 0);
+                assert_eq!(row["end"], "closed");
+                assert_eq!(row["complete"], false);
+                assert_eq!(row["local_activated"], true);
+                continue;
+            }
+            assert_eq!(
+                row["received"],
+                if mode == "oversend" {
+                    51
+                } else if mode == "invalid" {
+                    27
+                } else {
+                    26
+                }
+            );
+            assert_eq!(row["verified"], if mode == "oversend" { 50 } else { 26 });
+            assert_eq!(row["rejected"], usize::from(mode == "invalid"));
+            assert_eq!(row["dropped"], 0);
+            assert_eq!(
+                row["end"],
+                if mode == "oversend" {
+                    "oversend"
+                } else {
+                    "eose"
+                }
+            );
+        }
+        assert!(rows.iter().all(|row| !matches!(
+            row["type"].as_str(),
+            Some("snapshot" | "profile" | "live" | "stopped")
+        )));
+    }
+}
+
+#[tokio::test]
+async fn finite_home_empty_or_incomplete_list_never_starts_note_requests() {
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag};
+    let owner = Keys::generate();
+    let selected = Keys::generate().public_key().to_hex();
+    for mode in ["empty", "malformed", "deadline", "closed"] {
+        let builder = EventBuilder::new(Kind::ContactList, "inert");
+        let builder = if mode == "empty" {
+            builder
+        } else {
+            builder.tag(
+                Tag::parse([
+                    "p",
+                    if mode == "malformed" {
+                        "short"
+                    } else {
+                        selected.as_str()
+                    },
+                ])
+                .unwrap(),
+            )
+        };
+        let event = serde_json::to_value(builder.finalize(&owner).unwrap()).unwrap();
+        let (peer, url) = listener().await;
+        let owner_hex = owner.public_key().to_hex();
+        let expected_owner = owner_hex.clone();
+        let task = tokio::spawn(async move {
+            let (socket, _) = peer.accept().await.unwrap();
+            let mut ws = accept_async(socket).await.unwrap();
+            let request: Value =
+                serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(request[0], "REQ");
+            assert_eq!(request.as_array().unwrap().len(), 3);
+            assert_eq!(
+                request[2],
+                json!({"authors":[expected_owner],"kinds":[3],"limit":1})
+            );
+            if mode == "closed" {
+                ws.send(Message::Text(
+                    json!(["CLOSED", request[1], "inert"]).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            } else {
+                ws.send(Message::Text(
+                    json!(["EVENT", request[1], event]).to_string().into(),
+                ))
+                .await
+                .unwrap();
+                if mode != "deadline" {
+                    ws.send(Message::Text(
+                        json!(["EOSE", request[1]]).to_string().into(),
+                    ))
+                    .await
+                    .unwrap();
+                }
+            }
+            let mut closes = 0;
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                assert_eq!(
+                    serde_json::from_str::<Value>(&text).unwrap(),
+                    json!(["CLOSE", request[1]])
+                );
+                closes += 1;
+            }
+            let extra = timeout(Duration::from_millis(100), peer.accept())
+                .await
+                .is_ok();
+            (closes, extra)
+        });
+        let mut app = App::start(&[
+            "--home".into(),
+            owner_hex,
+            "--relay".into(),
+            url,
+            "--timeout-ms".into(),
+            "1000".into(),
+        ]);
+        let outcome = app.finish_finite("home-end").await;
+        eprintln!("home list={mode} raw_process_outcome={outcome:?}");
+        let mut task = task;
+        let receipt = match timeout(Duration::from_secs(3), &mut task).await {
+            Ok(receipt) => receipt.unwrap(),
+            Err(_) => {
+                task.abort();
+                let _ = task.await;
+                panic!("home list={mode} peer did not retire");
+            }
+        };
+        assert_eq!(receipt, (usize::from(mode != "closed"), false));
+        let (rows, exit, diagnostic) = outcome.unwrap();
+        assert_eq!(exit, if mode == "empty" { 0 } else { 1 }, "{diagnostic}");
+        assert_eq!(diagnostic.is_empty(), mode == "empty");
+        let end = rows.last().unwrap();
+        assert_eq!(end["type"], "home-end");
+        assert_eq!(end["complete"], mode == "empty");
+        assert_eq!(
+            end["status"],
+            if mode == "empty" {
+                "empty-list"
+            } else {
+                "blocked-list"
+            }
+        );
+        assert_eq!(end["retained"], 0);
+        assert_eq!(end["ids"], json!([]));
+        assert_eq!(end["local_activated"], 0);
+        assert!(rows.iter().all(|row| !matches!(
+            row["type"].as_str(),
+            Some("home-start" | "home-note" | "home-source" | "profile" | "live" | "snapshot")
+        )));
+    }
+}
+
+#[tokio::test]
+async fn finite_home_native_note_limit_counts_65536_original_bytes() {
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag};
+    let owner = Keys::generate();
+    let author = Keys::generate();
+    let author_hex = author.public_key().to_hex();
+    let list = serde_json::to_value(
+        EventBuilder::new(Kind::ContactList, "inert")
+            .tag(Tag::parse(["p", author_hex.as_str()]).unwrap())
+            .finalize(&owner)
+            .unwrap(),
+    )
+    .unwrap();
+    let note = serde_json::to_value(
+        EventBuilder::new(Kind::TextNote, "small signed note")
+            .finalize(&author)
+            .unwrap(),
+    )
+    .unwrap();
+    for (extra, fragmented) in [(0, false), (1, false), (0, true), (1, true)] {
+        let (peer, url) = listener().await;
+        let expected_owner = owner.public_key().to_hex();
+        let expected_author = author_hex.clone();
+        let offered_list = list.clone();
+        let offered_note = note.clone();
+        let task = tokio::spawn(async move {
+            let mut closes = Vec::new();
+            let mut wire_bytes = 0;
+            for phase in 0..2 {
+                let (socket, _) = peer.accept().await.unwrap();
+                let mut ws = accept_async(socket).await.unwrap();
+                let request: Value =
+                    serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(request[0], "REQ");
+                assert_eq!(request.as_array().unwrap().len(), 3);
+                assert_eq!(
+                    request[2],
+                    if phase == 0 {
+                        json!({"authors":[expected_owner],"kinds":[3],"limit":1})
+                    } else {
+                        json!({"authors":[expected_author],"kinds":[1],"limit":50})
+                    }
+                );
+                let mut payload = json!([
+                    "EVENT",
+                    request[1],
+                    if phase == 0 {
+                        offered_list.clone()
+                    } else {
+                        offered_note.clone()
+                    }
+                ])
+                .to_string();
+                if phase == 1 {
+                    assert!(payload.len() < 65536);
+                    payload.push_str(&" ".repeat(65536 + extra - payload.len()));
+                    wire_bytes = payload.len();
+                }
+                if phase == 1 && fragmented {
+                    use tokio_tungstenite::tungstenite::protocol::frame::{
+                        Frame,
+                        coding::{Data, OpCode},
+                    };
+                    let bytes = payload.into_bytes();
+                    ws.send(Message::Frame(Frame::message(
+                        bytes[..32768].to_vec(),
+                        OpCode::Data(Data::Text),
+                        false,
+                    )))
+                    .await
+                    .unwrap();
+                    ws.send(Message::Frame(Frame::message(
+                        bytes[32768..].to_vec(),
+                        OpCode::Data(Data::Continue),
+                        true,
+                    )))
+                    .await
+                    .unwrap();
+                } else {
+                    ws.send(Message::Text(payload.into())).await.unwrap();
+                }
+                let _ = ws
+                    .send(Message::Text(
+                        json!(["EOSE", request[1]]).to_string().into(),
+                    ))
+                    .await;
+                let mut count = 0;
+                while let Some(message) = ws.next().await {
+                    match message {
+                        Ok(Message::Text(text)) => {
+                            assert_eq!(
+                                serde_json::from_str::<Value>(&text).unwrap(),
+                                json!(["CLOSE", request[1]])
+                            );
+                            count += 1;
+                        }
+                        Ok(Message::Close(_)) | Err(_) => break,
+                        _ => {}
+                    }
+                }
+                closes.push(count);
+            }
+            assert!(
+                timeout(Duration::from_millis(1), peer.accept())
+                    .await
+                    .is_err()
+            );
+            (wire_bytes, closes)
+        });
+        let mut app = App::start(&[
+            "--home".into(),
+            owner.public_key().to_hex(),
+            "--relay".into(),
+            url,
+            "--timeout-ms".into(),
+            "1000".into(),
+        ]);
+        let outcome = app.finish_finite("home-end").await;
+        eprintln!(
+            "home note bytes={} fragmented={fragmented} process={:?}",
+            65536 + extra,
+            outcome
+                .as_ref()
+                .map(|(rows, exit, diagnostic)| (rows.len(), exit, diagnostic))
+        );
+        let mut task = task;
+        let receipt = match timeout(Duration::from_secs(3), &mut task).await {
+            Ok(receipt) => receipt.unwrap(),
+            Err(_) => {
+                task.abort();
+                let _ = task.await;
+                panic!("home original-byte peer not retired");
+            }
+        };
+        assert_eq!(receipt.0, 65536 + extra);
+        assert_eq!(receipt.1[0], 1);
+        let (rows, exit, diagnostic) = outcome.unwrap();
+        let start = rows.iter().find(|row| row["type"] == "home-start").unwrap();
+        assert_eq!(start["message_bytes"], 65536);
+        let source = rows
+            .iter()
+            .find(|row| row["type"] == "home-source")
+            .unwrap();
+        let end = rows.last().unwrap();
+        assert_eq!(exit, if extra == 0 { 0 } else { 1 }, "{diagnostic}");
+        assert_eq!(end["complete"], extra == 0);
+        assert_eq!(source["complete"], extra == 0);
+        if extra == 0 {
+            assert_eq!(receipt.1[1], 1);
+            assert_eq!(source["end"], "eose");
+            assert_eq!(source["received"], 1);
+            assert_eq!(source["verified"], 1);
+            assert_eq!(end["ids"], json!([note["id"]]));
+            assert!(diagnostic.is_empty());
+        } else {
+            assert!(receipt.1[1] <= 1);
+            assert_eq!(source["end"], "failed");
+            assert_eq!(source["received"], 0);
+            assert_eq!(source["verified"], 0);
+            assert_eq!(end["ids"], json!([]));
+            assert!(!diagnostic.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn finite_home_note_deadline_and_caller_cancel_retire_pending_demand() {
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag};
+    for cancel in [false, true] {
+        let owner = Keys::generate();
+        let author = Keys::generate().public_key().to_hex();
+        let list = serde_json::to_value(
+            EventBuilder::new(Kind::ContactList, "inert")
+                .tag(Tag::parse(["p", author.as_str()]).unwrap())
+                .finalize(&owner)
+                .unwrap(),
+        )
+        .unwrap();
+        let owner_hex = owner.public_key().to_hex();
+        let (peer, url) = listener().await;
+        let config = Config::parse([
+            "--home".to_owned(),
+            owner_hex.clone(),
+            "--relay".into(),
+            url.clone(),
+            "--timeout-ms".into(),
+            "1000".into(),
+        ])
+        .unwrap();
+        let (admitted, note_ready) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut admitted = Some(admitted);
+            let mut closes = Vec::new();
+            for phase in 0..2 {
+                let (socket, _) = peer.accept().await.unwrap();
+                let mut ws = accept_async(socket).await.unwrap();
+                let request: Value =
+                    serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(request[0], "REQ");
+                assert_eq!(request.as_array().unwrap().len(), 3);
+                assert_eq!(
+                    request[2],
+                    if phase == 0 {
+                        json!({"authors":[owner_hex],"kinds":[3],"limit":1})
+                    } else {
+                        json!({"authors":[author],"kinds":[1],"limit":50})
+                    }
+                );
+                if phase == 0 {
+                    ws.send(Message::Text(
+                        json!(["EVENT", request[1], list]).to_string().into(),
+                    ))
+                    .await
+                    .unwrap();
+                    ws.send(Message::Text(
+                        json!(["EOSE", request[1]]).to_string().into(),
+                    ))
+                    .await
+                    .unwrap();
+                } else {
+                    admitted.take().unwrap().send(()).unwrap();
+                }
+                let mut count = 0;
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    assert_eq!(
+                        serde_json::from_str::<Value>(&text).unwrap(),
+                        json!(["CLOSE", request[1]])
+                    );
+                    count += 1;
+                }
+                closes.push(count);
+            }
+            assert!(
+                timeout(Duration::from_millis(1), peer.accept())
+                    .await
+                    .is_err()
+            );
+            closes
+        });
+        let stop = async move {
+            if cancel {
+                note_ready.await?;
+                Ok(())
+            } else {
+                std::future::pending::<applecider_timeline::Result<()>>().await
+            }
+        };
+        let mut bytes = Vec::new();
+        let outcome = timeout(
+            Duration::from_secs(3),
+            applecider_timeline::run(
+                config,
+                applecider::store::EventStore::new(),
+                &mut bytes,
+                stop,
+            ),
+        )
+        .await;
+        eprintln!("home note cancel={cancel} caller_result={outcome:?}");
+        let mut task = task;
+        let receipt = match timeout(Duration::from_secs(3), &mut task).await {
+            Ok(receipt) => receipt.unwrap(),
+            Err(_) => {
+                task.abort();
+                let _ = task.await;
+                panic!("home pending peer not retired");
+            }
+        };
+        assert_eq!(receipt, vec![1, 1]);
+        let error = outcome.unwrap().unwrap_err();
+        assert_eq!(error.to_string(), "finite home note results incomplete");
+        let rows = String::from_utf8(bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        let source = rows
+            .iter()
+            .find(|row| row["type"] == "home-source")
+            .unwrap();
+        assert_eq!(source["end"], if cancel { "cancelled" } else { "deadline" });
+        assert_eq!(source["local_activated"], true);
+        assert_eq!(source["received"], 0);
+        assert_eq!(source["verified"], 0);
+        assert_eq!(source["complete"], false);
+        let end = rows.last().unwrap();
+        assert_eq!(end["type"], "home-end");
+        assert_eq!(end["status"], "partial");
+        assert_eq!(end["complete"], false);
+        assert_eq!(end["ids"], json!([]));
+        assert_eq!(end["retained"], 0);
+        assert_eq!(end["local_activated"], 1);
+    }
+}
+
+#[tokio::test]
+async fn finite_home_rejects_matched_bad_signature_and_undecodable_rows_with_a_valid_sibling() {
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag};
+    let owner = Keys::generate();
+    let author = Keys::generate();
+    let author_hex = author.public_key().to_hex();
+    let list = serde_json::to_value(
+        EventBuilder::new(Kind::ContactList, "inert")
+            .tag(Tag::parse(["p", author_hex.as_str()]).unwrap())
+            .finalize(&owner)
+            .unwrap(),
+    )
+    .unwrap();
+    let valid = serde_json::to_value(
+        EventBuilder::new(Kind::TextNote, "VALID_HOME_SIBLING")
+            .finalize(&author)
+            .unwrap(),
+    )
+    .unwrap();
+    let mut bad = serde_json::to_value(
+        EventBuilder::new(Kind::TextNote, "INVALID_HOME_SIGNATURE")
+            .finalize(&author)
+            .unwrap(),
+    )
+    .unwrap();
+    let signature = bad["sig"].as_str().unwrap();
+    bad["sig"] = json!(format!(
+        "{}{}",
+        if signature.starts_with('0') { "1" } else { "0" },
+        &signature[1..]
+    ));
+    assert_ne!(bad["id"], valid["id"]);
+    let (peer, url) = listener().await;
+    let owner_hex = owner.public_key().to_hex();
+    let expected_owner = owner_hex.clone();
+    let expected_note = valid.clone();
+    let task = tokio::spawn(async move {
+        let mut closes = Vec::new();
+        for phase in 0..2 {
+            let (socket, _) = peer.accept().await.unwrap();
+            let mut ws = accept_async(socket).await.unwrap();
+            let request: Value =
+                serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(request[0], "REQ");
+            assert_eq!(request.as_array().unwrap().len(), 3);
+            assert_eq!(
+                request[2],
+                if phase == 0 {
+                    json!({"authors":[expected_owner],"kinds":[3],"limit":1})
+                } else {
+                    json!({"authors":[author_hex],"kinds":[1],"limit":50})
+                }
+            );
+            if phase == 0 {
+                ws.send(Message::Text(
+                    json!(["EVENT", request[1], list]).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            } else {
+                ws.send(Message::Text(
+                    json!(["EVENT", request[1], bad]).to_string().into(),
+                ))
+                .await
+                .unwrap();
+                let mut broken = expected_note.clone();
+                broken["content"] = json!("CORRELATED_UNDECODABLE_CONTENT");
+                let wire = json!(["EVENT", request[1], broken])
+                    .to_string()
+                    .replace("\"CORRELATED_UNDECODABLE_CONTENT\"", r#""\ud800""#);
+                assert!(wire.contains(r#"\ud800"#));
+                assert!(serde_json::from_str::<Value>(&wire).is_err());
+                ws.send(Message::Text(wire.into())).await.unwrap();
+                ws.send(Message::Text(
+                    json!(["EVENT", request[1], expected_note])
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            }
+            ws.send(Message::Text(
+                json!(["EOSE", request[1]]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+            let mut count = 0;
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                assert_eq!(
+                    serde_json::from_str::<Value>(&text).unwrap(),
+                    json!(["CLOSE", request[1]])
+                );
+                count += 1;
+            }
+            closes.push(count);
+        }
+        assert!(
+            timeout(Duration::from_millis(1), peer.accept())
+                .await
+                .is_err()
+        );
+        closes
+    });
+    let mut app = App::start(&[
+        "--home".into(),
+        owner_hex,
+        "--relay".into(),
+        url,
+        "--timeout-ms".into(),
+        "1000".into(),
+    ]);
+    let outcome = app.finish_finite("home-end").await;
+    eprintln!(
+        "home rejected-row sibling outcome={:?}",
+        outcome
+            .as_ref()
+            .map(|(rows, exit, diagnostic)| (rows.len(), exit, diagnostic))
+    );
+    let mut task = task;
+    let receipt = match timeout(Duration::from_secs(3), &mut task).await {
+        Ok(receipt) => receipt.unwrap(),
+        Err(_) => {
+            task.abort();
+            let _ = task.await;
+            panic!("home sibling peer did not retire");
+        }
+    };
+    assert_eq!(receipt, vec![1, 1]);
+    let (rows, exit, diagnostic) = outcome.unwrap();
+    assert_eq!(exit, 1);
+    assert!(diagnostic.contains("finite home note results incomplete"));
+    let source = rows
+        .iter()
+        .find(|row| row["type"] == "home-source")
+        .unwrap();
+    assert_eq!(source["end"], "eose");
+    assert_eq!(source["received"], 3);
+    assert_eq!(source["verified"], 1);
+    assert_eq!(source["rejected"], 2);
+    assert_eq!(source["complete"], false);
+    let notes = rows
+        .iter()
+        .filter(|row| row["type"] == "home-note")
+        .collect::<Vec<_>>();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["id"], valid["id"]);
+    assert_eq!(notes[0]["author"], valid["pubkey"]);
+    assert_eq!(notes[0]["sources"], json!([0]));
+    let end = rows.last().unwrap();
+    assert_eq!(end["type"], "home-end");
+    assert_eq!(end["complete"], false);
+    assert_eq!(end["status"], "partial");
+    assert_eq!(end["retained"], 1);
+    assert_eq!(end["ids"], json!([valid["id"]]));
 }
