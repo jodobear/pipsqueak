@@ -9,6 +9,7 @@ sdk=$(git -C "$1" rev-parse --show-toplevel)
 cd "$(dirname "$0")/.."
 [[ $(git -C "$sdk" cat-file -t "$2") == commit ]] || { echo "Expected an SDK commit" >&2; exit 2; }
 app=$(git rev-parse HEAD)
+# Applecider paired replay checks this header verbatim.
 echo "Timeline $app SDK $2"
 work=$(mktemp -d "${TMPDIR:-/tmp}/timeline-sdk.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
@@ -60,9 +61,9 @@ python3 -O -B dev/test-thread.py
 
 # Run all Rust tests before building the default binary. Tests can rebuild it
 # with dev features. Cargo may also reuse a matching build in this private target.
-binary=$(cargo build --locked --offline --bin applecider-timeline --message-format=json-render-diagnostics |
+binary=$(cargo build --locked --offline --bin pipsqueak --message-format=json-render-diagnostics |
   python3 -B dev/sdk_replay.py executable "$app_id")
-echo "Timeline executable $binary"
+echo "Pipsqueak executable $binary"
 python3 -B dev/check-terminal --out "$work/terminal-keys" -- "$binary"
 python3 -B dev/check-terminal --out "$work/terminal-arrows" --arrows -- "$binary"
 python3 -B dev/check-thread --out "$work/thread" -- "$binary"

@@ -29,7 +29,7 @@ class Replay(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         shutil.copy(ROOT / "rust-toolchain.toml", root)
         package(root / "sdk", "applecider")
-        package(root / "app", "applecider-timeline")
+        package(root / "app", "pipsqueak")
         self.enterContext(chdir(root / "app"))
         Path("src/main.rs").write_text("fn main() {}")
         self.target = root / "target"
@@ -54,7 +54,7 @@ class Replay(unittest.TestCase):
         app, target = native_package()
         self.assertEqual(target, custom)
         messages = subprocess.check_output(
-            ["cargo", "build", "--offline", "--locked", "--bin", "applecider-timeline",
+            ["cargo", "build", "--offline", "--locked", "--bin", "pipsqueak",
              "--message-format=json-render-diagnostics"], text=True)
         binary = executable(map(json.loads, messages.splitlines()), app["id"])
         self.assertTrue(binary.is_relative_to(custom))
@@ -80,16 +80,16 @@ class Replay(unittest.TestCase):
         host, = [line.split()[1] for line in info.splitlines() if line.startswith("host:")]
         os.environ["CARGO_BUILD_TARGET"] = host
         app_id = self.select()
-        build = ["cargo", "build", "--offline", "--locked", "--bin", "applecider-timeline",
+        build = ["cargo", "build", "--offline", "--locked", "--bin", "pipsqueak",
                  "--message-format=json-render-diagnostics"]
         for fresh in (False, True):
             messages = subprocess.check_output(build, text=True).splitlines()
             artifact, = [m for m in map(json.loads, messages) if m.get("executable")]
             self.assertIs(artifact["fresh"], fresh)
             self.assertEqual(executable([artifact], app_id),
-                             self.target / host / "debug/applecider-timeline")
+                             self.target / host / "debug/pipsqueak")
 
-        outside = Path.cwd() / "applecider-timeline"
+        outside = Path.cwd() / "pipsqueak"
         outside.touch(mode=0o755)
         for records in ([], [artifact, artifact], [dict(artifact, executable=None)],
                         [dict(artifact, package_id="other")],

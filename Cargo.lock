@@ -31,23 +31,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "applecider-timeline"
-version = "0.1.0"
-dependencies = [
- "applecider",
- "bitcoin_hashes 1.2.0",
- "futures",
- "nostr",
- "rustix",
- "serde",
- "serde_json",
- "tokio",
- "tokio-tungstenite",
- "unicode-width",
- "url",
-]
-
-[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -857,6 +840,23 @@ name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
+
+[[package]]
+name = "pipsqueak"
+version = "0.1.0"
+dependencies = [
+ "applecider",
+ "bitcoin_hashes 1.2.0",
+ "futures",
+ "nostr",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "unicode-width",
+ "url",
+]
 
 [[package]]
 name = "pkg-config"

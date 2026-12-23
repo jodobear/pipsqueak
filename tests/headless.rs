@@ -1,5 +1,5 @@
-use applecider_timeline::{Config, load_cache};
 use futures::{SinkExt, StreamExt};
+use pipsqueak::{Config, load_cache};
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
@@ -129,7 +129,7 @@ struct App<R = ChildStdout> {
 }
 impl App {
     fn start(args: &[String]) -> Self {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_applecider-timeline"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pipsqueak"));
         command.args(args);
         Self::spawn(command)
     }
@@ -727,7 +727,7 @@ async fn public_read_discards_injected_cache_before_first_snapshot() {
         let mut bytes = Vec::new();
         let (_, mut changes) = injected.changes();
         // Ready stop wins at the initial snapshot gate before any network demand.
-        applecider_timeline::run(config, injected, &mut bytes, async {
+        pipsqueak::run(config, injected, &mut bytes, async {
             use futures::FutureExt;
             let retired = matches!(changes.next().now_or_never(), Some(None));
             assert_eq!(retired, expected == json!([]), "injected store lifetime");
@@ -755,13 +755,14 @@ async fn public_read_discards_injected_cache_before_first_snapshot() {
 #[test]
 fn public_read_help_names_grants_and_stop_controls() {
     for flag in ["--help", "-h"] {
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_pipsqueak"))
             .arg(flag)
             .output()
             .unwrap();
         assert!(output.status.success());
         assert!(output.stderr.is_empty());
         let help = String::from_utf8(output.stdout).unwrap();
+        assert!(help.starts_with("pipsqueak --author "));
         for text in [
             "--public-read wss://",
             "--relay ws://",
@@ -785,7 +786,7 @@ async fn invalid_cache_never_contacts_relay() {
         format!("{NOTE}\n"),
     ] {
         let cache = Cache::new(&body);
-        let output = Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+        let output = Command::new(env!("CARGO_BIN_EXE_pipsqueak"))
             .args(args(&cache, std::slice::from_ref(&url), 100))
             .output()
             .await
@@ -1693,7 +1694,7 @@ async fn history_store_refusal_keeps_bounds_and_reports_drop() {
     let cache = Cache::new("");
     let config = Config::parse(history_args(&cache, &[url], &author, 4, 1000)).unwrap();
     let mut output = Vec::new();
-    applecider_timeline::run(config, store, &mut output, async {
+    pipsqueak::run(config, store, &mut output, async {
         timeout(Duration::from_secs(2), stopped).await??;
         Ok(())
     })
@@ -2227,7 +2228,7 @@ async fn close_secondary_before_admission_is_local_and_idempotent() {
     let mut output = Vec::new();
     timeout(
         Duration::from_secs(3),
-        applecider_timeline::run_with_commands(
+        pipsqueak::run_with_commands(
             config,
             store,
             &mut output,
@@ -2307,7 +2308,7 @@ async fn sender_drop_and_absent_secondary_do_not_ack_or_stop() {
         let mut output = Vec::new();
         timeout(
             Duration::from_secs(3),
-            applecider_timeline::run_with_commands(
+            pipsqueak::run_with_commands(
                 config,
                 store,
                 &mut output,
@@ -2355,7 +2356,7 @@ async fn regular_stdin_repeated_close_yields_to_stop_and_eof() {
         input.extend(["--secondary-author".into(), secondary]);
         let output = timeout(
             Duration::from_secs(3),
-            Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+            Command::new(env!("CARGO_BIN_EXE_pipsqueak"))
                 .args(input)
                 .stdin(std::fs::File::open(&commands.0).unwrap())
                 .kill_on_drop(true)
@@ -2439,7 +2440,7 @@ async fn blocked_stdout_case(checkpoint: bool) {
         if checkpoint {
             options.extend(["--checkpoint-out".into(), path.to_str().unwrap().into()]);
         }
-        let mut child = Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pipsqueak"))
             .args(options)
             .stdin(Stdio::piped())
             .stdout(Stdio::from(write))
@@ -2523,7 +2524,7 @@ async fn blocked_stdout_case(checkpoint: bool) {
             .unwrap();
         assert_eq!(
             stderr,
-            "applecider-timeline: stdout: shutdown drain timed out after 100 ms; required output incomplete\n"
+            "pipsqueak: stdout: shutdown drain timed out after 100 ms; required output incomplete\n"
         );
         timeout(Duration::from_secs(1), async {
             while let Some(message) = ws.next().await {
@@ -2572,7 +2573,7 @@ async fn cli_broken_stdout_reports_failure_without_network_contact() {
     drop(read);
     let output = timeout(
         Duration::from_secs(1),
-        Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+        Command::new(env!("CARGO_BIN_EXE_pipsqueak"))
             .args(args(&cache, &[url], 30000))
             .stdin(Stdio::piped())
             .stdout(Stdio::from(write))
@@ -2714,7 +2715,7 @@ async fn pipe_pressure_case(recovery: bool) {
     input.extend(["--secondary-author".into(), secondary.clone()]);
     let (reader, writer) = std::io::pipe().unwrap();
     let mut filler = writer.try_clone().unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pipsqueak"))
         .args(input)
         .stdin(Stdio::piped())
         .stdout(Stdio::from(writer))
@@ -2860,7 +2861,7 @@ async fn regular_stdout_preserves_shared_offset_and_append_flags() {
         file.seek(std::io::SeekFrom::End(0)).unwrap();
         let before = rustix::fs::fcntl_getfl(&file).unwrap();
         let stop = Cache::new("stop\n");
-        let output = Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+        let output = Command::new(env!("CARGO_BIN_EXE_pipsqueak"))
             .args(args(&cache, &[url], 30000))
             .stdin(Stdio::from(std::fs::File::open(&stop.0).unwrap()))
             .stdout(Stdio::from(file.try_clone().unwrap()))
@@ -2987,7 +2988,7 @@ async fn history_continuation_reconstructs_synchronous_sixteen_gap_summary() {
         };
         timeout(
             Duration::from_secs(6),
-            applecider_timeline::run(config, store, &mut control, async {
+            pipsqueak::run(config, store, &mut control, async {
                 rx.await?;
                 Ok(())
             }),
@@ -3057,7 +3058,7 @@ async fn tui_rejects_invalid_cache_before_terminal_setup_and_network() {
     let cache = Cache::new(&NOTE.replace("mining", "tampered"));
     let mut input = args(&cache, &[url], 100);
     input.push("--tui".into());
-    let output = Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+    let output = Command::new(env!("CARGO_BIN_EXE_pipsqueak"))
         .args(input)
         .output()
         .await
@@ -3123,7 +3124,7 @@ async fn tui_stderr_preserves_append_and_shared_regular_file_offset() {
             .unwrap();
         file.seek(std::io::SeekFrom::End(0)).unwrap();
         let previous = file.stream_position().unwrap();
-        let status = Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+        let status = Command::new(env!("CARGO_BIN_EXE_pipsqueak"))
             .args(["--tui", "--unknown\x1b]52;attack\x07", "bad"])
             .stderr(Stdio::from(file.try_clone().unwrap()))
             .stdout(Stdio::null())
@@ -3146,7 +3147,7 @@ async fn tui_stderr_preserves_append_and_shared_regular_file_offset() {
             "stderr overwrote earlier file bytes"
         );
         assert!(body.ends_with("after diagnostic\n"));
-        assert_eq!(body.matches("applecider-timeline:").count(), 1);
+        assert_eq!(body.matches("pipsqueak:").count(), 1);
         assert!(body.contains("\\u{1b}]52;attack\\u{7}"));
         assert!(!body.contains('\x1b'));
         assert!(!body.contains('\x07'));
@@ -3170,7 +3171,7 @@ async fn tui_stderr_full_pipe_does_not_block_or_change_shared_flags() {
     rustix::fs::fcntl_setfl(&file, flags).unwrap();
     let status = timeout(
         Duration::from_secs(1),
-        Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+        Command::new(env!("CARGO_BIN_EXE_pipsqueak"))
             .args(["--tui", "--unknown", "bad"])
             .kill_on_drop(true)
             .stderr(Stdio::from(file.try_clone().unwrap()))
@@ -3232,7 +3233,7 @@ async fn tui_owned_pty_restores_once_on_quit_and_signals() {
         let cache = Cache::new(NOTE);
         let mut input = args(&cache, &[url], 1000);
         input.push("--tui".into());
-        let mut child = Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pipsqueak"))
             .args(input)
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
@@ -3385,7 +3386,7 @@ async fn tui_signal_during_stalled_startup_exits_and_restores_termios() {
         let cache = Cache::new(NOTE);
         let mut input = args(&cache, &[url], 1000);
         input.push("--tui".into());
-        let mut child = Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pipsqueak"))
             .args(input)
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
@@ -3538,7 +3539,7 @@ async fn checkpoint_invalid_input_refuses_before_contact_and_save_failure_has_no
     options[1] = saved.to_str().unwrap().into();
     let output = timeout(
         Duration::from_secs(3),
-        Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+        Command::new(env!("CARGO_BIN_EXE_pipsqueak"))
             .args(&options)
             .output(),
     )
@@ -3557,7 +3558,7 @@ async fn checkpoint_invalid_input_refuses_before_contact_and_save_failure_has_no
     options.extend(["--checkpoint-out".into(), saved.to_str().unwrap().into()]);
     let output = timeout(
         Duration::from_secs(3),
-        Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+        Command::new(env!("CARGO_BIN_EXE_pipsqueak"))
             .args(&options)
             .output(),
     )
@@ -3708,7 +3709,7 @@ async fn checkpoint_stop_before_admission_saves_without_contact() {
     let config = Config::parse(options).unwrap();
     let store = load_cache(&config).unwrap();
     let mut output = Vec::new();
-    applecider_timeline::run(config, store, &mut output, async { Ok(()) })
+    pipsqueak::run(config, store, &mut output, async { Ok(()) })
         .await
         .unwrap();
     let records: Vec<Value> = output
@@ -3751,7 +3752,7 @@ async fn checkpoint_output_preflight_refuses_existing_nonprivate_and_directory_s
         options.extend(["--checkpoint-out".into(), path]);
         let output = timeout(
             Duration::from_secs(3),
-            Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+            Command::new(env!("CARGO_BIN_EXE_pipsqueak"))
                 .args(options)
                 .kill_on_drop(true)
                 .output(),
@@ -3783,7 +3784,7 @@ async fn checkpoint_save_rechecks_parent_after_startup_preflight() {
     let store = load_cache(&config).unwrap();
     std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut output = Vec::new();
-    let error = applecider_timeline::run(config, store, &mut output, async { Ok(()) })
+    let error = pipsqueak::run(config, store, &mut output, async { Ok(()) })
         .await
         .unwrap_err();
     assert!(error.to_string().contains("trusted private parent"));
@@ -3829,17 +3830,11 @@ async fn synchronous_public_apis_keep_fifty_ids_with_tui_config_and_ready_stop()
         let mut output = Vec::new();
         if commands {
             let (_tx, rx) = tokio::sync::oneshot::channel();
-            applecider_timeline::run_with_commands(
-                config,
-                store,
-                &mut output,
-                async { Ok(()) },
-                rx,
-            )
-            .await
-            .unwrap();
+            pipsqueak::run_with_commands(config, store, &mut output, async { Ok(()) }, rx)
+                .await
+                .unwrap();
         } else {
-            applecider_timeline::run(config, store, &mut output, async { Ok(()) })
+            pipsqueak::run(config, store, &mut output, async { Ok(()) })
                 .await
                 .unwrap();
         }
@@ -4003,9 +3998,9 @@ async fn synchronous_public_apis_follow_configured_secondary_despite_tui_config(
         let run = async {
             if commands {
                 let (_tx, rx) = tokio::sync::oneshot::channel();
-                applecider_timeline::run_with_commands(config, store, &mut writer, stop, rx).await
+                pipsqueak::run_with_commands(config, store, &mut writer, stop, rx).await
             } else {
-                applecider_timeline::run(config, store, &mut writer, stop).await
+                pipsqueak::run(config, store, &mut writer, stop).await
             }
         };
         let result = timeout(Duration::from_secs(5), run).await;
@@ -4177,7 +4172,7 @@ impl GapRestart {
     async fn refused(&self, options: &[String]) -> String {
         let output = timeout(
             Duration::from_secs(3),
-            Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+            Command::new(env!("CARGO_BIN_EXE_pipsqueak"))
                 .args(options)
                 .kill_on_drop(true)
                 .output(),
@@ -4377,7 +4372,7 @@ async fn checkpoint_history_gaps_save_conflict_preserves_prior_generation() {
     fs::write(conflict.join("index.json"), b"keep").unwrap();
     let mut out = Vec::new();
     assert!(
-        applecider_timeline::run(config, store, &mut out, async { Ok(()) })
+        pipsqueak::run(config, store, &mut out, async { Ok(()) })
             .await
             .is_err()
     );
@@ -4393,7 +4388,7 @@ async fn checkpoint_history_gaps_save_conflict_preserves_prior_generation() {
     let store = load_cache(&config).unwrap();
     fs::write(dir.join("next.tmp"), b"occupied").unwrap();
     let mut out = Vec::new();
-    let error = applecider_timeline::run(config, store, &mut out, async { Ok(()) })
+    let error = pipsqueak::run(config, store, &mut out, async { Ok(()) })
         .await
         .unwrap_err();
     assert!(
@@ -4536,7 +4531,7 @@ async fn checkpoint_history_gaps_survive_eviction_of_every_tied_note() {
                 .all(|k| rows.iter().any(|r| r["type"] == *k && r["end"] == "eose"))
     };
     let peer = serve(true);
-    applecider_timeline::run(config, store, &mut writer, async {
+    pipsqueak::run(config, store, &mut writer, async {
         let mut rows = Vec::new();
         let mut evicted = false;
         while !evicted || !ready(&rows) {
@@ -4610,7 +4605,7 @@ async fn checkpoint_history_gaps_ready_stop_reports_before_stopped_without_conta
     let config = Config::parse(case.restore.clone()).unwrap();
     let store = load_cache(&config).unwrap();
     let mut output = Vec::new();
-    applecider_timeline::run(config, store, &mut output, async { Ok(()) })
+    pipsqueak::run(config, store, &mut output, async { Ok(()) })
         .await
         .unwrap();
     case.no_contact();
@@ -4707,7 +4702,7 @@ async fn checkpoint_history_gaps_retry_only_the_granted_second() {
     let config = Config::parse(args.clone()).unwrap();
     let store = load_cache(&config).unwrap();
     let mut out = Vec::new();
-    applecider_timeline::run(config, store, &mut out, async { Ok(()) })
+    pipsqueak::run(config, store, &mut out, async { Ok(()) })
         .await
         .unwrap();
     unused();
@@ -5392,7 +5387,7 @@ async fn follows_preview_full_and_closed_stdout_retire_the_finite_reader() {
         }
         assert!(filled >= 4096);
         fcntl_setfl(&filler, flags).unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pipsqueak"))
             .args([
                 "--follows-preview",
                 AUTHOR,
@@ -5534,7 +5529,7 @@ async fn follows_preview_refuses_other_modes_before_contact_or_files() {
         args.extend(extra);
         let output = timeout(
             Duration::from_secs(3),
-            Command::new(env!("CARGO_BIN_EXE_applecider-timeline"))
+            Command::new(env!("CARGO_BIN_EXE_pipsqueak"))
                 .args(&args)
                 .stdin(Stdio::null())
                 .kill_on_drop(true)
@@ -6380,13 +6375,13 @@ async fn finite_home_note_deadline_and_caller_cancel_retire_pending_demand() {
                 note_ready.await?;
                 Ok(())
             } else {
-                std::future::pending::<applecider_timeline::Result<()>>().await
+                std::future::pending::<pipsqueak::Result<()>>().await
             }
         };
         let mut bytes = Vec::new();
         let outcome = timeout(
             Duration::from_secs(3),
-            applecider_timeline::run(
+            pipsqueak::run(
                 config,
                 applecider::store::EventStore::new(),
                 &mut bytes,

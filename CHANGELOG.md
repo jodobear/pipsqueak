@@ -22,9 +22,15 @@
 
 ## [0.1.0]
 
-Keep existing headless commands and JSONL consumers. Add `--tui` for the
-interactive reader. Use either a signed JSONL cache or a version 1 event
-store checkpoint. Restoring local data grants no relay access.
+Use `pipsqueak` in place of `applecider-timeline` for the command and Cargo
+package. Change Rust imports from `applecider_timeline` to `pipsqueak`.
+Diagnostics now start with `pipsqueak:`. Flags, JSONL records and checkpoint
+formats stay unchanged.
+Terminal headings now start with `Pipsqueak /`. The repository moves to
+`https://github.com/jodobear/pipsqueak`. Update Git remotes and Cargo URLs.
+
+Add `--tui` for the interactive reader. Use either a signed JSONL cache or a
+version 1 event store checkpoint. Restoring local data grants no relay access.
 
 - In either feed, press `[` for older retained notes or `]` for newer ones.
   Pages contain up to 50 notes. Press `g` to return to the newest primary page.
@@ -44,7 +50,7 @@ store checkpoint. Restoring local data grants no relay access.
   Press `c`, enter one line of up to 256 UTF-8 bytes, then press Enter to review.
   After the full review appears, press Ctrl-Y separately. Use a fresh filename
   in a trusted private directory on a filesystem that supports hard links.
-  Timeline never signs or publishes.
+  Pipsqueak never signs or publishes.
 
 Build with Rust 1.100.1 on Linux x86-64 GNU. This version targets
 `x86_64-unknown-linux-gnu` and uses the exact Applecider revision in Cargo.lock.

@@ -1,7 +1,7 @@
 # Finite follow-list preview
 
 ```sh
-applecider-timeline --follows-preview "$OWNER" \
+pipsqueak --follows-preview "$OWNER" \
   --public-read "$RELAY_WSS" --timeout-ms 3000
 ```
 

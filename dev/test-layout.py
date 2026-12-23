@@ -9,7 +9,7 @@ class LayoutTests(unittest.TestCase):
     def screen(self, cols=120, height=28):
         screen = Screen(height, cols)
         rows = {
-            0: 'Applecider / verified feed',
+            0: 'Pipsqueak / verified feed',
             1: '1 notes  ·  0 new  ·  1/1 · selected aaaaaaaaaaaa',
             2: '> by bbbbbbbbbbbb  ·  unix 1700003200',
             3: '  Signed fixture',
@@ -54,7 +54,7 @@ class LayoutTests(unittest.TestCase):
 
     def narrow(self):
         screen = Screen(8, 13)
-        rows = ['Applecider /', '1 notes  ·', '> by bbbbbbb', '  I1_THREAD_',
+        rows = ['Pipsqueak /', '1 notes  ·', '> by bbbbbbb', '  I1_THREAD_',
                 '  ROOT selec', '! unresolved', 'Retry limit', 'q quit · j/k']
         for row, text in enumerate(rows):
             for column, char in enumerate(text):

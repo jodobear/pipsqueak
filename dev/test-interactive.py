@@ -14,7 +14,7 @@ class InteractiveChecks(unittest.TestCase):
 
         def case(count=1, content=event['content'], complete=True):
             screen = Screen(28, 120)
-            screen.feed(('\x1b[H\x1b[2JApplecider / verified feed\x1b[2;1H50 notes · ' +
+            screen.feed(('\x1b[H\x1b[2JPipsqueak / verified feed\x1b[2;1H50 notes · ' +
                          str(count) + ' new · selected abc\x1b[4;1H' + content +
                          '\x1b[28;1H' + (footer if complete else footer[:-1])).encode())
             return SimpleNamespace(tty=SimpleNamespace(screen=screen))

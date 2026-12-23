@@ -1,10 +1,10 @@
-# Timeline product direction
+# Pipsqueak product direction
 
 ## Vision
 
-Timeline is a useful Nostr client with a reusable Rust application core. TUI is its first interface. Android and web are intended consumers; other interfaces can follow demonstrated demand.
+Pipsqueak is a useful Nostr client with a reusable Rust application core. TUI is its first interface. Android and web are intended consumers; other interfaces can follow demonstrated demand.
 
-Timeline is also an early Applecider library/SDK consumer. Real reading workflows expose missing SDK behavior. Working client paths supply small, independently runnable SDK examples.
+Pipsqueak is also an early Applecider library/SDK consumer. Real reading workflows expose missing SDK behavior. Working client paths supply small, independently runnable SDK examples.
 
 ## Mission
 
@@ -35,9 +35,9 @@ Account/signing integration, DM privacy, media sources, moderation, search and n
 
 ## Product ownership
 
-Applecider owns reusable protocol rules and SDK coordination. Timeline owns client policy, app workflows and presentation choices. Move repeated coordination upstream when another caller needs it; avoid duplicating SDK behavior inside Timeline.
+Applecider owns reusable protocol rules and SDK coordination. Pipsqueak owns client policy, app workflows and presentation choices. Move repeated coordination upstream when another caller needs it; avoid duplicating SDK behavior inside Pipsqueak.
 
-Kili owns general Nostr command tooling. Timeline retains headless operation for client workflows, automation, diagnostics and acceptance. This creates no command-parity commitment.
+Kili owns general Nostr command tooling. Pipsqueak retains headless operation for client workflows, automation, diagnostics and acceptance. This creates no command-parity commitment.
 
 One product can have separate platform shells. Shared code does not require identical layouts or one repository forever. Keep current repo while it supports development; split delivery projects when ownership or release needs justify it.
 
@@ -54,7 +54,7 @@ Measure responsiveness, memory, network work and battery where relevant on each 
 
 ## Delivery policy
 
-SDK examples must run independently of Timeline's private modules, use public SDK interfaces, declare input and network scope, expose partial/failure outcomes and stop their owned work. Extract one focused workflow per example. Keep synthetic fixtures separate from real user data. Compile examples against the documented SDK revision and replay them after relevant SDK changes.
+SDK examples must run independently of Pipsqueak's private modules, use public SDK interfaces, declare input and network scope, expose partial/failure outcomes and stop their owned work. Extract one focused workflow per example. Keep synthetic fixtures separate from real user data. Compile examples against the documented SDK revision and replay them after relevant SDK changes.
 
 Deliver one useful workflow at a time. Preserve independent behavior acceptance through extraction. Add abstraction only where concrete callers or platform dependencies require it. Generic plugins, universal UI frameworks and simultaneous platform launches are outside current scope.
 

@@ -256,7 +256,7 @@ class PreparationTests(unittest.TestCase):
         shutil.copyfile(spec.origin, copied / 'release.py')
         shutil.copyfile(Path(spec.origin).with_name('test-release.py'), copied / 'test-release.py')
         (copied.parent / 'Cargo.toml').write_text(
-            '[package]\nname="applecider-timeline"\nversion="0.1.0"\n')
+            '[package]\nname="pipsqueak"\nversion="0.1.0"\n')
         result = subprocess.run(
             [sys.executable, '-B', str(copied / 'test-release.py'),
              'PreparationTests.test_successful_preparation_artifacts_and_checksums'],
@@ -264,7 +264,7 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn('Ran 1 test', result.stdout)
         identities = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
-        self.assertEqual([item['package'] for item in identities], ['applecider-timeline'])
+        self.assertEqual([item['package'] for item in identities], ['pipsqueak'])
 
     def test_preflight_validates_without_compiler_or_output(self):
         manifest, notes = release.validate('0.1.0')

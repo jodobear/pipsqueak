@@ -4,7 +4,7 @@ Unix loopback callers may restore a local SDK checkpoint instead of importing ki
 JSONL cache. Default cache behavior remains unchanged. Choose exactly one input:
 
 ```sh
-applecider-timeline --checkpoint-in state-1 --checkpoint-out state-2 \
+pipsqueak --checkpoint-in state-1 --checkpoint-out state-2 \
   --author AUTHOR_HEX --relay ws://127.0.0.1:8080 --timeout-ms 2000
 ```
 
@@ -29,7 +29,7 @@ retention cutoffs before contacting relays. More than 65,536 retained rows is
 rejected. Caller capacity is always reset to 65,536, independent of the stored
 capacity. The SDK retains its bounded cutoff policy: an import containing more
 than 65,536 remembered cutoffs expires the oldest excess ranks. No claim of
-unbounded historical rank preservation. Normal Timeline generations already use
+unbounded historical rank preservation. Normal Pipsqueak generations already use
 this capacity. Invalid or oversized
 input fails before contact. Only current command-line authors, relays and
 options authorize demand. Restored sources and signed hints never add routes.
@@ -69,12 +69,12 @@ the original page size. Run these commands from a private directory and stop
 each session after its history summary.
 
 ```sh
-applecider-timeline --cache notes.jsonl --checkpoint-out state-1 \
+pipsqueak --cache notes.jsonl --checkpoint-out state-1 \
   --history-gaps-out gaps-1 --author "$AUTHOR_HEX" --relay ws://127.0.0.1:8080 \
   --timeout-ms 2000 --history-since 99 --history-until 101 --history-page-size 4 \
   --history-requests 6 --history-deadline-ms 4000
 
-applecider-timeline --checkpoint-in state-1 --history-gaps-in gaps-1 \
+pipsqueak --checkpoint-in state-1 --history-gaps-in gaps-1 \
   --author "$AUTHOR_HEX" --relay ws://127.0.0.1:8080 --timeout-ms 2000 \
   --history-since 99 --history-until 101 --history-page-size 4
 ```
@@ -96,7 +96,7 @@ Keep each pair immutable. The private directory contains up to 1,000 SDK
 The index binds the canonical primary, exact query and sorted seconds to the
 checkpoint filename, device, inode and revision. Copying the checkpoint
 breaks the binding. These checks detect accidental mismatches in trusted
-local storage. They do not authenticate files. Timeline validates the pair
+local storage. They do not authenticate files. Pipsqueak validates the pair
 before showing cached data or opening relays.
 
 The blocking save worker writes gap records first, then the unchanged v1
@@ -114,7 +114,7 @@ After inspecting restored gaps, choose one reported second and a currently
 approved non-primary relay. For example, if second 100 was unresolved, run
 
 ```sh
-applecider-timeline --checkpoint-in state-1 --history-gaps-in gaps-1 \
+pipsqueak --checkpoint-in state-1 --history-gaps-in gaps-1 \
   --author "$AUTHOR_HEX" --relay ws://127.0.0.1:8080 --timeout-ms 2000 \
   --history-since 99 --history-until 101 --history-page-size 4 \
   --relay ws://127.0.0.1:8081 --repair-relay ws://127.0.0.1:8081 \

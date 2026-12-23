@@ -50,7 +50,7 @@ jobs:
         run: |
           set -euo pipefail
           app_id=$(python3 -B dev/sdk_replay.py native-id)
-          binary=$(cargo build --locked --bin applecider-timeline --message-format=json-render-diagnostics |
+          binary=$(cargo build --locked --bin pipsqueak --message-format=json-render-diagnostics |
             python3 -B dev/sdk_replay.py executable "$app_id")
           work=$(mktemp -d "$RUNNER_TEMP/timeline-terminal.XXXXXXXX")
           trap 'rm -rf -- "$work"' EXIT

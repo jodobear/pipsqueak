@@ -36,7 +36,7 @@ def warning_ready(screen, prefix):
 
 def feed_rows(event, relay, cols, rows):
     return [
-        'Applecider / verified feed',
+        'Pipsqueak / verified feed',
         f"1 notes  ·  0 new  ·  1/1 · selected {event['id'][:12]}",
         f"> by {event['pubkey'][:12]}  ·  unix {event['created_at']}",
         '  ' + event['content'],
@@ -57,7 +57,7 @@ def verified_feed(screen, event, relay, size=(120, 28)):
 def narrow_root(screen, event):
     require((screen.cols, screen.rows) == (13, 8), 'layout requires 13x8')
     require(event['content'] == 'I1_THREAD_ROOT selected thread', 'unexpected narrow fixture')
-    expected = ['Applecider /', '1 notes  ·', f"> by {event['pubkey'][:7]}",
+    expected = ['Pipsqueak /', '1 notes  ·', f"> by {event['pubkey'][:7]}",
                 '  I1_THREAD_', '  ROOT selec', '! unresolved', 'Retry limit',
                 FEED_HELP[13]]
     require([screen.row_text(row).rstrip() for row in screen.grid] == expected,

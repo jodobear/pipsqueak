@@ -1,4 +1,4 @@
-# Working on applecider-timeline
+# Working on Pipsqueak
 
 Use shared [contribution, API and review rules](https://github.com/jodobear/rustic-applesauce/blob/master/CONTRIBUTING.md#review), [checks](https://github.com/jodobear/rustic-applesauce/blob/master/CONTRIBUTING.md#checks) and [incremental delivery](https://github.com/jodobear/rustic-applesauce/blob/master/docs/PRODUCT.md#incremental-delivery). Keep local caller priorities below.
 
@@ -8,7 +8,7 @@ Apply shared [parallel-work safety](https://github.com/jodobear/rustic-applesauc
 
 Before features, define permanent independent [executable acceptance](https://github.com/jodobear/rustic-applesauce/blob/master/docs/TESTING.md#executable-behavior). Use local cases below. Keep unsupported behavior visible; preserve app priorities and architecture choices within observable acceptance.
 
-## Timeline review
+## Pipsqueak review
 
 Keep the headless suite runnable before adding UI. Exercise cache-first rendering, partial refresh, history gaps and stop under slow output. Closing a secondary view must preserve primary progress and exclude stale callbacks. Check the [output contract](docs/resilience.md) when changing records or lifecycle.
 
