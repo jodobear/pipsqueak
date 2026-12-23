@@ -46,7 +46,9 @@ async def identity(command, out, bundle, cache):
 
 
     # A configured but idle editor keeps the same feed layout.
-    draft_path = out / 'unsigned-draft.json'
+    draft_directory = out / 'draft-private'
+    draft_directory.mkdir(mode=0o700)
+    draft_path = draft_directory / 'unsigned-draft.json'
     draft_command = command + ['--draft-author', bundle['author'], '--draft-out', str(draft_path)]
     async with ThreadCase(draft_command, out / 'idle-draft', cache, bundle) as case:
         await case.ready([root['content']])
