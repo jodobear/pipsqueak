@@ -1,9 +1,36 @@
 # applecider-timeline
 
-Rust timeline client with a terminal feed, conversations and optional unsigned reply export.
-Linux native CLI; opt-in `--tui` with bounded startup history.
-SDK owns verification, storage, sorting, relay pool. Exact SDK rev pinned in
-Cargo.toml; Cargo.lock committed. No SDK internals used.
+Read one author's verified notes in a Linux terminal. Supply their canonical lowercase npub or lowercase hex
+public key and a WSS relay you authorize. No login or signing key required.
+
+```sh
+cargo run --release --locked -- --tui --author "$READ_AUTHOR" \
+  --public-read "$RELAY_WSS" --timeout-ms 10000
+```
+
+Selected relays learn your IP, author selector and queries, including opened
+threads. Press `q` outside the editor, or Ctrl-C while editing. Without `--tui`, Timeline emits
+JSONL to stdout; type `stop` or close stdin to stop. Public sessions start empty.
+See [public source restrictions](#public-reads) before choosing a relay.
+
+| Capability | Available now | Boundary | Contract |
+|---|---|---|---|
+| Public notes and conversations | Public read | One primary read key, optional explicitly configured secondary, explicit WSS sources; no public persistence or unsigned export | [Public reads](#public-reads) |
+| Retained pages, profiles and bounded history | Partial | Local pages do not establish complete history; repair needs an explicit grant | [Terminal feed](#terminal-feed), [history](#bounded-history) |
+| Trusted cache and checkpoint restart | Loopback only | Opt-in private files; saved gaps remain unresolved | [Restart](docs/restart.md) |
+| Unsigned reply review/export | Loopback only | Never signs or publishes | [Draft review](#export-an-unsigned-reply) |
+| Offline session browser and follows-based home feed | Unsupported | No offline browse or social-list mode yet | [Limits and next slice](#limits-and-next-slice) |
+
+### Next
+
+A separate follow-list preview is planned. An npub currently selects one author,
+not the people they follow. See
+[limits and next slice](#limits-and-next-slice). Default-branch support does not
+imply a published release.
+
+SDK owns verification, storage, sorting and the relay pool. Cargo.toml pins its
+revision and Cargo.lock fixes dependency resolution. No SDK internals used.
+
 
 [Product direction](docs/PRODUCT.md) defines intended workflows and platform goals.
 [Architecture](docs/ARCHITECTURE.md) describes current implementation and shared-core ownership.
