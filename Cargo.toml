@@ -6,6 +6,7 @@ rust-version = "1.100"
 
 [dependencies]
 applecider = { git = "https://github.com/jodobear/rustic-applesauce", rev = "5113dc914dfa5c5e1181ebd6e5bb910323332387" }
+nostr = { version = "=0.45.11", default-features = false, features = ["std"] }
 futures = "0.3"
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "io-util", "signal"] }

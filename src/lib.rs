@@ -184,13 +184,12 @@ impl Config {
                 _ => return Err(format!("unknown or repeated option: {flag}").into()),
             }
         }
-        let author: String = author.ok_or("--author required")?;
-        validate_author(&author)?;
-        if let Some(other) = &secondary {
-            validate_author(other)?;
-            if other == &author {
-                return Err("secondary author must differ from primary".into());
-            }
+        let author = read_author(&author.ok_or("--author required")?)?;
+        let secondary = secondary.as_deref().map(read_author).transpose()?;
+        if let Some(other) = &secondary
+            && other == &author
+        {
+            return Err("secondary author must differ from primary".into());
         }
         let mode = mode.ok_or("at least one --relay or --public-read required")?;
         if gaps_in.is_some() && (checkpoint_in.is_none() || manual_history) {
@@ -279,6 +278,22 @@ impl Config {
             ..Default::default()
         }
     }
+}
+
+fn read_author(value: &str) -> Result<String> {
+    use nostr::{
+        key::PublicKey,
+        nips::nip19::{FromBech32, ToBech32},
+    };
+    if value.starts_with("npub1") && value.len() == 63 {
+        let key = PublicKey::from_bech32(value).map_err(|_| "invalid npub public key")?;
+        if key.to_bech32().map_err(|_| "invalid npub public key")? != value {
+            return Err("noncanonical npub public key".into());
+        }
+        return Ok(key.to_hex());
+    }
+    validate_author(value)?;
+    Ok(value.to_owned())
 }
 
 fn validate_author(author: &str) -> Result<()> {

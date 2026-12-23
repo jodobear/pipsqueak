@@ -4698,3 +4698,123 @@ async fn checkpoint_history_gaps_retry_only_the_granted_second() {
         }
     }
 }
+
+#[test]
+fn npub_read_selectors_normalize_without_changing_draft_grammar() {
+    use nostr::{key::PublicKey, nips::nip19::ToBech32};
+    let encoded = PublicKey::from_hex(AUTHOR).unwrap().to_bech32().unwrap();
+    assert_eq!(
+        encoded,
+        "npub15jpcpax0esdd2duzjn72cdjrjac0njrcmkyql755hd6w549x7fpsl7wxdd"
+    );
+    let hex = public_args();
+    let mut bech = hex.clone();
+    bech[1] = encoded.clone();
+    assert_eq!(
+        format!("{:?}", Config::parse(hex.clone()).unwrap()),
+        format!("{:?}", Config::parse(bech.clone()).unwrap())
+    );
+    for (a, b) in [(AUTHOR, encoded.as_str()), (encoded.as_str(), AUTHOR)] {
+        let mut input = hex.clone();
+        input[1] = a.into();
+        input.extend(["--secondary-author".into(), b.into()]);
+        assert!(
+            Config::parse(input)
+                .unwrap_err()
+                .to_string()
+                .contains("must differ")
+        );
+    }
+    for bad in [
+        encoded.to_uppercase(),
+        encoded.replace("npub", "nsec"),
+        encoded.replace("npub", "note"),
+        format!("{}q", &encoded[..62]),
+        encoded[..62].into(),
+        format!("{encoded}q"),
+    ] {
+        let mut input = hex.clone();
+        input[1] = bad.clone();
+        let error = Config::parse(input).unwrap_err().to_string();
+        assert!(!error.contains(&bad));
+    }
+    let other = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    let other_npub = PublicKey::from_hex(other).unwrap().to_bech32().unwrap();
+    let mut secondary_hex = hex.clone();
+    secondary_hex.extend(["--secondary-author".into(), other.into()]);
+    let mut secondary_npub = bech.clone();
+    secondary_npub.extend(["--secondary-author".into(), other_npub]);
+    assert_eq!(
+        format!("{:?}", Config::parse(secondary_hex).unwrap()),
+        format!("{:?}", Config::parse(secondary_npub).unwrap())
+    );
+    for extra in [
+        vec!["--author", AUTHOR],
+        vec!["--relay", "ws://127.0.0.1:1"],
+    ] {
+        let mut repeated = bech.clone();
+        repeated.extend(extra.into_iter().map(str::to_owned));
+        assert!(Config::parse(repeated).is_err());
+    }
+    let cache = Cache::new("");
+    let history_hex = history_args(&cache, &["ws://127.0.0.1:1".into()], AUTHOR, 3, 1000);
+    let mut history_npub = history_hex.clone();
+    history_npub[3] = encoded.clone();
+    assert_eq!(
+        format!("{:?}", Config::parse(history_hex).unwrap()),
+        format!("{:?}", Config::parse(history_npub).unwrap())
+    );
+    let mut draft = args(&cache, &["ws://127.0.0.1:1".into()], 100);
+    draft.extend([
+        "--tui".into(),
+        "--draft-author".into(),
+        encoded,
+        "--draft-out".into(),
+        cache.0.with_extension("draft").to_str().unwrap().into(),
+    ]);
+    assert!(
+        Config::parse(draft)
+            .unwrap_err()
+            .to_string()
+            .contains("lowercase hex")
+    );
+}
+
+#[tokio::test]
+async fn npub_primary_preserves_two_peer_wire_filters_and_cached_ids() {
+    use nostr::{key::PublicKey, nips::nip19::ToBech32};
+    let encoded = PublicKey::from_hex(AUTHOR).unwrap().to_bech32().unwrap();
+    for selector in [AUTHOR.to_owned(), encoded] {
+        let cache = Cache::new(NOTE);
+        let (first, a) = listener().await;
+        let (second, b) = listener().await;
+        let tasks = [
+            tokio::spawn(relay(first, "eose", true)),
+            tokio::spawn(relay(second, "eose", true)),
+        ];
+        let mut input = args(&cache, &[a, b], 1000);
+        input[3] = selector;
+        let mut app = App::start(&input);
+        let cached = app.next().await;
+        assert_eq!(cached["type"], "snapshot");
+        assert_eq!(cached["phase"], "cache");
+        assert_eq!(cached["ids"], json!([ID]));
+        let mut ended = 0;
+        while ended < 4 {
+            let row = app.next().await;
+            if (row["type"] == "live" || row["type"] == "profile") && row["end"] == "eose" {
+                ended += 1;
+            }
+            if row["type"] == "snapshot" {
+                assert_eq!(row["ids"], json!([ID]));
+            }
+        }
+        app.finish(true).await;
+        for task in tasks {
+            timeout(Duration::from_secs(3), task)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+}
