@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from sdk_replay import executable, native_package, resolve
+from sdk_replay import executable, native_package, resolve, verify_thread_results
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,6 +22,33 @@ def package(path, name, version="0.1.0"):
         f'[package]\nname = "{name}"\nversion = "{version}"\nedition = "2024"\n'
     )
     (path / "src/lib.rs").touch()
+
+
+class ThreadResults(unittest.TestCase):
+    NAMES = (
+        "escape_retires_actually_pending_thread_demand_and_late_valid_input",
+        "queued_sdk_closed_diagnostic_is_inert_after_escape",
+        "escape_then_latest_in_same_read_preserves_feed_selection",
+    )
+
+    def log(self):
+        return ("Running unittests src/lib.rs (target/lib)\n\nrunning 3 tests\n"
+                + "".join(f"test tui::thread_tests::{name} ... ok\n" for name in self.NAMES)
+                + "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n")
+
+    def test_complete_names_once(self):
+        self.assertEqual(verify_thread_results(self.log()), sorted("tui::thread_tests::" + n for n in self.NAMES))
+
+    def test_missing_duplicate_ignored_renamed_and_truncated_refuse(self):
+        text = self.log()
+        row = f"test tui::thread_tests::{self.NAMES[0]} ... ok\n"
+        for bad in (text.replace(row, ""), text.replace(row, row * 2),
+                    text.replace(row, row.replace("ok", "ignored")),
+                    text.replace(self.NAMES[0], "renamed"), text.split("test result:")[0],
+                    text.replace("src/lib.rs", "src/main.rs"), text + text):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    verify_thread_results(bad)
 
 
 class Replay(unittest.TestCase):
