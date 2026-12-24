@@ -12,35 +12,75 @@ pub(crate) struct Pages {
     pub(crate) used: bool,
 }
 impl Pages {
-    pub(crate) fn recover_anchor(&mut self, page: &Timeline) -> bool {
-        let Some(anchor) = &self.anchor else {
-            return false;
-        };
-        if page
+    pub(crate) fn anchor_note(&self) -> Option<applecider::event::VerifiedEvent> {
+        let page = self.retained.as_ref()?;
+        let id = self.anchor.as_deref()?;
+        page.events
+            .iter()
+            .find(|event| event.as_event().id == id)
+            .cloned()
+    }
+    pub(crate) fn restore(
+        &mut self,
+        selected: &applecider::event::VerifiedEvent,
+        anchor: Option<&applecider::event::VerifiedEvent>,
+    ) -> Option<(Timeline, Option<String>, &'static str)> {
+        let page = self.retained.as_ref()?;
+        let exact = page
             .events
             .iter()
-            .any(|event| &event.as_event().id == anchor)
-        {
-            return false;
-        }
-        let old = self.retained.as_ref().and_then(|old| {
-            old.events
+            .find(|event| event.as_event().id == selected.as_event().id);
+        let chosen = exact.or_else(|| nearest(page, selected));
+        let notice = if exact.is_some() {
+            ""
+        } else if let Some(chosen) = chosen {
+            if selected
+                .as_event()
+                .created_at
+                .cmp(&chosen.as_event().created_at)
+                .then_with(|| chosen.as_event().id.cmp(&selected.as_event().id))
+                .is_gt()
+            {
+                "selection evicted · nearest older"
+            } else {
+                "selection evicted · nearest newer"
+            }
+        } else {
+            "selection evicted · no retained notes"
+        };
+        let exact_anchor = anchor.and_then(|anchor| {
+            page.events
                 .iter()
-                .find(|event| &event.as_event().id == anchor)
+                .find(|event| event.as_event().id == anchor.as_event().id)
         });
-        self.anchor = old
-            .and_then(|old| nearest(page, old))
-            .map(|event| event.as_event().id.clone());
-        self.start = self
-            .anchor
-            .as_ref()
-            .and_then(|id| {
+        let retained_anchor =
+            exact_anchor.or_else(|| anchor.and_then(|anchor| nearest(page, anchor)));
+        let notice = if notice.is_empty() && anchor.is_some() && exact_anchor.is_none() {
+            "anchor evicted · nearest retained"
+        } else {
+            notice
+        };
+        self.start = retained_anchor
+            .and_then(|anchor| {
                 page.events
                     .iter()
-                    .position(|event| &event.as_event().id == id)
+                    .position(|event| event.as_event().id == anchor.as_event().id)
             })
             .unwrap_or(0);
-        true
+        let selected_id = chosen.map(|event| event.as_event().id.clone());
+        if let Some(index) = selected_id.as_ref().and_then(|id| {
+            page.events
+                .iter()
+                .position(|event| &event.as_event().id == id)
+        }) && !(self.start..self.start.saturating_add(self.span)).contains(&index)
+        {
+            self.start = index.saturating_sub(self.span - 1);
+        }
+        self.anchor = page
+            .events
+            .get(self.start)
+            .map(|event| event.as_event().id.clone());
+        Some((self.window()?, selected_id, notice))
     }
     pub(crate) fn pin(&mut self) {
         if self.anchor.is_none() {

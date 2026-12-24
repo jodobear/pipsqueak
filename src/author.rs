@@ -1,5 +1,6 @@
 //! Explicit live-home author detours. One staged source, shared active store.
 use crate::{Filter, Live, ReadMode, Result, STORE_EVENTS, Socket};
+use applecider::relay::TypedRelaySocket;
 use applecider::{
     event::VerifiedEvent,
     relay::{
@@ -13,7 +14,7 @@ use applecider::{
 use futures::{StreamExt, stream::BoxStream};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicU8, Ordering},
 };
 use tokio::{
     sync::{mpsc::Sender, oneshot},
@@ -24,6 +25,39 @@ use tokio::{
 const IDLE_RETIRE: std::time::Duration = std::time::Duration::from_millis(100);
 const RETIRE_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
 type States = BoxStream<'static, ConnectionState>;
+const PENDING: u8 = 0;
+const ADMITTED: u8 = 1;
+const WITHDRAWN: u8 = 2;
+pub(crate) struct FeedFactory {
+    inner: ReadRelayFactory,
+    session_bound: bool,
+}
+impl FeedFactory {
+    pub(crate) fn new(inner: ReadRelayFactory, session_bound: bool) -> Self {
+        Self {
+            inner,
+            session_bound,
+        }
+    }
+}
+impl RelayFactory for FeedFactory {
+    type Socket = Socket;
+    type Error = ReadRelayError;
+    fn create(
+        &self,
+        identity: &RelayIdentity,
+        config: &PoolConfig,
+    ) -> std::result::Result<(Relay<Socket>, Driver), Self::Error> {
+        let (relay, driver) = self.inner.create(identity, config)?;
+        if !self.session_bound {
+            return Ok((relay, driver));
+        }
+        // Home has no reconnect permission. Keep all later finite requests on
+        // the originally granted session, including a terminal racing with n.
+        let socket = relay.socket().operation_socket();
+        Ok((Relay::with_config(socket, config.relay_config()), driver))
+    }
+}
 struct ObservedFactory {
     inner: ReadRelayFactory,
     states: Arc<Mutex<Option<States>>>,
@@ -85,7 +119,8 @@ pub(crate) struct Session {
     pending: Option<Request>,
     job: Option<JoinHandle<Result<Option<String>>>>,
     stop: Option<oneshot::Sender<()>>,
-    admitted: Arc<AtomicBool>,
+    admitted: Arc<AtomicU8>,
+    cleanup_error: Option<String>,
 }
 impl Session {
     pub(crate) fn command(
@@ -95,7 +130,7 @@ impl Session {
         deadline: Instant,
     ) {
         self.generation = generation;
-        self.admitted.store(false, Ordering::SeqCst);
+        self.admitted.store(WITHDRAWN, Ordering::SeqCst);
         self.admitted = Arc::default();
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
@@ -109,7 +144,7 @@ impl Session {
     }
     pub(crate) fn accepts(&self, generation: u64, note: &VerifiedEvent) -> bool {
         self.generation == generation
-            && self.admitted.load(Ordering::SeqCst)
+            && self.admitted.load(Ordering::SeqCst) == ADMITTED
             && self.key.as_deref() == Some(note.as_event().pubkey.as_str())
     }
     pub(crate) fn active(&self) -> bool {
@@ -127,17 +162,21 @@ impl Session {
             let result = job.await;
             self.job.take();
             self.stop.take();
-            self.admitted.store(false, Ordering::SeqCst);
-            let error = match result {
+            let status = match result {
                 Ok(Ok(status)) => status,
-                Ok(Err(e)) => Some(e.to_string()),
-                Err(e) => Some(e.to_string()),
+                Ok(Err(error)) => {
+                    let error = format!("Author cleanup failed: {error}");
+                    self.cleanup_error.get_or_insert(error.clone());
+                    Some(error)
+                }
+                Err(error) => {
+                    let error = format!("Author task failed: {error}");
+                    self.cleanup_error.get_or_insert(error.clone());
+                    Some(error)
+                }
             };
-            if let Some(error) = error {
-                return Some(Update::Ended(
-                    self.job_generation,
-                    format!("Author source failed: {error}"),
-                ));
+            if let Some(status) = status {
+                return Some(Update::Ended(self.job_generation, status));
             }
         } else if let Some(request) = self.pending.take() {
             self.job_generation = request.generation;
@@ -158,27 +197,41 @@ impl Session {
     }
     pub(crate) async fn finish(&mut self) -> Result<()> {
         self.pending.take();
-        self.admitted.store(false, Ordering::SeqCst);
+        self.admitted.store(WITHDRAWN, Ordering::SeqCst);
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
         if let Some(job) = self.job.take() {
-            let _ = job.await??;
+            let error = match job.await {
+                Ok(Ok(_)) => None,
+                Ok(Err(error)) => Some(error.to_string()),
+                Err(error) => Some(error.to_string()),
+            };
+            if let Some(error) = error {
+                if let Some(previous) = self.cleanup_error.take() {
+                    return Err(format!("{previous}; author cleanup: {error}").into());
+                }
+                return Err(error.into());
+            }
+        }
+        if let Some(error) = self.cleanup_error.take() {
+            return Err(error.into());
         }
         Ok(())
     }
 }
 impl Drop for Session {
     fn drop(&mut self) {
+        self.admitted.store(WITHDRAWN, Ordering::SeqCst);
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
     }
 }
-struct Admission(Arc<AtomicBool>);
+struct Admission(Arc<AtomicU8>);
 impl Drop for Admission {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        self.0.store(WITHDRAWN, Ordering::SeqCst);
     }
 }
 async fn run(
@@ -187,7 +240,7 @@ async fn run(
     client: WebSocketClient,
     request: Request,
     mut stopped: oneshot::Receiver<()>,
-    admitted: Arc<AtomicBool>,
+    admitted: Arc<AtomicU8>,
     tx: Sender<Update>,
 ) -> Result<Option<String>> {
     let _admission = Admission(admitted.clone());
@@ -254,8 +307,11 @@ async fn run(
         return Ok(Some("Author attempt expired before contact".into()));
     }
     // No await separates the last cancellation/deadline check from release.
-    admitted.store(true, Ordering::SeqCst);
-    let network = tokio::spawn(network);
+    if !commit(&admitted) {
+        drop(lease);
+        return Ok(None);
+    }
+    let network = tokio::spawn(drive_author_network(network, admitted.clone()));
     let mut local = filter;
     local.limit = None;
     let mut pages = client.observe(local, Capacity::new(STORE_EVENTS)?);
@@ -317,7 +373,7 @@ async fn run(
         Ok(())
     }
     .await;
-    admitted.store(false, Ordering::SeqCst);
+    admitted.store(WITHDRAWN, Ordering::SeqCst);
     drop(pages);
     drop(lease);
     // KeepingAlive is not an acknowledgment. Let this dedicated socket retire
@@ -325,17 +381,19 @@ async fn run(
     let retired = retire(&mut states).await;
     pool.shutdown();
     let drained = network.await;
-    let outcome = match (outcome, retired) {
-        (Err(body), Err(retirement)) => Err(format!("{body}; {retirement}").into()),
-        (Ok(()), Err(retirement)) => Err(retirement),
-        (result, Ok(())) => result,
+    let cleanup = match (retired, drained) {
+        (Ok(()), Ok(Ok(()))) => None,
+        (Err(retired), Ok(Ok(()))) => Some(retired.to_string()),
+        (Ok(()), Err(error)) => Some(error.to_string()),
+        (Ok(()), Ok(Err(error))) => Some(error.to_string()),
+        (Err(retired), Err(error)) => Some(format!("{retired}; {error}")),
+        (Err(retired), Ok(Err(error))) => Some(format!("{retired}; {error}")),
     };
-    match (outcome, drained) {
-        (Err(body), Err(cleanup)) => Err(format!("{body}; author cleanup: {cleanup}").into()),
-        (Err(body), Ok(Err(cleanup))) => Err(format!("{body}; author cleanup: {cleanup}").into()),
-        (Err(body), _) => Ok(Some(format!("Author observation failed: {body}"))),
-        (Ok(()), Err(cleanup)) => Err(cleanup.into()),
-        (Ok(()), Ok(result)) => result.map(|()| None).map_err(Into::into),
+    match (outcome, cleanup) {
+        (Err(body), Some(cleanup)) => Err(format!("{body}; author cleanup: {cleanup}").into()),
+        (Ok(()), Some(cleanup)) => Err(cleanup.into()),
+        (Err(body), None) => Ok(Some(format!("Author observation failed: {body}"))),
+        (Ok(()), None) => Ok(None),
     }
 }
 
@@ -353,7 +411,7 @@ pub(crate) fn old_admission_cannot_authorize_reopened_generation(note: VerifiedE
     let retired = session.admitted.clone();
     session.command(2, None, Instant::now());
     session.command(3, Some(note.clone()), Instant::now());
-    retired.store(true, Ordering::SeqCst);
+    retired.store(ADMITTED, Ordering::SeqCst);
     assert!(
         !session.accepts(3, &note),
         "old local grant revived after A→B→A"
@@ -399,5 +457,76 @@ pub(crate) async fn blocked_send_trial() {
     assert!(
         !pending.await,
         "blocked author output prevented cancellation"
+    );
+}
+
+fn commit(admission: &AtomicU8) -> bool {
+    admission
+        .compare_exchange(PENDING, ADMITTED, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+}
+async fn drive_author_network<E>(
+    network: impl std::future::Future<Output = std::result::Result<(), E>>,
+    admission: Arc<AtomicU8>,
+) -> std::result::Result<(), E> {
+    if admission.load(Ordering::SeqCst) != ADMITTED {
+        return Ok(());
+    }
+    network.await
+}
+#[cfg(test)]
+pub(crate) async fn cancellation_competes_with_admission() {
+    let admission = Arc::new(AtomicU8::new(PENDING));
+    admission.store(WITHDRAWN, Ordering::SeqCst);
+    assert!(
+        !commit(&admission),
+        "withdrawn stage rearmed at final admission"
+    );
+    let admission = Arc::new(AtomicU8::new(PENDING));
+    assert!(commit(&admission));
+    admission.store(WITHDRAWN, Ordering::SeqCst);
+    let polled = Arc::new(AtomicU8::new(0));
+    let witness = polled.clone();
+    drive_author_network(
+        async move {
+            witness.store(1, Ordering::SeqCst);
+            Ok::<(), std::io::Error>(())
+        },
+        admission,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        polled.load(Ordering::SeqCst),
+        0,
+        "withdrawn driver was polled"
+    );
+    let admission = Arc::new(AtomicU8::new(PENDING));
+    let raced = admission.clone();
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let ready = barrier.clone();
+    let grant = std::thread::spawn(move || {
+        ready.wait();
+        commit(&raced)
+    });
+    barrier.wait();
+    let withdrawn = admission
+        .compare_exchange(PENDING, WITHDRAWN, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok();
+    assert_ne!(
+        grant.join().unwrap(),
+        withdrawn,
+        "grant and withdrawal must have exactly one winner"
+    );
+}
+#[cfg(test)]
+pub(crate) async fn prior_cleanup_error_survives_replacement(note: VerifiedEvent) {
+    let mut session = Session::default();
+    session.cleanup_error = Some("first author cleanup failed".into());
+    session.command(3, Some(note), Instant::now());
+    session.command(4, None, Instant::now());
+    assert_eq!(
+        session.finish().await.unwrap_err().to_string(),
+        "first author cleanup failed"
     );
 }

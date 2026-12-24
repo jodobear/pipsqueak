@@ -67,6 +67,11 @@ struct HomeContext {
     deadline: Instant,
     deadline_seen: bool,
 }
+struct SelectionIntent {
+    note: VerifiedEvent,
+    anchor: Option<VerifiedEvent>,
+    row: usize,
+}
 #[derive(Default)]
 struct View {
     home: Option<HomeContext>,
@@ -78,6 +83,9 @@ struct View {
     selected_author: Option<String>,
     author_ended: bool,
     navigation_notice: String,
+    selection_intent: Option<SelectionIntent>,
+    viewport_row: Option<usize>,
+    viewport_size: (usize, usize),
     author_timeout: Duration,
     secondary_cache: Option<Timeline>,
     secondary: Option<Box<View>>,
@@ -170,6 +178,30 @@ impl View {
             return;
         };
         self.pages.pin();
+        let (columns, rows) = if self.viewport_size.1 > 0 {
+            self.viewport_size
+        } else {
+            (80, 24)
+        };
+        let body = rows.saturating_sub(5);
+        let slots = if columns >= 120 && rows >= 12 {
+            ((body + 3) / 5).max(1)
+        } else {
+            (body / 3).max(1)
+        };
+        let step = if columns >= 120 && rows >= 12 { 5 } else { 3 };
+        let slot = self
+            .viewport_row
+            .map(|row| (row + step / 2) / step)
+            .unwrap_or(slots - 1)
+            .min(slots - 1)
+            .min(self.index());
+        self.selection_intent = Some(SelectionIntent {
+            note: note.clone(),
+            anchor: self.pages.anchor_note(),
+            row: slot * step,
+        });
+        self.viewport_row = Some(slot * step);
         self.secondary_generation += 1;
         self.selected_author = Some(note.as_event().pubkey.clone());
         self.author_ended = false;
@@ -440,6 +472,9 @@ impl View {
                 .min(page.events.len().saturating_sub(1));
             let selected = page.events.get(i).map(|e| e.as_event().id.clone());
             if selected != self.selected {
+                self.selection_intent = None;
+                self.viewport_row = None;
+                self.navigation_notice.clear();
                 self.note_offset = 0;
                 self.pending_scroll.clear();
             }
@@ -455,42 +490,40 @@ impl View {
     }
 
     fn retained_timeline(&mut self, page: &Timeline) {
-        if self.selected_author.is_some() {
-            let selected_lost = self
-                .selected
-                .as_ref()
-                .is_some_and(|id| !page.events.iter().any(|event| &event.as_event().id == id));
-            if selected_lost {
-                let old = self.page.as_ref().and_then(|page| {
-                    page.events
-                        .iter()
-                        .find(|event| Some(&event.as_event().id) == self.selected.as_ref())
-                });
-                self.selected = old
-                    .and_then(|old| crate::pages::nearest(page, old))
-                    .map(|event| event.as_event().id.clone());
-                self.note_offset = 0;
-                self.pending_scroll.clear();
-                self.note_layout.get_mut().take();
-            }
-            let anchor_lost = self.pages.recover_anchor(page);
-            if selected_lost || anchor_lost {
-                self.navigation_notice =
-                    "selection or anchor evicted · nearest retained neighbor".into();
-            }
-        }
-        let (window, added) = self.pages.update(page, self.selected.as_deref());
+        let desired = self
+            .selection_intent
+            .as_ref()
+            .map(|intent| intent.note.as_event().id.as_str())
+            .or(self.selected.as_deref());
+        let (window, added) = self.pages.update(page, desired);
         self.updates = self.updates.saturating_add(added);
-        self.set_page(&window, false);
+        let restored = self
+            .selection_intent
+            .as_ref()
+            .and_then(|intent| self.pages.restore(&intent.note, intent.anchor.as_ref()));
+        if let Some((window, selected, notice)) = restored {
+            self.selected = selected;
+            self.navigation_notice = notice.into();
+            self.viewport_row = self.selection_intent.as_ref().map(|intent| intent.row);
+            self.set_page(&window, false);
+        } else {
+            self.set_page(&window, false);
+        }
     }
     fn page_by(&mut self, older: bool) {
         if let Some(page) = self.pages.step(older) {
+            self.selection_intent = None;
+            self.viewport_row = None;
+            self.navigation_notice.clear();
             self.selected = None;
             self.set_page(&page, false);
         }
         self.generation += 1;
     }
     fn newest_page(&mut self) {
+        self.selection_intent = None;
+        self.viewport_row = None;
+        self.navigation_notice.clear();
         if let Some(page) = self.pages.newest() {
             self.selected = None;
             self.set_page(&page, false);
@@ -1477,8 +1510,8 @@ fn paint(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Pai
             lines[1].1.push_str(&retained);
         }
     }
-    if !feed.navigation_notice.is_empty() {
-        let suffix = "selection evicted";
+    if thread.is_none() && !feed.navigation_notice.is_empty() {
+        let suffix = feed.navigation_notice.as_str();
         let chosen = [
             format!("{} · {suffix}", lines[1].1),
             format!(
@@ -1486,6 +1519,7 @@ fn paint(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Pai
                 feed.selected.as_deref().map_or("none", |id| &id[..12])
             ),
             suffix.into(),
+            suffix.split(" · ").next().unwrap_or("evicted").into(),
             "evicted".into(),
         ];
         if let Some(label) = chosen
@@ -1532,7 +1566,13 @@ fn paint(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Pai
                 (body_rows / 3).max(1)
             }
         };
-        let start = view.index().saturating_sub(slots - 1);
+        let step = if sidebar { 5 } else { 3 };
+        let selected_slot = view
+            .viewport_row
+            .map(|row| (row + step / 2) / step)
+            .unwrap_or(slots - 1)
+            .min(slots - 1);
+        let start = view.index().saturating_sub(selected_slot);
         for (index, event) in page.events.iter().enumerate().skip(start).take(slots) {
             let event = event.as_event();
             let selected = index == view.index();
@@ -2113,6 +2153,7 @@ async fn interact(
                         let n = n?;
                         if n == 0 { return Ok(()); }
                         let size = terminal.size()?;
+                        projection.view.borrow_mut().viewport_size=size;
                         // Confirm only after the exact review frame drained.
                         // A resize or coalesced input needs another confirmation.
                         if bytes[..n] == [25] && pending.is_none() && mouse.idle() {
@@ -2164,6 +2205,7 @@ async fn interact(
                 projection.cache_ready.notify_one();
             }
             let size = terminal.size()?;
+            projection.view.borrow_mut().viewport_size = size;
             projection.view.borrow_mut().refresh_home_deadline();
             let generation = projection.view.borrow().generation;
             if projection.view.borrow().page.is_some() && rendered != Some((size, generation)) {
@@ -2705,6 +2747,82 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), crate::author::blocked_send_trial())
             .await
             .unwrap();
+    }
+
+    fn selected_frame_row(view: &View, columns: usize, rows: usize) -> usize {
+        let bytes = String::from_utf8(frame(view, columns, rows)).unwrap();
+        let marker = bytes.find("> by ").expect("selected heading");
+        let cursor = bytes[..marker].rsplit("\x1b[").nth(1).unwrap();
+        cursor.split(';').next().unwrap().parse::<usize>().unwrap() - 1
+    }
+    #[test]
+    fn author_return_keeps_selected_row_after_intervening_insertion_and_resize() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../dev/fixtures/home.json")).unwrap();
+        let find = |text: &str| {
+            let row = fixture["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|event| event["content"] == text)
+                .unwrap();
+            VerifiedEvent::try_from(
+                serde_json::from_value::<applecider::event::Event>(row.clone()).unwrap(),
+            )
+            .unwrap()
+        };
+        let a = find("HB033");
+        let b = find("HB035");
+        let c = find("HB031");
+        let inserted = find("HB034");
+        let mut view = home_for_author(&[a.clone(), b.clone(), c.clone()]);
+        view.viewport_size = (80, 24);
+        view.move_by(1);
+        assert_eq!(view.selected.as_deref(), Some(b.as_event().id.as_str()));
+        let before = selected_frame_row(&view, 80, 24);
+        assert_eq!(before, 5);
+        view.open_author();
+        view.viewport_size = (120, 28);
+        view.retained_timeline(&page(&[a, b.clone(), c, inserted]));
+        view.viewport_size = (80, 24);
+        view.close_secondary();
+        assert_eq!(view.selected.as_deref(), Some(b.as_event().id.as_str()));
+        assert_eq!(selected_frame_row(&view, 80, 24), before);
+    }
+    #[test]
+    fn author_hidden_selection_resurrection_and_final_fallback_use_departure_key() {
+        let rows = page(&notes()).events;
+        let a = rows[0].clone();
+        let b = rows[1].clone();
+        let c = rows[3].clone();
+        let nearer = rows[2].clone();
+        let mut view = home_for_author(&[a.clone(), b.clone(), c.clone()]);
+        view.move_by(1);
+        view.open_author();
+        view.retained_timeline(&page(&[a.clone(), c.clone()]));
+        view.retained_timeline(&page(&[a.clone(), b.clone(), c.clone()]));
+        view.close_secondary();
+        assert_eq!(view.selected.as_deref(), Some(b.as_event().id.as_str()));
+        assert!(view.navigation_notice.is_empty());
+        view.open_author();
+        view.retained_timeline(&page(&[a.clone(), c.clone()]));
+        view.retained_timeline(&page(&[a, c, nearer.clone()]));
+        let hidden = String::from_utf8(frame(&view, 120, 28)).unwrap();
+        assert!(
+            !hidden.contains("selection evicted"),
+            "primary fallback notice leaked into author view"
+        );
+        view.close_secondary();
+        assert_eq!(
+            view.selected.as_deref(),
+            Some(nearer.as_event().id.as_str())
+        );
+        assert!(view.navigation_notice.contains("nearest older"));
+    }
+    #[tokio::test]
+    async fn author_admission_and_withdrawal_compete_for_one_state() {
+        crate::author::cancellation_competes_with_admission().await;
+        crate::author::prior_cleanup_error_survives_replacement(notes()[0].clone()).await;
     }
 
     #[test]

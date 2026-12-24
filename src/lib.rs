@@ -785,6 +785,7 @@ async fn run_inner(
         ReadMode::Public => ReadRelayFactory::public(&config.relays)?,
         ReadMode::Loopback => ReadRelayFactory::loopback(),
     };
+    let factory = author::FeedFactory::new(factory, config.home_authors.is_some());
     let (pool, network) = RelayPool::new(factory, config.mode.pool_config())?;
     let relays = config
         .relays
@@ -885,6 +886,7 @@ async fn run_inner(
     });
     let (author_tx, mut author_rx) = tokio::sync::mpsc::channel(1);
     let mut author = author::Session::default();
+    let mut ended_primary = HashSet::new();
     let mut live = FuturesUnordered::new();
     let outcome: Result<()> = async {
         if let Some(deadline) = config.home_deadline {
@@ -936,10 +938,11 @@ async fn run_inner(
                     if let Some(command) = command {
                         match command {
                             thread::Command::AuthorOpen { generation, author_generation, root, nested } => {
-                                if config.home_authors.is_some() && author.accepts(author_generation, &root) {
+                                if config.home_authors.is_some() && !ended_primary.contains(&config.relays[0]) && author.accepts(author_generation, &root) {
                                     thread.command(thread::Command::Open { generation, root, nested }, client.clone(), vec![relays[0].clone()], config.timeout, thread_tx.clone());
                                 } else {
-                                    out.thread_update(thread::Update::Status(generation, "Author request is not active".into()))?;
+                                    let detail = if ended_primary.contains(&config.relays[0]) { "Author thread unavailable: original first source ended" } else { "Author request is not active" };
+                                    out.thread_update(thread::Update::Status(generation, detail.into()))?;
                                 }
                             }
                             ordinary => thread.command(ordinary, client.clone(), relays.clone(), config.timeout, thread_tx.clone()),
@@ -1030,6 +1033,7 @@ async fn run_inner(
                             emit_report(out, "live", url, &report)?;
                             if changed.is_ok() { live.push(watch_live(url, lease)); }
                             else {
+                                ended_primary.insert(url.to_owned());
                                 let (detail, interrupted) = live_end(&report);
                                 drop(lease);
                                 emit(out, json!({"type":"live-ended","relay":url,"detail":detail}))?;
