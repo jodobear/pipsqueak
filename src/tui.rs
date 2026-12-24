@@ -1275,7 +1275,7 @@ fn interrupted_warning(primary: &str, secondary: &str, width: usize) -> String {
     "coverage unresolved".into()
 }
 
-fn author_status(feed: &View, view: &View, columns: usize) -> String {
+fn author_status(feed: &View, view: &View, columns: usize, compact_quit: bool) -> String {
     let phase = if feed.author_ended {
         "Author ended"
     } else if feed.author_pending {
@@ -1304,17 +1304,22 @@ fn author_status(feed: &View, view: &View, columns: usize) -> String {
     } else {
         "Author EOSE"
     };
-    [
-        format!("Status: {phase}{skipped} · {}", view.status),
-        format!("{phase}{skipped}"),
-        compact,
-        phase.into(),
-        tiny.into(),
-        "Author".into(),
-    ]
-    .into_iter()
-    .find(|label| whole_field_fits(label, columns))
-    .unwrap_or_default()
+    let hint = if compact_quit { " · q quit" } else { "" };
+    let mut choices = vec![
+        format!("Status: {phase}{skipped} · {}{hint}", view.status),
+        format!("{phase}{skipped}{hint}"),
+        format!("{compact}{hint}"),
+        format!("{phase}{hint}"),
+        format!("{tiny}{hint}"),
+        format!("Author{hint}"),
+    ];
+    if compact_quit {
+        choices.extend(["q quit".into(), "q".into()]);
+    }
+    choices
+        .into_iter()
+        .find(|label| whole_field_fits(label, columns))
+        .unwrap_or_default()
 }
 
 #[derive(Clone, Debug)]
@@ -1849,7 +1854,7 @@ fn paint(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Pai
                 .unwrap_or_default()
             }
         } else if is_secondary && feed.selected_author.is_some() {
-            author_status(feed, view, columns)
+            author_status(feed, view, columns, rows < footer)
         } else if columns < 35 || rows < 7 {
             let source_view = if feed.home.is_some() { feed } else { view };
             let notice = if source_view.retry_exhausted && feed.home.is_none() {
@@ -3251,6 +3256,23 @@ mod tests {
             Some(nearer.as_event().id.as_str())
         );
         assert_eq!(view.note_offset, 0, "changed identity kept prior scroll");
+    }
+
+    #[test]
+    fn author_compact_status_keeps_quit_when_shortcuts_do_not_have_a_row() {
+        let rows = notes();
+        let mut view = home_for_author(&rows);
+        view.open_author();
+        for (columns, rows) in [(80, 2), (32, 2), (13, 2), (2, 2)] {
+            let text = String::from_utf8(frame(&view, columns, rows)).unwrap();
+            assert!(
+                text.contains(if columns == 2 { "q" } else { "q quit" }),
+                "{text}"
+            );
+            if columns >= 32 {
+                assert!(text.contains("Author"), "{text}");
+            }
+        }
     }
 
     #[test]

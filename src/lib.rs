@@ -952,9 +952,6 @@ async fn run_inner(
                 update = author.drive(config.mode, &config.relays[0], client.clone(), author_tx.clone()), if author.active() => {
                     if let Some(update) = update { out.author_update(update)?; }
                 }
-                update = author_rx.recv() => {
-                    if let Some(update) = update { out.author_update(update)?; }
-                }
                 update = thread_rx.recv() => {
                     if let Some(update) = update { out.thread_update(update)?; }
                 }
@@ -971,6 +968,9 @@ async fn run_inner(
                 result = async {
                     // Cancellation has priority; data sources retain fair polling.
                     tokio::select! {
+                        update = author_rx.recv() => {
+                            if let Some(update) = update { out.author_update(update)?; }
+                        }
                         result = async { secondary_admission.as_mut().unwrap().await }, if secondary_admission.is_some() => {
                             secondary_admission.take();
                             match result {

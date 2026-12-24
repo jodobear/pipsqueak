@@ -1,6 +1,7 @@
 """Home PTY acceptance."""
 import asyncio, json, sys, time, termios, hashlib, re
 from functools import partial
+from contextlib import asynccontextmanager
 from pathlib import Path
 P = Path(__file__).resolve().parent
 import thread_acceptance as ta
@@ -341,6 +342,45 @@ async def refusal(binary, out, mode):
             require(raw.rfind(b'home list resolution failed') > raw.rfind(b'\x1b[?1049l'), 'diagnostic before terminal restoration')
         require(all((not peer.by_role('feed') for peer in case.peers)), 'failed or canceled list created note demand')
 
+@asynccontextmanager
+async def author_traffic(case, peer, event):
+    """Bounded duplicate traffic. Receipt checks, not elapsed sleeps, prove progress."""
+    stop = asyncio.Event()
+    sent = 0
+
+    async def produce():
+        nonlocal sent
+        for _ in range(1000):
+            if stop.is_set():
+                break
+            await peer.deliver('author', 'EVENT', event)
+            sent += 1
+            # Pacing load is separate from the existing observation deadlines.
+            await asyncio.sleep(0.001)
+
+    task = asyncio.create_task(produce())
+    original = None
+    try:
+        await case.wait(lambda: sent > 0 or task.done(), 'author traffic begins')
+        if task.done():
+            await task
+            require(False, 'author traffic ended before concurrent work')
+        yield lambda: sent >= 2 and not task.done()
+    except BaseException as error:
+        original = error
+    finally:
+        stop.set()
+        try:
+            await asyncio.wait_for(task, 2)
+        except BaseException as cleanup:
+            if original is not None:
+                raise BaseExceptionGroup('author traffic and body failed', [original, cleanup])
+            raise
+    peer.events.append(('observation', ['sustained-author-inputs', sent]))
+    if original is not None:
+        raise original
+
+
 async def author_detour(binary, out):
     async with HomeCase(binary, out, author_detour=True) as case:
         first, second = case.peers
@@ -437,19 +477,21 @@ async def author_detour(binary, out):
         await case.wait(lambda: first.by_role(thread_role), 'explicit finite author thread on first source')
         thread_socket, thread_id = first.by_role(thread_role)
         thread_request = first.request_key(thread_socket, thread_id)
-        await first.deliver(thread_role, 'EVENT', reply)
-        thread_heading = 'Pipsqueak / nested replies · root ' + root['id'][:12]
-        await case.wait(lambda: frame(root, thread_heading, back=True) and reply['content'] in screen.text(),
-                        'selected author thread root and signed cross-author reply')
-        press('j')
-        await case.wait(lambda: frame(reply, thread_heading, back=True)
-                        and ta.primary_new(screen.text()) is not None, 'selected reply before primary arrival')
-        initial_new = ta.primary_new(screen.text())
-        await second.deliver('feed', 'EVENT', next_author)
-        await case.wait(lambda: frame(reply, thread_heading, back=True)
-                        and ta.primary_progress(screen.text(), initial_new + 1),
-                        'primary progresses with reply still selected')
-        case.capture('author-thread')
+        async with author_traffic(case, first, home_note) as traffic_active:
+            await first.deliver(thread_role, 'EVENT', reply)
+            thread_heading = 'Pipsqueak / nested replies · root ' + root['id'][:12]
+            await case.wait(lambda: frame(root, thread_heading, back=True) and reply['content'] in screen.text(),
+                            'selected author thread root and signed cross-author reply')
+            press('j')
+            await case.wait(lambda: frame(reply, thread_heading, back=True)
+                            and ta.primary_new(screen.text()) is not None, 'selected reply before primary arrival')
+            initial_new = ta.primary_new(screen.text())
+            await second.deliver('feed', 'EVENT', next_author)
+            await case.wait(lambda: frame(reply, thread_heading, back=True)
+                            and ta.primary_progress(screen.text(), initial_new + 1),
+                            'primary progresses with reply still selected')
+            await case.wait(lambda: traffic_active(), 'author traffic remains active through primary and thread progress')
+            case.capture('author-thread')
         require(thread_request not in first.closes and author_request not in first.closes,
                 'scoped demand closed before thread EOSE')
         await first.deliver(thread_role, 'EOSE')
