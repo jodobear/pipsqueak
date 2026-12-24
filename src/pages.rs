@@ -97,7 +97,16 @@ impl Pages {
                 let selected = window.events.first().map(|note| note.as_event().id.clone());
                 (window, selected, "")
             });
-        if !pinned {
+        let in_free_window = result
+            .1
+            .as_ref()
+            .and_then(|id| {
+                page.events
+                    .iter()
+                    .position(|note| &note.as_event().id == id)
+            })
+            .is_none_or(|index| index < self.span);
+        if !pinned && in_free_window {
             self.anchor = None;
             self.start = 0;
             result.0 = self.window().expect("scope snapshot installed");

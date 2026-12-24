@@ -166,8 +166,11 @@ sends no note requests and remains available for a later explicit `r`.
 
 Replacement uses the same bounded verified store. The first committed frame
 contains only eligible authors. The selected ID survives when eligible. Existing pinned page/author anchors
-and a usable selected-row offset survive; refresh never pins a previously free
-primary. Its newest window keeps ordinary arrival behavior. Otherwise the canonical older-first fallback becomes
+and a usable selected-row offset survive. If the selection fits the newest 50,
+a free primary stays free. Its newest window keeps ordinary arrival behavior. If the selected
+note or its canonical fallback falls beyond the newest 50, the retained window
+moves only as needed to keep that selection visible. If membership removes the selection, choose the nearest older eligible retained
+note, otherwise the nearest newer, otherwise no selection. That fallback becomes
 the new selection; re-adding a previous author cannot steal it. Missing selection
 and anchor notices remain scoped to the affected view.
 

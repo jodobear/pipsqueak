@@ -604,7 +604,7 @@ class RefreshCase(HomeCase):
     async def wait_role(self, role):
         await self.wait(lambda: all(peer.by_role(role) for peer in self.peers), role + ' on both sources')
 
-    async def wait_frame(self, anchor, winner, rows, *, refused_after=None, new_count=None, body_row=None):
+    async def wait_frame(self, anchor, winner, rows, *, refused_after=None, new_count=None, body_row=None, position=None):
         screen = self.tty.screen
         authors = self.original_authors if winner == F['older'] else F['authors']
         header = (f"Pipsqueak / home owner {F['owner'][:12]} · {len(authors)} authors"
@@ -624,7 +624,7 @@ class RefreshCase(HomeCase):
                 return False
             if new_count is not None:
                 try:
-                    require_refresh_progress(screen, self.tty.raw, anchor, new_count, body_row=body_row)
+                    require_refresh_progress(screen, self.tty.raw, anchor, new_count, body_row=body_row, position=position)
                 except ta.Failure:
                     return False
             if refused_after is not None and not refresh_failure_row(screen, self.tty.raw, refused_after):
@@ -794,10 +794,10 @@ async def refresh_trial(binary, out):
         await second.deliver('replacement', 'EVENT', fresh)
         # Refresh does not pin a previously free home. Preserve selection as
         # a newer eligible arrival appears above it, then explicitly go newest.
-        await case.wait_frame(root, newer, ordered([*old_rows, fresh], F['authors']), new_count=6, body_row=8)
+        await case.wait_frame(root, newer, ordered([*old_rows, fresh], F['authors']), new_count=6, body_row=8, position=2)
         case.capture('refresh-anchored-fresh')
         case.tty.send(b'g')
-        await case.wait_frame(fresh, newer, ordered([*old_rows, fresh], F['authors']), new_count=0)
+        await case.wait_frame(fresh, newer, ordered([*old_rows, fresh], F['authors']), new_count=0, position=1)
         case.capture('refresh-replaced')
         await case.wait(lambda: all(peer.by_role('feed')[0].writer not in peer.active
                                     and peer.request_key(*peer.by_role('feed')) in peer.closes

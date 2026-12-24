@@ -562,6 +562,13 @@ impl View {
     }
 
     fn retained_timeline(&mut self, page: &Timeline) {
+        if self.home.is_some()
+            && self.selected.is_none()
+            && !page.events.is_empty()
+            && self.navigation_notice == "selection evicted · no retained notes"
+        {
+            self.navigation_notice.clear();
+        }
         let desired = self
             .selection_intent
             .as_ref()
@@ -1295,7 +1302,7 @@ fn shortcuts(feed: &View, view: &View, width: usize) -> String {
     let back = thread || feed.secondary.is_some();
     if !back
         && feed.home.is_some()
-        && !feed.ended_sources.is_empty()
+        && width < 32
         && (!feed.refresh_failure.is_empty() || feed.refresh_pending)
     {
         let failed = !feed.refresh_pending;
@@ -1449,6 +1456,49 @@ fn interrupted_warning(primary: &str, secondary: &str, width: usize) -> String {
         return "coverage unresolved 2nd ended".into();
     }
     "coverage unresolved".into()
+}
+
+fn refresh_status(feed: &View, columns: usize, compact_quit: bool) -> String {
+    let full = if feed.refresh_pending {
+        "Refresh pending"
+    } else {
+        "Refresh failed"
+    };
+    let short = if feed.refresh_pending {
+        "r pending"
+    } else {
+        "r failed"
+    };
+    let packed = if feed.refresh_pending {
+        "q quit r ..."
+    } else {
+        "q quit r err"
+    };
+    let mut choices = Vec::new();
+    if !feed.ended_sources.is_empty() {
+        if compact_quit {
+            choices.extend([
+                format!("Source ended · {full} · q quit"),
+                format!("ended {short} q quit"),
+                packed.into(),
+            ]);
+        } else {
+            choices.extend([format!("Source ended · {full}"), "Source ended".into()]);
+        }
+    } else if compact_quit {
+        choices.extend([
+            format!("{full} · q quit"),
+            format!("{short} · q quit"),
+            packed.into(),
+        ]);
+    } else {
+        choices.extend([full.into(), short.into()]);
+    }
+    choices.extend(["q quit".into(), "q".into()]);
+    choices
+        .into_iter()
+        .find(|label| whole_field_fits(label, columns))
+        .unwrap_or_default()
 }
 
 fn author_status(feed: &View, view: &View, columns: usize, compact_quit: bool) -> String {
@@ -2032,29 +2082,9 @@ fn paint(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Pai
         } else if feed.home.is_some()
             && !is_secondary
             && feed.thread.is_none()
-            && (columns >= 32 || feed.ended_sources.is_empty())
             && (!feed.refresh_failure.is_empty() || feed.refresh_pending)
         {
-            let text = if feed.refresh_pending {
-                "Refresh pending"
-            } else {
-                "Refresh failed"
-            };
-            let combined = format!("Source ended · {text}");
-            if !feed.ended_sources.is_empty() && whole_field_fits(&combined, columns) {
-                combined
-            } else {
-                let choices = [
-                    format!("{text} · q quit"),
-                    text.into(),
-                    "q quit".into(),
-                    "q".into(),
-                ];
-                choices
-                    .into_iter()
-                    .find(|s| whole_field_fits(s, columns))
-                    .unwrap_or_default()
-            }
+            refresh_status(feed, columns, rows < footer)
         } else if is_secondary && feed.selected_author.is_some() {
             author_status(feed, view, columns, rows < footer)
         } else if columns < 35 || rows < 7 {

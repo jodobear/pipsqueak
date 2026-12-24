@@ -352,3 +352,145 @@ async fn home_refresh_empty_startup_has_no_second_frame_admission_cutoff() {
             .is_err()
     );
 }
+
+#[test]
+fn home_refresh_retains_selection_or_fallback_beyond_newest_fifty() {
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys as NostrKeys, Kind, Timestamp};
+    let rows = refresh_named_notes();
+    let key = NostrKeys::generate();
+    let newer = (0..55)
+        .map(|n| {
+            let event = EventBuilder::new(Kind::TextNote, format!("newly eligible {n}"))
+                .custom_created_at(Timestamp::from_secs(200 + n))
+                .finalize(&key)
+                .unwrap();
+            VerifiedEvent::try_from(
+                serde_json::from_value::<applecider::event::Event>(
+                    serde_json::to_value(event).unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    for count in [49, 50, 55] {
+        for retained in [false, true] {
+            let mut projection = Projection::default();
+            *projection.view.borrow_mut() = home_for_author(&[rows[2].clone(), rows[5].clone()]);
+            projection.view.borrow_mut().request_refresh();
+            let expected = if retained { &rows[2] } else { &rows[4] };
+            let eligible = newer[..count]
+                .iter()
+                .cloned()
+                .chain([expected.clone(), rows[5].clone()])
+                .collect::<Vec<_>>();
+            let mut store = EventStore::new();
+            for note in &eligible {
+                store.insert(note.clone(), None, u64::MAX);
+            }
+            let snapshot = store.timeline(
+                &Filter::default(),
+                Capacity::new(crate::STORE_EVENTS).unwrap(),
+            );
+            assert!(snapshot.events.len() > 50);
+            projection
+                .refresh_update(crate::refresh::Update::Committed(
+                    1,
+                    refresh_selection(&eligible, Instant::now() + Duration::from_secs(1)),
+                    true,
+                    false,
+                    Some(snapshot),
+                ))
+                .unwrap();
+            let view = projection.view.borrow();
+            assert_eq!(
+                view.selected.as_deref(),
+                Some(expected.as_event().id.as_str()),
+                "{count} retained={retained}"
+            );
+            assert!(
+                view.page
+                    .as_ref()
+                    .unwrap()
+                    .events
+                    .iter()
+                    .any(|note| note.as_event().id == expected.as_event().id)
+            );
+            assert_eq!(view.pages.start > 0, count >= 50);
+            if !retained {
+                assert!(view.navigation_notice.contains("nearest older"));
+            }
+        }
+    }
+}
+#[test]
+fn home_refresh_first_ordinary_note_clears_only_its_stale_empty_notice() {
+    let rows = refresh_named_notes();
+    let mut projection = Projection::default();
+    *projection.view.borrow_mut() = home_for_author(&[rows[2].clone()]);
+    projection.view.borrow_mut().request_refresh();
+    projection
+        .refresh_update(crate::refresh::Update::Committed(
+            1,
+            refresh_selection(&[rows[5].clone()], Instant::now() + Duration::from_secs(1)),
+            true,
+            false,
+            Some(page(&[])),
+        ))
+        .unwrap();
+    assert!(
+        projection
+            .view
+            .borrow()
+            .navigation_notice
+            .contains("no retained notes")
+    );
+    projection.timeline(&page(&[rows[5].clone()])).unwrap();
+    assert_eq!(
+        projection.view.borrow().selected.as_deref(),
+        Some(rows[5].as_event().id.as_str())
+    );
+    assert!(projection.view.borrow().navigation_notice.is_empty());
+    projection.view.borrow_mut().home = None;
+    projection.view.borrow_mut().selected = None;
+    projection.view.borrow_mut().navigation_notice = "selection evicted · no retained notes".into();
+    projection.timeline(&page(&[rows[5].clone()])).unwrap();
+    assert!(
+        projection
+            .view
+            .borrow()
+            .navigation_notice
+            .contains("no retained notes")
+    );
+}
+#[test]
+fn home_refresh_healthy_tiny_and_two_row_failure_keeps_quit_and_attempt() {
+    let rows = notes();
+    let mut view = home_for_author(&rows);
+    for ended in [false, true] {
+        if ended {
+            view.ended_sources.insert("ws://127.0.0.1:1".into());
+        }
+        for pending in [false, true] {
+            view.refresh_pending = pending;
+            view.refresh_failure = if pending {
+                ""
+            } else {
+                "Refresh failed: refused"
+            }
+            .into();
+            for (columns, lines) in [(80, 2), (32, 2), (20, 2), (13, 2), (13, 8)] {
+                let text = String::from_utf8(frame(&view, columns, lines)).unwrap();
+                assert!(text.contains("q quit"), "{columns}x{lines}: {text}");
+                assert!(
+                    text.contains(if pending { "pending" } else { "failed" })
+                        || text.contains(if pending { "r ..." } else { "r err" }),
+                    "{columns}x{lines}: {text}"
+                );
+                if ended && lines == 8 {
+                    assert!(text.contains("Source ended"));
+                }
+            }
+        }
+    }
+}

@@ -998,7 +998,7 @@ async fn run_inner(
                     let request = refresh_request.take().unwrap();
                     match result {
                         Ok(mut prepared) => {
-                            let commit = if out.refresh_accepts(request.generation) { prepared.commit() } else { Err("Refresh withdrawn before commit".into()) };
+                            let commit = refresh::commit(out, &request, &mut prepared);
                             match commit {
                                 Err(error) => {
                                     request.withdraw();
@@ -1195,18 +1195,9 @@ async fn run_inner(
     if let Some(cancel) = refresh_cancel.take() {
         let _ = cancel.send(());
     }
-    let mut refresh_cleanup = Ok(());
-    if let Some(work) = refresh_work.take() {
-        match work.await {
-            Ok(prepared) => refresh_cleanup = prepared.abort().await,
-            Err(error) if error.is::<refresh::Refused>() => {}
-            Err(error) => refresh_cleanup = Err(error),
-        }
-    }
-    if let Some(retiring) = retiring.take()
-        && let Err(error) = retiring.await
-    {
-        refresh_cleanup = Err(error);
+    let mut refresh_cleanup = refresh::finish_pending(refresh_work.take()).await;
+    if let Some(retiring) = retiring.take() {
+        refresh_cleanup = refresh::with_cleanup(refresh_cleanup, retiring.await);
     }
     replacement_live.clear();
     drop(thread);
@@ -1258,11 +1249,10 @@ async fn run_inner(
         }
     }
     let drained = transport.take().unwrap().finish().await;
-    outcome?;
-    refresh_cleanup?;
     if let Some(error) = refresh_error {
-        return Err(error.into());
+        refresh_cleanup = refresh::with_cleanup(refresh_cleanup, Err(error.into()));
     }
+    refresh::with_cleanup(outcome, refresh_cleanup)?;
     author_output?;
     author_end?;
     let gaps = history_stopped?;

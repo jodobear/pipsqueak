@@ -87,12 +87,15 @@ def require_refresh_total(screen, count):
             'home refresh selected position differs')
 
 
-def require_refresh_progress(screen, raw, anchor, new_count, *, body_row=None):
+def require_refresh_progress(screen, raw, anchor, new_count, *, body_row=None, position=None):
     completed_selection(screen, raw, anchor)
     summary = screen.row_text(screen.grid[1]).rstrip()
     match = re.match(r'^\d+ notes · (\d+) new · ', summary)
     require(match is not None and int(match[1]) == new_count,
             'refresh arrival count differs')
+    if position is not None:
+        observed = re.search(r' · (\d+)/\d+ · selected ', summary)
+        require(observed is not None and int(observed[1]) == position, 'refresh selected position differs')
     if body_row is not None:
         require(screen.token(anchor['content'])[0] == body_row,
                 'refresh moved the anchored selected row')

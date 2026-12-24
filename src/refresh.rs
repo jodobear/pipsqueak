@@ -470,6 +470,35 @@ async fn first_page(
     Ok(())
 }
 
+pub(crate) fn commit(
+    out: &impl crate::output::Output,
+    request: &Request,
+    prepared: &mut Prepared,
+) -> Result<()> {
+    if !out.refresh_accepts(request.generation) {
+        request.withdraw();
+        return Err(refused("Refresh withdrawn before commit"));
+    }
+    prepared.commit()
+}
+
+pub(crate) async fn finish_pending(work: Option<Work>) -> Result<()> {
+    match work {
+        None => Ok(()),
+        Some(work) => match work.await {
+            Ok(prepared) => prepared.abort().await,
+            Err(error) if error.is::<Refused>() => Ok(()),
+            Err(error) => Err(error),
+        },
+    }
+}
+pub(crate) fn with_cleanup(body: Result<()>, cleanup: Result<()>) -> Result<()> {
+    match (body, cleanup) {
+        (Ok(()), result) | (result, Ok(())) => result,
+        (Err(body), Err(cleanup)) => Err(format!("{body}; home refresh cleanup: {cleanup}").into()),
+    }
+}
+
 pub(crate) enum Update {
     Failed(u64, String),
     Committed(
@@ -900,5 +929,86 @@ mod tests {
             thread_eose,
             "CLOSED source lost its still-open original thread session"
         );
+    }
+    #[tokio::test]
+    async fn refresh_finish_distinguishes_withdrawal_from_real_cleanup_errors() {
+        assert!(finish_pending(None).await.is_ok());
+        assert!(
+            finish_pending(Some(Box::pin(async {
+                Err(refused("ordinary withdrawal"))
+            })))
+            .await
+            .is_ok()
+        );
+        let error = finish_pending(Some(Box::pin(async {
+            Err("known resolver cleanup failure".into())
+        })))
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "known resolver cleanup failure");
+        let request = Request::new(1, Instant::now() + Duration::from_secs(1));
+        let prepared = Prepared {
+            selected: selected(vec![], 1, "aa", request.deadline),
+            transport: None,
+            leases: vec![],
+            page: None,
+            token: request.token,
+        };
+        finish_pending(Some(Box::pin(async { Ok(prepared) })))
+            .await
+            .unwrap();
+    }
+    #[test]
+    fn refresh_body_and_cleanup_failures_survive_alone_and_together() {
+        for (body, cleanup) in [(false, false), (true, false), (false, true), (true, true)] {
+            let body_result = if body {
+                Err("known body failure".into())
+            } else {
+                Ok(())
+            };
+            let cleanup_result = if cleanup {
+                Err("known driver cleanup failure".into())
+            } else {
+                Ok(())
+            };
+            let result = with_cleanup(body_result, cleanup_result);
+            assert_eq!(result.is_err(), body || cleanup);
+            if let Err(error) = result {
+                let text = error.to_string();
+                assert_eq!(text.contains("known body failure"), body);
+                assert_eq!(text.contains("known driver cleanup failure"), cleanup);
+            }
+        }
+    }
+    #[test]
+    fn refresh_final_actor_guard_precedes_admission_and_cannot_rearm() {
+        struct CurrentGeneration;
+        impl crate::output::Output for CurrentGeneration {
+            fn emit(&mut self, _: serde_json::Value) -> Result<()> {
+                Ok(())
+            }
+            fn refresh_accepts(&self, generation: u64) -> bool {
+                generation == 2
+            }
+        }
+        for generation in [1, 2] {
+            let request = Request::new(generation, Instant::now() + Duration::from_secs(1));
+            let mut prepared = Prepared {
+                selected: selected(vec![], 1, "aa", request.deadline),
+                transport: None,
+                leases: vec![],
+                page: None,
+                token: request.token.clone(),
+            };
+            assert_eq!(
+                commit(&CurrentGeneration, &request, &mut prepared).is_ok(),
+                generation == 2
+            );
+            assert_eq!(
+                request.token.load(Ordering::SeqCst),
+                if generation == 2 { ADMITTED } else { WITHDRAWN }
+            );
+            assert!(commit(&CurrentGeneration, &request, &mut prepared).is_err());
+        }
     }
 }

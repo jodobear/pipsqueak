@@ -23,7 +23,9 @@ class HomeChecks(unittest.TestCase):
         row(3, event['content'])
         row(11, 'q quit')
         raw = b'\x1b[H\x1b[2J\x1b[12;1Hq quit\x1b[0m'
-        require_refresh_progress(screen, raw, event, 6, body_row=3)
+        require_refresh_progress(screen, raw, event, 6, body_row=3, position=1)
+        with self.assertRaisesRegex(Failure, 'selected position'):
+            require_refresh_progress(screen, raw, event, 6, body_row=3, position=2)
         with self.assertRaisesRegex(Failure, 'arrival count'):
             require_refresh_progress(screen, raw, event, 5, body_row=3)
         row(1, '5 notes · 6 new · 1/5 · selected ' + 'f' * 12)
