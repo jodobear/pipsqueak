@@ -33,7 +33,7 @@ pub(crate) struct Session {
     job_generation: u64,
     key: Option<String>,
     pending: Option<Request>,
-    job: Option<JoinHandle<Result<()>>>,
+    job: Option<JoinHandle<Result<Option<String>>>>,
     stop: Option<oneshot::Sender<()>>,
     admitted: Arc<AtomicBool>,
 }
@@ -79,7 +79,7 @@ impl Session {
             self.stop.take();
             self.admitted.store(false, Ordering::SeqCst);
             let error = match result {
-                Ok(Ok(())) => None,
+                Ok(Ok(status)) => status,
                 Ok(Err(e)) => Some(e.to_string()),
                 Err(e) => Some(e.to_string()),
             };
@@ -113,7 +113,7 @@ impl Session {
             let _ = stop.send(());
         }
         if let Some(job) = self.job.take() {
-            job.await??;
+            let _ = job.await??;
         }
         Ok(())
     }
@@ -139,7 +139,7 @@ async fn run(
     mut stopped: oneshot::Receiver<()>,
     admitted: Arc<AtomicBool>,
     tx: Sender<Update>,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let _admission = Admission(admitted.clone());
     let Request {
         generation,
@@ -148,7 +148,7 @@ async fn run(
     } = request;
     let key = note.as_event().pubkey.clone();
     if Instant::now() >= deadline {
-        return Err("Author attempt expired before admission".into());
+        return Ok(Some("Author attempt expired before admission".into()));
     }
     let factory = match mode {
         ReadMode::Public => ReadRelayFactory::public(std::slice::from_ref(&url))?,
@@ -163,24 +163,26 @@ async fn run(
         ..Default::default()
     };
     let lease = tokio::select! { biased;
-        _ = &mut stopped => None,
-        _ = tokio::time::sleep_until(deadline) => None,
-        lease = client.follow(&relay, filter.clone()) => Some(lease),
+        _ = &mut stopped => return Ok(None),
+        _ = tokio::time::sleep_until(deadline) => return Ok(Some("Author attempt expired before contact".into())),
+        lease = client.follow(&relay, filter.clone()) => lease,
     };
     let mut lease: Live = match lease {
-        Some(Ok(lease))
-            if Instant::now() < deadline
-                && matches!(stopped.try_recv(), Err(oneshot::error::TryRecvError::Empty)) =>
-        {
-            lease
-        }
-        other => {
-            drop(other);
-            pool.shutdown();
-            drop(network); // No driver poll, hence no socket for a failed stage.
-            return Err("Author attempt canceled, expired or refused before contact".into());
+        Ok(lease) => lease,
+        Err(error) => {
+            return Ok(Some(format!(
+                "Author attempt refused before contact: {error}"
+            )));
         }
     };
+    if !matches!(stopped.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+        drop(lease);
+        return Ok(None);
+    }
+    if Instant::now() >= deadline {
+        drop(lease);
+        return Ok(Some("Author attempt expired before contact".into()));
+    }
     // No await separates the last cancellation/deadline check from release.
     admitted.store(true, Ordering::SeqCst);
     let network = tokio::spawn(network);
@@ -188,25 +190,64 @@ async fn run(
     local.limit = None;
     let mut pages = client.observe(local, Capacity::new(STORE_EVENTS)?);
     let outcome: Result<()> = async {
-        if !send(&tx, Update::Status(generation, "Author active on first configured source · waiting for EOSE".into()), &mut stopped).await { return Ok(()); }
+        if !send(
+            &tx,
+            Update::Status(
+                generation,
+                "Author active on first configured source · waiting for EOSE".into(),
+            ),
+            &mut stopped,
+        )
+        .await
+        {
+            return Ok(());
+        }
         loop {
-            tokio::select! { biased;
+            enum Event {
+                Changed(std::result::Result<(), applecider::sdk::ReadError>),
+                Page(Option<std::result::Result<Timeline, applecider::sdk::ReadError>>),
+            }
+            let event = tokio::select! { biased;
                 _ = &mut stopped => break,
-                changed = lease.changed() => {
+                event = async { tokio::select! {
+                    changed = lease.changed() => Event::Changed(changed),
+                    page = pages.next() => Event::Page(page),
+                }} => event,
+            };
+            match event {
+                Event::Changed(changed) => {
                     let report = lease.report();
                     let record = crate::report("author-live", &url, &report);
                     let label = record["end"].as_str().unwrap_or("pending");
                     let detail = record["detail"].as_str().unwrap_or("");
-                    if !send(&tx, Update::Status(generation, format!("Author source {label} {detail}")), &mut stopped).await || changed.is_err() { break; }
+                    if !send(
+                        &tx,
+                        Update::Status(generation, format!("Author source {label} {detail}")),
+                        &mut stopped,
+                    )
+                    .await
+                        || changed.is_err()
+                    {
+                        break;
+                    }
                 }
-                page = pages.next() => {
+                Event::Page(page) => {
                     let page = page.ok_or("author observation ended")??;
-                    if !send(&tx, Update::Page(generation, key.clone(), page), &mut stopped).await { break; }
+                    if !send(
+                        &tx,
+                        Update::Page(generation, key.clone(), page),
+                        &mut stopped,
+                    )
+                    .await
+                    {
+                        break;
+                    }
                 }
             }
         }
         Ok(())
-    }.await;
+    }
+    .await;
     admitted.store(false, Ordering::SeqCst);
     drop(pages);
     drop(lease);
@@ -215,9 +256,9 @@ async fn run(
     match (outcome, drained) {
         (Err(body), Err(cleanup)) => Err(format!("{body}; author cleanup: {cleanup}").into()),
         (Err(body), Ok(Err(cleanup))) => Err(format!("{body}; author cleanup: {cleanup}").into()),
-        (Err(body), _) => Err(body),
+        (Err(body), _) => Ok(Some(format!("Author observation failed: {body}"))),
         (Ok(()), Err(cleanup)) => Err(cleanup.into()),
-        (Ok(()), Ok(result)) => result.map_err(Into::into),
+        (Ok(()), Ok(result)) => result.map(|()| None).map_err(Into::into),
     }
 }
 
@@ -226,4 +267,42 @@ async fn send(tx: &Sender<Update>, update: Update, stopped: &mut oneshot::Receiv
         _ = stopped => false,
         result = tx.send(update) => result.is_ok(),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn old_admission_cannot_authorize_reopened_generation(note: VerifiedEvent) {
+    let mut session = Session::default();
+    session.command(1, Some(note.clone()), Instant::now());
+    let retired = session.admitted.clone();
+    session.command(2, None, Instant::now());
+    session.command(3, Some(note.clone()), Instant::now());
+    retired.store(true, Ordering::SeqCst);
+    assert!(
+        !session.accepts(3, &note),
+        "old local grant revived after A→B→A"
+    );
+}
+#[cfg(test)]
+pub(crate) async fn admission_trial(
+    client: WebSocketClient,
+    url: String,
+    note: VerifiedEvent,
+    deadline: Instant,
+    stopped: oneshot::Receiver<()>,
+) -> Result<Option<String>> {
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    run(
+        ReadMode::Loopback,
+        url,
+        client,
+        Request {
+            generation: 1,
+            note,
+            deadline,
+        },
+        stopped,
+        Arc::default(),
+        tx,
+    )
+    .await
 }

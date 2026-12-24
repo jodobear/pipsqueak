@@ -45,6 +45,24 @@ def request_role(message, owner, authors, roots, *, source=None, author=None, au
     return 'feed'
 
 
+def check_author_connection(role, connection, primary_connection, author_connection):
+    if role == 'author':
+        require(author_connection is not None and connection == author_connection
+                and connection != primary_connection, 'author requires its fresh first-source connection')
+    elif role.startswith('author-thread:'):
+        require(primary_connection is not None and connection == primary_connection,
+                'author thread requires the original first home feed connection')
+
+
+def close_subscription(message, connection, roles, closes):
+    require(type(message) is list and len(message) == 2 and message[0] == 'CLOSE'
+            and type(message[1]) is str, 'malformed home CLOSE')
+    key = (connection, message[1])
+    require(key in roles, 'CLOSE without REQ on this home connection')
+    require(key not in closes, 'duplicate CLOSE on this home connection')
+    return key
+
+
 def ordered(rows, authors):
     retained = {}
     for row in rows:

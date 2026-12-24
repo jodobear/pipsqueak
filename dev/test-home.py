@@ -1,7 +1,10 @@
 """Portable altered-wire and independent retained-order controls."""
 import copy
 import unittest
-from home_checks import completed_selection, request_role, ordered, selected, visible_rows
+from home_checks import (
+    check_author_connection, close_subscription, completed_selection, request_role,
+    ordered, selected, visible_rows,
+)
 from terminal_vt import Cell, Failure, Screen
 OWNER = 'a' * 64
 AUTHORS = ['b' * 64, 'c' * 64]
@@ -76,6 +79,36 @@ class HomeChecks(unittest.TestCase):
             with self.subTest(query=query), self.assertRaisesRegex(Failure, reason):
                 request_role(['REQ', 'id', query], OWNER, AUTHORS, set(), source=1,
                              author=AUTHORS[0], author_root=ROOT)
+
+    def test_author_roles_require_their_distinct_connection_scopes(self):
+        thread = 'author-thread:' + ROOT
+        check_author_connection('author', 3, 2, 3)
+        check_author_connection(thread, 2, 2, 3)
+        check_author_connection('author', 4, 2, 4)
+        for role, socket, primary, author in [
+            ('author', 2, 2, 3),
+            ('author', 2, 2, 2),
+            ('author', 3, 2, None),
+            ('author', 3, 2, 4),
+            (thread, 3, 2, 3),
+            (thread, 3, None, 3),
+        ]:
+            with self.subTest(role=role, socket=socket, primary=primary, author=author), self.assertRaises(Failure):
+                check_author_connection(role, socket, primary, author)
+
+    def test_close_is_paired_with_a_prior_req_on_its_connection(self):
+        roles = {(2, 'same'): 'feed', (3, 'same'): 'author', (2, 'thread'): 'author-thread:' + ROOT}
+        closes = []
+        with self.assertRaisesRegex(Failure, 'CLOSE without REQ on this home connection'):
+            close_subscription(['CLOSE', 'thread'], 3, roles, closes)
+        with self.assertRaisesRegex(Failure, 'CLOSE without REQ on this home connection'):
+            close_subscription(['CLOSE', 'same'], 4, roles, closes)
+        for connection in [3, 2]:
+            key = close_subscription(['CLOSE', 'same'], connection, roles, closes)
+            self.assertEqual(key, (connection, 'same'))
+            closes.append(key)
+            with self.assertRaisesRegex(Failure, 'duplicate CLOSE on this home connection'):
+                close_subscription(['CLOSE', 'same'], connection, roles, closes)
 
     def test_order_scope_and_duplicate_ids_are_independent_of_offer_order(self):
         rows = [dict(id=f'{i:064x}', pubkey=AUTHORS[i % 2], kind=1, created_at=100 + i // 2, content=f'H{i}') for i in range(66)]

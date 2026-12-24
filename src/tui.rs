@@ -157,7 +157,11 @@ impl View {
         let Some(note) = self
             .page
             .as_ref()
-            .and_then(|p| p.events.get(self.index()))
+            .and_then(|p| {
+                self.selected
+                    .as_ref()
+                    .and_then(|id| p.events.iter().find(|event| &event.as_event().id == id))
+            })
             .cloned()
         else {
             self.local_status("Select a verified live-home note before opening its author");
@@ -288,7 +292,16 @@ impl View {
         let Some(root) = source
             .page
             .as_ref()
-            .and_then(|p| p.events.get(source.index()))
+            .and_then(|p| {
+                if self.selected_author.is_some() {
+                    source
+                        .selected
+                        .as_ref()
+                        .and_then(|id| p.events.iter().find(|event| &event.as_event().id == id))
+                } else {
+                    p.events.get(source.index())
+                }
+            })
             .cloned()
         else {
             return;
@@ -2463,6 +2476,203 @@ mod tests {
         assert_eq!(view.selected, selected);
     }
 
+    fn home_for_author(notes: &[VerifiedEvent]) -> View {
+        let mut view = View {
+            author_timeout: Duration::from_secs(1),
+            ..Default::default()
+        };
+        view.home = Some(HomeContext {
+            owner: notes[0].as_event().pubkey.clone(),
+            list_id: Some(notes[0].as_event().id.clone()),
+            authors: 1,
+            pending: BTreeSet::new(),
+            list_sources: BTreeMap::new(),
+            skipped: BTreeSet::new(),
+            deadline: Instant::now() + Duration::from_secs(1),
+            deadline_seen: false,
+        });
+        view.retained_timeline(&page(notes));
+        view
+    }
+    #[test]
+    fn author_action_requires_exact_current_verified_selection() {
+        let rows = notes();
+        for selected in [None, Some("f".repeat(64))] {
+            let mut view = home_for_author(&rows);
+            view.selected = selected;
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+            view.ui_sender = Some(tx);
+            Keys::default().consume(b"u", &mut view);
+            assert!(view.secondary.is_none());
+            assert!(rx.try_recv().is_err());
+        }
+        let mut view = home_for_author(&rows);
+        view.move_by(1);
+        let selected = view.selected.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        view.ui_sender = Some(tx);
+        Keys::default().consume(b"u", &mut view);
+        assert_eq!(view.secondary.as_ref().unwrap().selected, selected);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            crate::ui_command::Command::Author { note: Some(_), .. }
+        ));
+    }
+    #[test]
+    fn author_thread_requires_exact_child_selection_and_carries_generation() {
+        let rows = notes();
+        for selected in [None, Some("f".repeat(64))] {
+            let mut view = home_for_author(&rows);
+            view.open_author();
+            view.secondary.as_mut().unwrap().selected = selected;
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+            view.commands = Some(tx);
+            Keys::default().consume(b"n", &mut view);
+            assert!(view.thread.is_none());
+            assert!(rx.try_recv().is_err());
+        }
+        let mut view = home_for_author(&rows);
+        let selected = view.selected.clone().unwrap();
+        view.open_author();
+        let author_generation = view.secondary_generation;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        view.commands = Some(tx);
+        Keys::default().consume(b"n", &mut view);
+        assert!(
+            matches!(rx.try_recv().unwrap(), crate::thread::Command::AuthorOpen { author_generation: actual, root, .. } if actual == author_generation && root.as_event().id == selected)
+        );
+    }
+    #[test]
+    fn author_actions_in_disabled_modes_make_no_request() {
+        let rows = notes();
+        for mode in 0..4 {
+            let mut view = home_for_author(&rows);
+            match mode {
+                0 => view.home = None,
+                1 => view.full_note = true,
+                2 => view.thread = Some(Box::default()),
+                _ => view.secondary = Some(Box::default()),
+            }
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+            view.ui_sender = Some(tx);
+            Keys::default().consume(b"u", &mut view);
+            assert!(rx.try_recv().is_err());
+            assert!(view.selected_author.is_none());
+        }
+    }
+    #[test]
+    fn author_old_callbacks_are_inert_after_a_b_a() {
+        let rows = notes();
+        let key = rows[0].as_event().pubkey.clone();
+        let mut projection = Projection::default();
+        *projection.view.borrow_mut() = home_for_author(&rows);
+        projection.view.borrow_mut().open_author();
+        let first = projection.view.borrow().secondary_generation;
+        projection.view.borrow_mut().close_secondary();
+        projection.view.borrow_mut().open_author();
+        let current = projection.view.borrow().secondary_generation;
+        assert_ne!(first, current);
+        projection
+            .author_update(crate::author::Update::Status(first, "stale".into()))
+            .unwrap();
+        projection
+            .author_update(crate::author::Update::Page(first, key.clone(), page(&[])))
+            .unwrap();
+        assert!(
+            !projection
+                .view
+                .borrow()
+                .secondary
+                .as_ref()
+                .unwrap()
+                .page
+                .as_ref()
+                .unwrap()
+                .events
+                .is_empty()
+        );
+        assert!(
+            !projection
+                .view
+                .borrow()
+                .secondary
+                .as_ref()
+                .unwrap()
+                .status
+                .contains("stale")
+        );
+        projection
+            .author_update(crate::author::Update::Status(current, "current".into()))
+            .unwrap();
+        assert_eq!(
+            projection.view.borrow().secondary.as_ref().unwrap().status,
+            "current"
+        );
+        crate::author::old_admission_cannot_authorize_reopened_generation(rows[0].clone());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn author_late_local_admission_creates_no_socket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (client, owner) =
+            crate::WebSocketClient::open(EventStore::new(), Capacity::new(1).unwrap(), crate::now);
+        let (_stop, stopped) = tokio::sync::oneshot::channel();
+        let mut admission = Box::pin(crate::author::admission_trial(
+            client.clone(),
+            url,
+            notes()[0].clone(),
+            Instant::now() + Duration::from_secs(1),
+            stopped,
+        ));
+        assert!(futures::poll!(&mut admission).is_pending());
+        tokio::time::advance(Duration::from_millis(1001)).await;
+        let owner = tokio::spawn(owner);
+        client
+            .timeline(&Filter::default(), Capacity::new(1).unwrap())
+            .await
+            .unwrap();
+        let outcome = admission.await.unwrap();
+        client.shutdown();
+        owner.await.unwrap();
+        assert!(outcome.as_deref().is_some_and(|s| s.contains("expired")));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+    #[tokio::test(start_paused = true)]
+    async fn author_withdrawn_before_owner_grant_is_successful_and_zero_wire() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (client, owner) =
+            crate::WebSocketClient::open(EventStore::new(), Capacity::new(1).unwrap(), crate::now);
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let mut admission = Box::pin(crate::author::admission_trial(
+            client.clone(),
+            url,
+            notes()[0].clone(),
+            Instant::now() + Duration::from_secs(1),
+            stopped,
+        ));
+        assert!(futures::poll!(&mut admission).is_pending());
+        stop.send(()).unwrap();
+        assert_eq!(admission.await.unwrap(), None);
+        let owner = tokio::spawn(owner);
+        client
+            .timeline(&Filter::default(), Capacity::new(1).unwrap())
+            .await
+            .unwrap();
+        client.shutdown();
+        owner.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+
     #[test]
     fn mouse_first_click_after_editor_cancel_matches_keyboard() {
         let rows = page(&notes());
@@ -3714,6 +3924,9 @@ mod tests {
                         assert_eq!(generation, i + 1);
                     }
                     crate::thread::Command::Close => assert_eq!(i % 2, 1),
+                    crate::thread::Command::AuthorOpen { .. } => {
+                        panic!("ordinary feed cannot grant an author thread")
+                    }
                 }
             }
             peak
