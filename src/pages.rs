@@ -12,6 +12,91 @@ pub(crate) struct Pages {
     pub(crate) used: bool,
 }
 impl Pages {
+    pub(crate) fn anchor_note(&self) -> Option<applecider::event::VerifiedEvent> {
+        let page = self.retained.as_ref()?;
+        let id = self.anchor.as_deref()?;
+        page.events
+            .iter()
+            .find(|event| event.as_event().id == id)
+            .cloned()
+    }
+    pub(crate) fn restore(
+        &mut self,
+        selected: &applecider::event::VerifiedEvent,
+        anchor: Option<&applecider::event::VerifiedEvent>,
+    ) -> Option<(Timeline, Option<String>, &'static str)> {
+        let page = self.retained.as_ref()?;
+        let exact = page
+            .events
+            .iter()
+            .find(|event| event.as_event().id == selected.as_event().id);
+        let chosen = exact.or_else(|| nearest(page, selected));
+        let notice = if exact.is_some() {
+            ""
+        } else if let Some(chosen) = chosen {
+            if selected
+                .as_event()
+                .created_at
+                .cmp(&chosen.as_event().created_at)
+                .then_with(|| chosen.as_event().id.cmp(&selected.as_event().id))
+                .is_gt()
+            {
+                "selection evicted · nearest older"
+            } else {
+                "selection evicted · nearest newer"
+            }
+        } else {
+            "selection evicted · no retained notes"
+        };
+        let exact_anchor = anchor.and_then(|anchor| {
+            page.events
+                .iter()
+                .find(|event| event.as_event().id == anchor.as_event().id)
+        });
+        let retained_anchor =
+            exact_anchor.or_else(|| anchor.and_then(|anchor| nearest(page, anchor)));
+        let notice = if notice.is_empty() && anchor.is_some() && exact_anchor.is_none() {
+            "anchor evicted · nearest retained"
+        } else {
+            notice
+        };
+        self.start = retained_anchor
+            .and_then(|anchor| {
+                page.events
+                    .iter()
+                    .position(|event| event.as_event().id == anchor.as_event().id)
+            })
+            .unwrap_or(0);
+        let selected_id = chosen.map(|event| event.as_event().id.clone());
+        if let Some(index) = selected_id.as_ref().and_then(|id| {
+            page.events
+                .iter()
+                .position(|event| &event.as_event().id == id)
+        }) && !(self.start..self.start.saturating_add(self.span)).contains(&index)
+        {
+            self.start = index.saturating_sub(self.span - 1);
+        }
+        self.anchor = page
+            .events
+            .get(self.start)
+            .map(|event| event.as_event().id.clone());
+        Some((self.window()?, selected_id, notice))
+    }
+    pub(crate) fn pin(&mut self) {
+        if self.anchor.is_none() {
+            self.anchor = self
+                .retained
+                .as_ref()
+                .and_then(|p| p.events.get(self.start))
+                .map(|e| e.as_event().id.clone());
+        }
+    }
+    pub(crate) fn for_author(&self, key: &str) -> Option<Timeline> {
+        let mut page = self.retained.clone()?;
+        page.events
+            .retain(|event| event.as_event().pubkey == key && event.as_event().kind == 1);
+        Some(page)
+    }
     pub(crate) fn total(&self) -> usize {
         self.retained.as_ref().map_or(0, |p| p.events.len())
     }
@@ -98,6 +183,24 @@ impl Pages {
             .extend_from_slice(retained.events.get(self.start..end)?);
         Some(page)
     }
+}
+
+// Snapshots use timestamp descending, then ID ascending. Prefer the first
+// retained row after the lost note, otherwise the last row before it.
+pub(crate) fn nearest<'a>(
+    page: &'a Timeline,
+    old: &applecider::event::VerifiedEvent,
+) -> Option<&'a applecider::event::VerifiedEvent> {
+    let order = |event: &applecider::event::VerifiedEvent| {
+        old.as_event()
+            .created_at
+            .cmp(&event.as_event().created_at)
+            .then_with(|| event.as_event().id.cmp(&old.as_event().id))
+    };
+    page.events
+        .iter()
+        .find(|event| order(event).is_gt())
+        .or_else(|| page.events.iter().rev().find(|event| order(event).is_lt()))
 }
 
 #[cfg(test)]

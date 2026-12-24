@@ -123,6 +123,9 @@ pub(crate) trait Output {
     ) -> Result<()> {
         Ok(())
     }
+    fn author_update(&mut self, _update: crate::author::Update) -> Result<()> {
+        Ok(())
+    }
     fn thread_update(&mut self, _update: crate::thread::Update) -> Result<()> {
         Ok(())
     }

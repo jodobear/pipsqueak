@@ -2,9 +2,11 @@
 
 ## Current implementation
 
-Observation baseline: app revision `29b2c0e0ed7b92c235803bc99751d33b1b4b8da7`. Update this section when implementation changes.
+The original observation used app revision `29b2c0e0ed7b92c235803bc99751d33b1b4b8da7`. Current mode extensions are described below.
 
 Native library and CLI share an internal [runtime](../src/lib.rs). [TUI](../src/tui.rs) projects verified SDK timelines through that runtime. Separate modules handle history, gaps, threads, composition and retained pages. The finite [follow-list preview](follows.md) uses a separate kind-3 request path and structured JSONL output. It shares source policy and SDK verification, but starts no followed-note demand. The [finite home page](home.md) reuses bounded list resolution before one finite kind-1 request per authorized source. Both phases share the original deadline. Machine home stays finite. Live home freezes the same selection and reuses the existing runtime. Initial note transport stays inert until all local SDK leases are observed before the original deadline; after admission, live interest continues until explicit stop.
+
+Wide feeds separate navigation from reading without changing demand. Bounded mouse input maps a completed frame to a verified selected note; selection alone grants no activation or contact. The explicit live-home [author view](home.md#explicit-author-view) uses [its own session](../src/author.rs) and a bounded connection to the first configured source. Primary work continues. Returning retires author work and restores retained home context where possible; eviction has a visible fallback. This view does not change membership or add history or automatic reconnect.
 
 The separate [offline loader](../src/offline.rs) accepts typed local options, validates an opened immutable fixture generation with the SDK path loader and rechecks file identity before presentation. It uses local paging and terminal projection without constructing a network Config, SDK owner, relay pool or persistence writer. The reader supports one saved author only; metadata cannot authorize a route or establish fresh coverage.
 
@@ -19,7 +21,7 @@ Reusable app interface remains incomplete. Config construction uses CLI argument
 | Applecider library/SDK | Protocol rules, verification, canonical storage/order and reusable coordination |
 | Pipsqueak core | Feed selection policy, view sessions, conversations, history intent, structured state/outcomes and demand lifetimes |
 | Platform adapter | Runtime/transport and persistence integration, host lifecycle and future signer integration |
-| UI | Focus, navigation, layout, scrolling, rendering, keyboard/touch input and presentation |
+| UI | Focus, navigation, layout, scrolling, rendering, keyboard/mouse input, future touch adapters and presentation |
 
 Use existing SDK interfaces directly where they suffice. Core should hide repeated client workflow complexity behind a small interface. A wrapper that merely renames SDK calls adds little value.
 

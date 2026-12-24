@@ -4,7 +4,10 @@ mod editor;
 #[path = "mouse.rs"]
 mod mouse;
 use crate::{Config, Result, output::Output};
-use applecider::store::{EventStore, Timeline};
+use applecider::{
+    event::VerifiedEvent,
+    store::{EventStore, Timeline},
+};
 use editor::Editor;
 use rustix::{
     fs::OFlags,
@@ -67,6 +70,11 @@ struct HomeContext {
     deadline: Instant,
     deadline_seen: bool,
 }
+struct SelectionIntent {
+    note: VerifiedEvent,
+    anchor: Option<VerifiedEvent>,
+    row: usize,
+}
 #[derive(Default)]
 struct View {
     home: Option<HomeContext>,
@@ -75,6 +83,16 @@ struct View {
     page: Option<Timeline>,
     pages: crate::pages::Pages,
     secondary_author: Option<String>,
+    selected_author: Option<String>,
+    author_ended: bool,
+    author_pending: bool,
+    author_admitted: bool,
+    author_skipped: usize,
+    navigation_notice: String,
+    selection_intent: Option<SelectionIntent>,
+    viewport_row: Option<usize>,
+    viewport_size: (usize, usize),
+    author_timeout: Duration,
     secondary_cache: Option<Timeline>,
     secondary: Option<Box<View>>,
     secondary_generation: u64,
@@ -143,6 +161,75 @@ impl View {
             );
         }
     }
+    fn open_author(&mut self) {
+        if self.home.is_none()
+            || self.thread.is_some()
+            || self.secondary.is_some()
+            || self.full_note
+        {
+            self.local_status("Author view requires a selected live-home note");
+            return;
+        }
+        let Some(note) = self
+            .page
+            .as_ref()
+            .and_then(|p| {
+                self.selected
+                    .as_ref()
+                    .and_then(|id| p.events.iter().find(|event| &event.as_event().id == id))
+            })
+            .cloned()
+        else {
+            self.local_status("Select a verified live-home note before opening its author");
+            return;
+        };
+        self.pages.pin();
+        let (columns, rows) = if self.viewport_size.1 > 0 {
+            self.viewport_size
+        } else {
+            (80, 24)
+        };
+        let body = rows.saturating_sub(5);
+        let slots = if columns >= 120 && rows >= 12 {
+            ((body + 3) / 5).max(1)
+        } else {
+            (body / 3).max(1)
+        };
+        let step = if columns >= 120 && rows >= 12 { 5 } else { 3 };
+        let slot = self
+            .viewport_row
+            .map(|row| (row + step / 2) / step)
+            .unwrap_or(slots - 1)
+            .min(slots - 1)
+            .min(self.index());
+        self.selection_intent = Some(SelectionIntent {
+            note: note.clone(),
+            anchor: self.pages.anchor_note(),
+            row: slot * step,
+        });
+        self.viewport_row = Some(slot * step);
+        self.secondary_generation += 1;
+        self.selected_author = Some(note.as_event().pubkey.clone());
+        self.author_ended = false;
+        self.author_pending = true;
+        self.author_admitted = false;
+        self.author_skipped = 0;
+        let mut child = View {
+            selected: Some(note.as_event().id.clone()),
+            status: "Author attempt pending on first configured source".into(),
+            ..Default::default()
+        };
+        if let Some(page) = self.pages.for_author(&note.as_event().pubkey) {
+            child.retained_timeline(&page);
+        }
+        self.secondary = Some(Box::new(child));
+        self.ui_command(crate::ui_command::Command::Author {
+            generation: self.secondary_generation,
+            note: Some(note),
+            deadline: Instant::now() + self.author_timeout,
+        });
+        self.generation += 1;
+    }
     fn open_secondary(&mut self) {
         if self.secondary_author.is_none() {
             self.local_status("Secondary author not configured");
@@ -179,10 +266,35 @@ impl View {
         if self.secondary.is_none() {
             return;
         }
+        let author = self.selected_author.take().is_some();
+        if author {
+            let chosen = self
+                .page
+                .as_ref()
+                .and_then(|page| {
+                    self.selected
+                        .as_ref()
+                        .and_then(|id| page.events.iter().find(|event| &event.as_event().id == id))
+                })
+                .cloned();
+            self.selection_intent = chosen.map(|note| SelectionIntent {
+                note,
+                anchor: self.pages.anchor_note(),
+                row: self.viewport_row.unwrap_or(0),
+            });
+        }
         self.retire_secondary();
-        self.ui_command(crate::ui_command::Command::Secondary {
-            generation: self.secondary_generation,
-            open: false,
+        self.ui_command(if author {
+            crate::ui_command::Command::Author {
+                generation: self.secondary_generation,
+                note: None,
+                deadline: Instant::now(),
+            }
+        } else {
+            crate::ui_command::Command::Secondary {
+                generation: self.secondary_generation,
+                open: false,
+            }
         });
     }
     fn back(&mut self) {
@@ -240,7 +352,16 @@ impl View {
         let Some(root) = source
             .page
             .as_ref()
-            .and_then(|p| p.events.get(source.index()))
+            .and_then(|p| {
+                if self.selected_author.is_some() {
+                    source
+                        .selected
+                        .as_ref()
+                        .and_then(|id| p.events.iter().find(|event| &event.as_event().id == id))
+                } else {
+                    p.events.get(source.index())
+                }
+            })
             .cloned()
         else {
             return;
@@ -259,10 +380,19 @@ impl View {
             ..Default::default()
         }));
         if let Some(tx) = &self.commands
-            && let Err(error) = tx.try_send(crate::thread::Command::Open {
-                generation: self.thread_generation,
-                root,
-                nested,
+            && let Err(error) = tx.try_send(if self.selected_author.is_some() {
+                crate::thread::Command::AuthorOpen {
+                    generation: self.thread_generation,
+                    author_generation: self.secondary_generation,
+                    root,
+                    nested,
+                }
+            } else {
+                crate::thread::Command::Open {
+                    generation: self.thread_generation,
+                    root,
+                    nested,
+                }
             })
         {
             assert!(
@@ -367,6 +497,9 @@ impl View {
                 .min(page.events.len().saturating_sub(1));
             let selected = page.events.get(i).map(|e| e.as_event().id.clone());
             if selected != self.selected {
+                self.selection_intent = None;
+                self.viewport_row = None;
+                self.navigation_notice.clear();
                 self.note_offset = 0;
                 self.pending_scroll.clear();
             }
@@ -382,18 +515,47 @@ impl View {
     }
 
     fn retained_timeline(&mut self, page: &Timeline) {
-        let (window, added) = self.pages.update(page, self.selected.as_deref());
+        let desired = self
+            .selection_intent
+            .as_ref()
+            .map(|intent| intent.note.as_event().id.as_str())
+            .or(self.selected.as_deref());
+        let (window, added) = self.pages.update(page, desired);
         self.updates = self.updates.saturating_add(added);
-        self.set_page(&window, false);
+        let restored = self
+            .selection_intent
+            .as_ref()
+            .and_then(|intent| self.pages.restore(&intent.note, intent.anchor.as_ref()));
+        if let Some((window, selected, notice)) = restored {
+            if self.selected != selected {
+                self.note_offset = 0;
+                self.pending_scroll.clear();
+                self.note_layout.get_mut().take();
+            }
+            self.selected = selected;
+            if self.selected_author.is_some() || !notice.is_empty() {
+                self.navigation_notice = notice.into();
+            }
+            self.viewport_row = self.selection_intent.as_ref().map(|intent| intent.row);
+            self.set_page(&window, false);
+        } else {
+            self.set_page(&window, false);
+        }
     }
     fn page_by(&mut self, older: bool) {
         if let Some(page) = self.pages.step(older) {
+            self.selection_intent = None;
+            self.viewport_row = None;
+            self.navigation_notice.clear();
             self.selected = None;
             self.set_page(&page, false);
         }
         self.generation += 1;
     }
     fn newest_page(&mut self) {
+        self.selection_intent = None;
+        self.viewport_row = None;
+        self.navigation_notice.clear();
         if let Some(page) = self.pages.newest() {
             self.selected = None;
             self.set_page(&page, false);
@@ -497,6 +659,61 @@ impl Output for Projection {
             child.retained_timeline(page);
             view.recheck_editor();
         }
+        view.generation += 1;
+        self.changed.notify_one();
+        Ok(())
+    }
+    fn author_update(&mut self, update: crate::author::Update) -> Result<()> {
+        let mut view = self.view.borrow_mut();
+        let generation = match &update {
+            crate::author::Update::Page(g, _, _)
+            | crate::author::Update::Ended(g, _)
+            | crate::author::Update::Report(g, _, _, _) => *g,
+        };
+        if generation != view.secondary_generation
+            || view.selected_author.is_none()
+            || view.secondary.is_none()
+        {
+            return Ok(());
+        }
+        match update {
+            crate::author::Update::Page(_, key, page) => {
+                if view.selected_author.as_deref() != Some(&key) {
+                    return Ok(());
+                }
+                if page
+                    .events
+                    .iter()
+                    .any(|e| e.as_event().pubkey != key || e.as_event().kind != 1)
+                {
+                    return Err("author projection scope mismatch".into());
+                }
+                view.secondary.as_mut().unwrap().retained_timeline(&page);
+            }
+            crate::author::Update::Ended(_, status) => {
+                view.author_ended = true;
+                view.author_pending = false;
+                view.secondary.as_mut().unwrap().status = terminal_text(&status, 256);
+            }
+            crate::author::Update::Report(_, phase, skipped, status) => {
+                use crate::author::Phase;
+                let previous = if view.author_ended {
+                    Phase::Ended
+                } else if !view.author_pending {
+                    Phase::Eose
+                } else {
+                    Phase::Pending
+                };
+                view.author_admitted = true;
+                view.author_skipped = view.author_skipped.max(skipped);
+                if phase >= previous {
+                    view.author_ended = phase == Phase::Ended;
+                    view.author_pending = phase == Phase::Pending;
+                    view.secondary.as_mut().unwrap().status = terminal_text(&status, 256);
+                }
+            }
+        }
+        view.recheck_editor();
         view.generation += 1;
         self.changed.notify_one();
         Ok(())
@@ -936,6 +1153,13 @@ fn shortcuts(feed: &View, view: &View, width: usize) -> String {
         .page
         .as_ref()
         .is_some_and(|page| !page.events.is_empty());
+    let home_author = feed.home.is_some()
+        && !back
+        && view.selected.as_ref().is_some_and(|id| {
+            view.page
+                .as_ref()
+                .is_some_and(|page| page.events.iter().any(|event| &event.as_event().id == id))
+        });
     let compose = selected && feed.cached && feed.editor.is_some();
     let replies = selected && !thread;
     let wide = [
@@ -948,6 +1172,7 @@ fn shortcuts(feed: &View, view: &View, width: usize) -> String {
         (!thread).then_some("[/] pages"),
         author.then_some("a author"),
         history.then_some("h history"),
+        home_author.then_some("u author"),
     ]
     .into_iter()
     .flatten()
@@ -972,6 +1197,7 @@ fn shortcuts(feed: &View, view: &View, width: usize) -> String {
         selected.then_some("v full"),
         author.then_some("a author"),
         history.then_some("h history"),
+        home_author.then_some("u author"),
     ];
     for group in groups.into_iter().flatten() {
         if row.width() + group.width() >= width {
@@ -1049,6 +1275,53 @@ fn interrupted_warning(primary: &str, secondary: &str, width: usize) -> String {
     "coverage unresolved".into()
 }
 
+fn author_status(feed: &View, view: &View, columns: usize, compact_quit: bool) -> String {
+    let phase = if feed.author_ended {
+        "Author ended"
+    } else if feed.author_pending {
+        if feed.author_admitted {
+            "Author pending"
+        } else {
+            "Author attempt pending"
+        }
+    } else {
+        "Author EOSE"
+    };
+    let skipped = if feed.author_skipped == 0 {
+        String::new()
+    } else {
+        format!(" · skipped {} inputs", feed.author_skipped)
+    };
+    let compact = if feed.author_skipped == 0 {
+        phase.into()
+    } else {
+        format!("{phase} · skip {}", feed.author_skipped)
+    };
+    let tiny = if feed.author_ended {
+        "Author ended"
+    } else if feed.author_pending {
+        "Author pend"
+    } else {
+        "Author EOSE"
+    };
+    let hint = if compact_quit { " · q quit" } else { "" };
+    let mut choices = vec![
+        format!("Status: {phase}{skipped} · {}{hint}", view.status),
+        format!("{phase}{skipped}{hint}"),
+        format!("{compact}{hint}"),
+        format!("{phase}{hint}"),
+        format!("{tiny}{hint}"),
+        format!("Author{hint}"),
+    ];
+    if compact_quit {
+        choices.extend(["q quit".into(), "q".into()]);
+    }
+    choices
+        .into_iter()
+        .find(|label| whole_field_fits(label, columns))
+        .unwrap_or_default()
+}
+
 #[derive(Clone, Debug)]
 struct Hit {
     row: usize,
@@ -1082,11 +1355,27 @@ fn paint(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Pai
                 view.root_id.as_deref().map_or("unknown", |id| &id[..12]),
                 feed.updates
             )
+        } else if is_secondary && feed.selected_author.is_some() {
+            let key = &feed.selected_author.as_ref().unwrap()[..12];
+            [
+                format!(
+                    "Pipsqueak / secondary author {key} · Feed: {} new",
+                    feed.updates
+                ),
+                format!("Author {key} · Feed: {} new", feed.updates),
+                format!("Author {key}"),
+                "Author".into(),
+            ]
+            .into_iter()
+            .find(|label| whole_field_fits(label, columns))
+            .unwrap_or_default()
         } else if is_secondary {
             format!(
                 "Pipsqueak / secondary author {} · Feed: {} new",
-                feed.secondary_author
-                    .as_deref()
+                feed.selected_author
+                    .as_ref()
+                    .or(feed.secondary_author.as_ref())
+                    .map(String::as_str)
                     .map_or("unknown", |id| &id[..12]),
                 feed.updates
             )
@@ -1216,6 +1505,22 @@ fn paint(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Pai
     }
     if let Some(home) = &feed.home {
         let mut fields = vec!["coverage unresolved".to_owned()];
+        if feed.selected_author.is_some() {
+            fields.push(
+                if feed.author_ended {
+                    "author ended"
+                } else if feed.author_pending {
+                    if feed.author_admitted {
+                        "author pending"
+                    } else {
+                        "author attempt"
+                    }
+                } else {
+                    "author EOSE"
+                }
+                .into(),
+            );
+        }
         if home.list_id.is_none() {
             fields.push("list pending".into());
         } else if home.authors == 0 {
@@ -1230,8 +1535,18 @@ fn paint(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Pai
             if home.deadline_seen && !home.pending.is_empty() {
                 fields.push("expired".into());
             }
-            if home.pending.is_empty() && feed.ended_sources.is_empty() {
-                fields.push("initial EOSE".into());
+            if home.pending.is_empty()
+                && feed.ended_sources.is_empty()
+                && !(feed.selected_author.is_some() && feed.author_ended)
+            {
+                fields.push(
+                    if feed.selected_author.is_some() {
+                        "home EOSE"
+                    } else {
+                        "initial EOSE"
+                    }
+                    .into(),
+                );
             }
             if !home.skipped.is_empty() {
                 fields.push(format!("skipped {}", home.skipped.len()));
@@ -1251,6 +1566,20 @@ fn paint(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Pai
         }
         if continuity.chars().count() > width {
             fields[0] = "! unresolved".into();
+            continuity = fields.join(" ");
+        }
+        if continuity.chars().count() > width && feed.selected_author.is_some() {
+            fields = fields
+                .into_iter()
+                .map(|field| {
+                    field
+                        .replace("author ended", "author end")
+                        .replace("author pending", "a pending")
+                        .replace("author attempt", "a attempt")
+                        .replace("author EOSE", "a EOSE")
+                        .replace("skipped ", "skip ")
+                })
+                .collect();
             continuity = fields.join(" ");
         }
         while fields.len() > 1 && continuity.chars().count() > width {
@@ -1321,6 +1650,25 @@ fn paint(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Pai
             lines[1].1.push_str(&retained);
         }
     }
+    if thread.is_none() && !feed.navigation_notice.is_empty() {
+        let suffix = feed.navigation_notice.as_str();
+        let chosen = [
+            format!("{} · {suffix}", lines[1].1),
+            format!(
+                "{suffix} · selected {}",
+                feed.selected.as_deref().map_or("none", |id| &id[..12])
+            ),
+            suffix.into(),
+            suffix.split(" · ").next().unwrap_or("evicted").into(),
+            "evicted".into(),
+        ];
+        if let Some(label) = chosen
+            .into_iter()
+            .find(|label| whole_field_fits(label, columns))
+        {
+            lines[1].1 = label;
+        }
+    }
     if let Some(notice) = view.thread_notice {
         use crate::thread::Notice;
         let (detail, brief) = match notice {
@@ -1358,7 +1706,13 @@ fn paint(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Pai
                 (body_rows / 3).max(1)
             }
         };
-        let start = view.index().saturating_sub(slots - 1);
+        let step = if sidebar { 5 } else { 3 };
+        let selected_slot = view
+            .viewport_row
+            .map(|row| (row + step / 2) / step)
+            .unwrap_or(slots - 1)
+            .min(slots - 1);
+        let start = view.index().saturating_sub(selected_slot);
         for (index, event) in page.events.iter().enumerate().skip(start).take(slots) {
             let event = event.as_event();
             let selected = index == view.index();
@@ -1499,12 +1853,22 @@ fn paint(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Pai
                 .find(|label| whole_field_fits(label, columns))
                 .unwrap_or_default()
             }
+        } else if is_secondary && feed.selected_author.is_some() {
+            author_status(feed, view, columns, rows < footer)
         } else if columns < 35 || rows < 7 {
             let source_view = if feed.home.is_some() { feed } else { view };
             let notice = if source_view.retry_exhausted && feed.home.is_none() {
                 "Retry limit"
             } else if !source_view.ended_sources.is_empty() {
                 "Source ended"
+            } else if feed.selected_author.is_some() {
+                if feed.author_ended {
+                    "Author ended"
+                } else if feed.author_pending {
+                    "Author pend"
+                } else {
+                    "Author EOSE"
+                }
             } else if let Some(home) = &feed.home {
                 if home.list_id.is_none() {
                     "List pending"
@@ -1645,6 +2009,10 @@ impl Keys {
                 }
                 continue;
             }
+            if self.0 == 0 && byte == b'u' {
+                view.open_author();
+                continue;
+            }
             if self.0 == 0 && byte == b'a' {
                 view.open_secondary();
                 continue;
@@ -1661,6 +2029,7 @@ impl Keys {
                 view.note_offset = 0;
                 view.pending_scroll.clear();
                 view.updates = 0;
+                view.navigation_notice.clear();
                 continue;
             }
             let in_thread = view.thread.is_some();
@@ -1932,6 +2301,7 @@ async fn interact(
                         let n = n?;
                         if n == 0 { return Ok(()); }
                         let size = terminal.size()?;
+                        projection.view.borrow_mut().viewport_size=size;
                         // Confirm only after the exact review frame drained.
                         // A resize or coalesced input needs another confirmation.
                         if bytes[..n] == [25] && pending.is_none() && mouse.idle() {
@@ -1983,6 +2353,7 @@ async fn interact(
                 projection.cache_ready.notify_one();
             }
             let size = terminal.size()?;
+            projection.view.borrow_mut().viewport_size = size;
             projection.view.borrow_mut().refresh_home_deadline();
             let generation = projection.view.borrow().generation;
             if projection.view.borrow().page.is_some() && rendered != Some((size, generation)) {
@@ -2060,6 +2431,7 @@ pub async fn run_tui(mut config: Config, store: EventStore) -> Result<()> {
         } else {
             view.ui_sender = Some(ui_tx);
         }
+        view.author_timeout = config.timeout;
         view.secondary_author = config.secondary.clone();
         view.manual_history = config.manual_history;
     }
@@ -2363,6 +2735,733 @@ mod tests {
                 .contains("FEEDS")
         );
         assert_eq!(view.selected, selected);
+    }
+
+    fn home_for_author(notes: &[VerifiedEvent]) -> View {
+        let mut view = View {
+            author_timeout: Duration::from_secs(1),
+            ..Default::default()
+        };
+        view.home = Some(HomeContext {
+            owner: notes[0].as_event().pubkey.clone(),
+            list_id: Some(notes[0].as_event().id.clone()),
+            authors: 1,
+            pending: BTreeSet::new(),
+            list_sources: BTreeMap::new(),
+            skipped: BTreeSet::new(),
+            deadline: Instant::now() + Duration::from_secs(1),
+            deadline_seen: false,
+        });
+        view.retained_timeline(&page(notes));
+        view
+    }
+    #[test]
+    fn author_detour_discloses_canonical_primary_eviction_fallback() {
+        let rows = page(&notes()).events;
+        for (retained, expected) in [
+            (&rows[2..], Some(&rows[2])),
+            (&rows[..1], Some(&rows[0])),
+            (&rows[..0], None),
+        ] {
+            let mut view = home_for_author(&rows);
+            view.move_by(1);
+            let old = view.selected.clone();
+            view.open_author();
+            view.retained_timeline(&page(retained));
+            assert_eq!(
+                view.selected.as_deref(),
+                expected.map(|event| event.as_event().id.as_str())
+            );
+            assert_eq!(
+                view.secondary.as_ref().unwrap().selected,
+                old,
+                "child movement must remain independent"
+            );
+            view.close_secondary();
+            let wide = String::from_utf8(frame(&view, 120, 28)).unwrap();
+            assert!(wide.contains("selection evicted"));
+            let tiny = String::from_utf8(frame(&view, 13, 8)).unwrap();
+            assert!(tiny.contains("evicted") && tiny.contains("q quit"));
+            Keys::default().consume(b"g", &mut view);
+            assert!(view.navigation_notice.is_empty());
+        }
+    }
+    #[test]
+    fn author_detour_pins_home_anchor_and_shows_retained_range_without_paging() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../dev/fixtures/home.json")).unwrap();
+        let mut store = EventStore::new();
+        for row in fixture["notes"].as_array().unwrap() {
+            store.insert(
+                VerifiedEvent::try_from(
+                    serde_json::from_value::<applecider::event::Event>(row.clone()).unwrap(),
+                )
+                .unwrap(),
+                None,
+                u64::MAX,
+            );
+        }
+        let mut view = home_for_author(&page(&notes()).events);
+        let initial = store.timeline(&Filter::default(), Capacity::new(65536).unwrap());
+        assert_eq!(initial.events.len(), 65);
+        view.retained_timeline(&initial);
+        let anchor = view.page.as_ref().unwrap().events[0].as_event().id.clone();
+        view.open_author();
+        for key in ["during", "after"] {
+            store.insert(
+                VerifiedEvent::try_from(
+                    serde_json::from_value::<applecider::event::Event>(fixture[key].clone())
+                        .unwrap(),
+                )
+                .unwrap(),
+                None,
+                u64::MAX,
+            );
+        }
+        view.retained_timeline(&store.timeline(&Filter::default(), Capacity::new(65536).unwrap()));
+        assert!(!view.pages.used);
+        assert_eq!(view.page.as_ref().unwrap().events[0].as_event().id, anchor);
+        view.close_secondary();
+        let wide = String::from_utf8(frame(&view, 120, 28)).unwrap();
+        assert!(wide.contains("retained 3-52 / 67"), "{wide}");
+    }
+
+    #[test]
+    fn author_source_outcome_survives_primary_updates_and_nested_view() {
+        let rows = notes();
+        let mut projection = Projection::default();
+        *projection.view.borrow_mut() = home_for_author(&rows);
+        projection.view.borrow_mut().open_author();
+        let generation = projection.view.borrow().secondary_generation;
+        projection
+            .author_update(crate::author::Update::Ended(
+                generation,
+                "Author source closed".into(),
+            ))
+            .unwrap();
+        projection.view.borrow_mut().status = "unrelated healthy primary eose".into();
+        projection
+            .view
+            .borrow_mut()
+            .home
+            .as_mut()
+            .unwrap()
+            .skipped
+            .insert("first source".into());
+        Keys::default().consume(b"ua", &mut projection.view.borrow_mut());
+        projection.view.borrow_mut().open_replies(true);
+        for (cols, lines) in [(120, 28), (80, 24), (56, 24), (32, 10), (13, 8)] {
+            let view = projection.view.borrow();
+            let text = String::from_utf8(frame(&view, cols, lines)).unwrap();
+            assert!(
+                text.contains(if cols == 13 {
+                    "Author ended"
+                } else if cols == 32 {
+                    "author end"
+                } else {
+                    "author ended"
+                }),
+                "{text}"
+            );
+            assert!(text.contains("q quit"));
+            if cols == 32 {
+                assert!(text.contains("skip 1"), "{text}");
+            }
+            assert!(
+                text.contains(if matches!(cols, 13 | 32) {
+                    "! unresolved"
+                } else {
+                    "coverage unresolved"
+                }),
+                "{text}"
+            );
+        }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn author_retirement_waits_past_keepalive_and_bounds_stalls() {
+        use applecider::transport::ConnectionState;
+        use futures::StreamExt;
+        let states = futures::stream::iter([
+            ConnectionState::Open,
+            ConnectionState::KeepingAlive {
+                until: Instant::now(),
+            },
+            ConnectionState::Open,
+            ConnectionState::Dormant,
+        ]);
+        crate::author::retirement_trial(states.boxed())
+            .await
+            .unwrap();
+        let stalled = futures::stream::iter([ConnectionState::KeepingAlive {
+            until: Instant::now(),
+        }])
+        .chain(futures::stream::pending());
+        let error = crate::author::retirement_trial(stalled.boxed())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "author demand retirement timed out after 500 ms"
+        );
+        crate::author::retirement_trial(futures::stream::iter([ConnectionState::Stopped]).boxed())
+            .await
+            .unwrap();
+    }
+    #[tokio::test]
+    async fn author_blocked_delivery_is_cancellable() {
+        tokio::time::timeout(Duration::from_secs(1), crate::author::blocked_send_trial())
+            .await
+            .unwrap();
+    }
+
+    fn selected_frame_row(view: &View, columns: usize, rows: usize) -> usize {
+        let bytes = String::from_utf8(frame(view, columns, rows)).unwrap();
+        let marker = bytes.find("> by ").expect("selected heading");
+        let cursor = bytes[..marker].rsplit("\x1b[").nth(1).unwrap();
+        cursor.split(';').next().unwrap().parse::<usize>().unwrap() - 1
+    }
+    #[test]
+    fn author_return_keeps_selected_row_after_intervening_insertion_and_resize() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../dev/fixtures/home.json")).unwrap();
+        let find = |text: &str| {
+            let row = fixture["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|event| event["content"] == text)
+                .unwrap();
+            VerifiedEvent::try_from(
+                serde_json::from_value::<applecider::event::Event>(row.clone()).unwrap(),
+            )
+            .unwrap()
+        };
+        let a = find("HB033");
+        let b = find("HB035");
+        let c = find("HB031");
+        let inserted = find("HB034");
+        let mut view = home_for_author(&[a.clone(), b.clone(), c.clone()]);
+        view.viewport_size = (80, 24);
+        view.move_by(1);
+        assert_eq!(view.selected.as_deref(), Some(b.as_event().id.as_str()));
+        let before = selected_frame_row(&view, 80, 24);
+        assert_eq!(before, 5);
+        view.open_author();
+        view.viewport_size = (120, 28);
+        view.retained_timeline(&page(&[a, b.clone(), c, inserted]));
+        view.viewport_size = (80, 24);
+        view.close_secondary();
+        assert_eq!(view.selected.as_deref(), Some(b.as_event().id.as_str()));
+        assert_eq!(selected_frame_row(&view, 80, 24), before);
+    }
+    #[test]
+    fn author_hidden_selection_resurrection_and_final_fallback_use_departure_key() {
+        let rows = page(&notes()).events;
+        let a = rows[0].clone();
+        let b = rows[1].clone();
+        let c = rows[3].clone();
+        let nearer = rows[2].clone();
+        let mut view = home_for_author(&[a.clone(), b.clone(), c.clone()]);
+        view.move_by(1);
+        view.open_author();
+        view.retained_timeline(&page(&[a.clone(), c.clone()]));
+        view.retained_timeline(&page(&[a.clone(), b.clone(), c.clone()]));
+        view.close_secondary();
+        assert_eq!(view.selected.as_deref(), Some(b.as_event().id.as_str()));
+        assert!(view.navigation_notice.is_empty());
+        view.open_author();
+        view.retained_timeline(&page(&[a.clone(), c.clone()]));
+        view.retained_timeline(&page(&[a, c, nearer.clone()]));
+        let hidden = String::from_utf8(frame(&view, 120, 28)).unwrap();
+        assert!(
+            !hidden.contains("selection evicted"),
+            "primary fallback notice leaked into author view"
+        );
+        view.close_secondary();
+        assert_eq!(
+            view.selected.as_deref(),
+            Some(nearer.as_event().id.as_str())
+        );
+        assert!(view.navigation_notice.contains("nearest older"));
+    }
+    #[tokio::test]
+    async fn author_admission_and_withdrawal_compete_for_one_state() {
+        crate::author::cancellation_competes_with_admission().await;
+        crate::author::prior_cleanup_error_survives_replacement(notes()[0].clone()).await;
+    }
+
+    #[tokio::test]
+    async fn author_thread_cannot_reopen_an_ended_home_session() {
+        use applecider::relay::{ReadRelayFactory, RelayPool};
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+        for bound in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let (closed, closed_rx) = tokio::sync::oneshot::channel();
+            let peer = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = accept_async(socket).await.unwrap();
+                let first: serde_json::Value =
+                    serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(first[0], "REQ");
+                socket.close(None).await.unwrap();
+                while let Some(Ok(message)) = socket.next().await {
+                    if message.is_close() {
+                        break;
+                    }
+                }
+                let _ = closed.send(());
+                let next =
+                    tokio::time::timeout(Duration::from_millis(1650), listener.accept()).await;
+                let Ok(Ok((socket, _))) = next else {
+                    return false;
+                };
+                let mut socket = accept_async(socket).await.unwrap();
+                let next: serde_json::Value =
+                    serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(next[0], "REQ");
+                assert_eq!(
+                    next[2],
+                    serde_json::json!({"#e":["a".repeat(64)],"kinds":[1],"limit":50})
+                );
+                socket
+                    .send(Message::Text(
+                        serde_json::json!(["EOSE", next[1]]).to_string().into(),
+                    ))
+                    .await
+                    .unwrap();
+                while let Some(Ok(message)) = socket.next().await {
+                    if message.is_close() {
+                        break;
+                    }
+                }
+                true
+            });
+            let (pool, network) = RelayPool::new(
+                crate::author::FeedFactory::new(ReadRelayFactory::loopback(), bound),
+                crate::ReadMode::Loopback.pool_config(),
+            )
+            .unwrap();
+            let relay = pool.relay(&url).unwrap();
+            let network = tokio::spawn(network);
+            let (client, owner) = crate::WebSocketClient::open(
+                EventStore::new(),
+                Capacity::new(4).unwrap(),
+                crate::now,
+            );
+            let owner = tokio::spawn(owner);
+            let primary = client
+                .follow(
+                    &relay,
+                    Filter {
+                        authors: Some(vec![notes()[0].as_event().pubkey.clone()]),
+                        kinds: Some(vec![1]),
+                        limit: Some(50),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), closed_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            // Do not consume the primary terminal report before this new call.
+            // The bound socket, rather than a UI status check, must stop demand.
+            let request = client
+                .refresh(
+                    &relay,
+                    crate::thread::filter(&"a".repeat(64)),
+                    Duration::from_secs(2),
+                )
+                .await;
+            drop(primary);
+            client.shutdown();
+            let owner = tokio::time::timeout(Duration::from_secs(3), owner).await;
+            pool.shutdown();
+            let network = tokio::time::timeout(Duration::from_secs(3), network).await;
+            let contact = tokio::time::timeout(Duration::from_secs(3), peer)
+                .await
+                .unwrap()
+                .unwrap();
+            owner.unwrap().unwrap();
+            network.unwrap().unwrap().unwrap();
+            assert_eq!(
+                contact, !bound,
+                "home binding must prevent fresh contact; ordinary control must reconnect"
+            );
+            if bound {
+                assert!(!request.is_ok_and(|report| matches!(
+                    report.end,
+                    Some(applecider::client::FetchEnd::Eose)
+                )));
+            }
+        }
+    }
+
+    #[test]
+    fn author_pending_eose_and_skips_survive_local_denials_and_primary_eose() {
+        let rows = notes();
+        let mut projection = Projection::default();
+        *projection.view.borrow_mut() = home_for_author(&rows);
+        projection.view.borrow_mut().open_author();
+        let generation = projection.view.borrow().secondary_generation;
+        projection
+            .author_update(crate::author::Update::Report(
+                generation,
+                crate::author::Phase::Pending,
+                2,
+                "Author source pending".into(),
+            ))
+            .unwrap();
+        projection.view.borrow_mut().status = "live eose healthy primary".into();
+        Keys::default().consume(b"ua", &mut projection.view.borrow_mut());
+        for (columns, lines) in [(120, 28), (80, 24), (32, 10), (13, 8)] {
+            let view = projection.view.borrow();
+            let text = String::from_utf8(frame(&view, columns, lines)).unwrap();
+            assert!(
+                text.contains(if columns == 13 {
+                    "Author pend"
+                } else {
+                    "Author pending"
+                }),
+                "{text}"
+            );
+            assert!(!text.contains("Initial EOSE"));
+            if columns >= 32 {
+                assert!(
+                    text.contains("skip 2") || text.contains("skipped 2 inputs"),
+                    "{text}"
+                );
+            }
+            assert!(text.contains("q quit"));
+        }
+        projection
+            .author_update(crate::author::Update::Report(
+                generation,
+                crate::author::Phase::Eose,
+                2,
+                "Author source eose".into(),
+            ))
+            .unwrap();
+        let text = String::from_utf8(frame(&projection.view.borrow(), 80, 24)).unwrap();
+        assert!(
+            text.contains("Author EOSE") && text.contains("home EOSE"),
+            "{text}"
+        );
+        projection
+            .author_update(crate::author::Update::Ended(
+                generation,
+                "Author source closed".into(),
+            ))
+            .unwrap();
+        projection
+            .author_update(crate::author::Update::Report(
+                generation,
+                crate::author::Phase::Pending,
+                0,
+                "late pending".into(),
+            ))
+            .unwrap();
+        assert!(projection.view.borrow().author_ended);
+        assert_eq!(projection.view.borrow().author_skipped, 2);
+        assert!(
+            !projection
+                .view
+                .borrow()
+                .secondary
+                .as_ref()
+                .unwrap()
+                .status
+                .contains("late pending")
+        );
+    }
+    #[test]
+    fn author_hint_is_home_only_exact_and_does_not_change_narrow_priorities() {
+        let rows = notes();
+        let mut home = home_for_author(&rows);
+        assert_eq!(
+            shortcuts(&home, &home, 119),
+            "j/k ↑/↓ move · Enter replies · n nested · g newest · q quit · v full · [/] pages · u author"
+        );
+        assert_eq!(
+            shortcuts(&home, &home, 79),
+            "q quit j/k move [/] pages t replies n nested g newest v full u author"
+        );
+        for (width, expected) in [
+            (
+                62,
+                "q quit j/k move [/] pages t replies n nested g newest v full",
+            ),
+            (55, "q quit j/k move [/] pages t replies n nested g newest"),
+            (12, "q quit · j/k"),
+        ] {
+            assert_eq!(shortcuts(&home, &home, width), expected);
+        }
+        for selected in [None, Some("f".repeat(64))] {
+            home.selected = selected;
+            assert!(!shortcuts(&home, &home, 119).contains("u author"));
+        }
+        let mut ordinary = View::default();
+        ordinary.retained_timeline(&page(&rows));
+        assert!(!shortcuts(&ordinary, &ordinary, 119).contains("u author"));
+        home.selected = Some(rows[0].as_event().id.clone());
+        home.open_author();
+        assert!(!shortcuts(&home, home.active_child().unwrap(), 119).contains("u author"));
+    }
+    #[test]
+    fn author_back_commits_fallback_and_new_identity_resets_scroll() {
+        use nostr::prelude::{EventBuilder, FinalizeEvent, Keys as NostrKeys, Kind, Timestamp};
+        let key = NostrKeys::generate();
+        let make = |time, content: String| {
+            VerifiedEvent::try_from(
+                serde_json::from_value::<applecider::event::Event>(
+                    serde_json::to_value(
+                        EventBuilder::new(Kind::TextNote, content)
+                            .custom_created_at(Timestamp::from_secs(time))
+                            .finalize(&key)
+                            .unwrap(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let a = make(100, "newest".into());
+        let b = make(90, "selected".into());
+        let c = make(70, "line\n".repeat(500));
+        let nearer = make(80, "later nearer".into());
+        let mut view = home_for_author(&[a.clone(), b, c.clone()]);
+        view.move_by(1);
+        view.open_author();
+        view.retained_timeline(&page(&[a.clone(), c.clone()]));
+        view.close_secondary();
+        assert_eq!(view.selected.as_deref(), Some(c.as_event().id.as_str()));
+        Keys::default().consume_sized(b"vJJ", &mut view, 80);
+        let offset = view.note_offset;
+        assert!(offset > 0);
+        view.retained_timeline(&page(&[a.clone(), nearer.clone(), c.clone()]));
+        assert_eq!(view.selected.as_deref(), Some(c.as_event().id.as_str()));
+        assert_eq!(
+            view.note_offset, offset,
+            "later nearer row stole full-note scroll"
+        );
+        view.retained_timeline(&page(&[a, nearer.clone()]));
+        assert_eq!(
+            view.selected.as_deref(),
+            Some(nearer.as_event().id.as_str())
+        );
+        assert_eq!(view.note_offset, 0, "changed identity kept prior scroll");
+    }
+
+    #[test]
+    fn author_compact_status_keeps_quit_when_shortcuts_do_not_have_a_row() {
+        let rows = notes();
+        let mut view = home_for_author(&rows);
+        view.open_author();
+        for (columns, rows) in [(80, 2), (32, 2), (13, 2), (2, 2)] {
+            let text = String::from_utf8(frame(&view, columns, rows)).unwrap();
+            assert!(
+                text.contains(if columns == 2 { "q" } else { "q quit" }),
+                "{text}"
+            );
+            if columns >= 32 {
+                assert!(text.contains("Author"), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn author_action_requires_exact_current_verified_selection() {
+        let rows = notes();
+        for selected in [None, Some("f".repeat(64))] {
+            let mut view = home_for_author(&rows);
+            view.selected = selected;
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+            view.ui_sender = Some(tx);
+            Keys::default().consume(b"u", &mut view);
+            assert!(view.secondary.is_none());
+            assert!(rx.try_recv().is_err());
+        }
+        let mut view = home_for_author(&rows);
+        view.move_by(1);
+        let selected = view.selected.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        view.ui_sender = Some(tx);
+        Keys::default().consume(b"u", &mut view);
+        assert_eq!(view.secondary.as_ref().unwrap().selected, selected);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            crate::ui_command::Command::Author { note: Some(_), .. }
+        ));
+    }
+    #[test]
+    fn author_thread_requires_exact_child_selection_and_carries_generation() {
+        let rows = notes();
+        for selected in [None, Some("f".repeat(64))] {
+            let mut view = home_for_author(&rows);
+            view.open_author();
+            view.secondary.as_mut().unwrap().selected = selected;
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+            view.commands = Some(tx);
+            Keys::default().consume(b"n", &mut view);
+            assert!(view.thread.is_none());
+            assert!(rx.try_recv().is_err());
+        }
+        let mut view = home_for_author(&rows);
+        let selected = view.selected.clone().unwrap();
+        view.open_author();
+        let author_generation = view.secondary_generation;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        view.commands = Some(tx);
+        Keys::default().consume(b"n", &mut view);
+        assert!(
+            matches!(rx.try_recv().unwrap(), crate::thread::Command::AuthorOpen { author_generation: actual, root, .. } if actual == author_generation && root.as_event().id == selected)
+        );
+    }
+    #[test]
+    fn author_actions_in_disabled_modes_make_no_request() {
+        let rows = notes();
+        for mode in 0..4 {
+            let mut view = home_for_author(&rows);
+            match mode {
+                0 => view.home = None,
+                1 => view.full_note = true,
+                2 => view.thread = Some(Box::default()),
+                _ => view.secondary = Some(Box::default()),
+            }
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+            view.ui_sender = Some(tx);
+            Keys::default().consume(b"u", &mut view);
+            assert!(rx.try_recv().is_err());
+            assert!(view.selected_author.is_none());
+        }
+    }
+    #[test]
+    fn author_old_callbacks_are_inert_after_a_b_a() {
+        let rows = notes();
+        let key = rows[0].as_event().pubkey.clone();
+        let mut projection = Projection::default();
+        *projection.view.borrow_mut() = home_for_author(&rows);
+        projection.view.borrow_mut().open_author();
+        let first = projection.view.borrow().secondary_generation;
+        projection.view.borrow_mut().close_secondary();
+        projection.view.borrow_mut().open_author();
+        let current = projection.view.borrow().secondary_generation;
+        assert_ne!(first, current);
+        projection
+            .author_update(crate::author::Update::Report(
+                first,
+                crate::author::Phase::Pending,
+                0,
+                "stale".into(),
+            ))
+            .unwrap();
+        projection
+            .author_update(crate::author::Update::Page(first, key.clone(), page(&[])))
+            .unwrap();
+        assert!(
+            !projection
+                .view
+                .borrow()
+                .secondary
+                .as_ref()
+                .unwrap()
+                .page
+                .as_ref()
+                .unwrap()
+                .events
+                .is_empty()
+        );
+        assert!(
+            !projection
+                .view
+                .borrow()
+                .secondary
+                .as_ref()
+                .unwrap()
+                .status
+                .contains("stale")
+        );
+        projection
+            .author_update(crate::author::Update::Report(
+                current,
+                crate::author::Phase::Pending,
+                0,
+                "current".into(),
+            ))
+            .unwrap();
+        assert_eq!(
+            projection.view.borrow().secondary.as_ref().unwrap().status,
+            "current"
+        );
+        crate::author::old_admission_cannot_authorize_reopened_generation(rows[0].clone());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn author_late_local_admission_creates_no_socket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (client, owner) =
+            crate::WebSocketClient::open(EventStore::new(), Capacity::new(1).unwrap(), crate::now);
+        let (_stop, stopped) = tokio::sync::oneshot::channel();
+        let mut admission = Box::pin(crate::author::admission_trial(
+            client.clone(),
+            url,
+            notes()[0].clone(),
+            Instant::now() + Duration::from_secs(1),
+            stopped,
+        ));
+        assert!(futures::poll!(&mut admission).is_pending());
+        tokio::time::advance(Duration::from_millis(1001)).await;
+        let owner = tokio::spawn(owner);
+        client
+            .timeline(&Filter::default(), Capacity::new(1).unwrap())
+            .await
+            .unwrap();
+        let outcome = admission.await.unwrap();
+        client.shutdown();
+        owner.await.unwrap();
+        assert!(outcome.as_deref().is_some_and(|s| s.contains("expired")));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+    #[tokio::test(start_paused = true)]
+    async fn author_withdrawn_before_owner_grant_is_successful_and_zero_wire() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (client, owner) =
+            crate::WebSocketClient::open(EventStore::new(), Capacity::new(1).unwrap(), crate::now);
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let mut admission = Box::pin(crate::author::admission_trial(
+            client.clone(),
+            url,
+            notes()[0].clone(),
+            Instant::now() + Duration::from_secs(1),
+            stopped,
+        ));
+        assert!(futures::poll!(&mut admission).is_pending());
+        stop.send(()).unwrap();
+        assert_eq!(admission.await.unwrap(), None);
+        let owner = tokio::spawn(owner);
+        client
+            .timeline(&Filter::default(), Capacity::new(1).unwrap())
+            .await
+            .unwrap();
+        client.shutdown();
+        owner.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), listener.accept())
+                .await
+                .is_err()
+        );
     }
 
     #[test]
@@ -3616,6 +4715,9 @@ mod tests {
                         assert_eq!(generation, i + 1);
                     }
                     crate::thread::Command::Close => assert_eq!(i % 2, 1),
+                    crate::thread::Command::AuthorOpen { .. } => {
+                        panic!("ordinary feed cannot grant an author thread")
+                    }
                 }
             }
             peak

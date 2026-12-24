@@ -19,6 +19,12 @@ pub(crate) enum Command {
         root: VerifiedEvent,
         nested: bool,
     },
+    AuthorOpen {
+        generation: u64,
+        author_generation: u64,
+        root: VerifiedEvent,
+        nested: bool,
+    },
     Close,
 }
 #[derive(Clone)]

@@ -57,8 +57,8 @@ The heading identifies the list owner and selected list. Each row retains its
 own author and timestamp; the owner supplies no borrowed profile label. No
 profile requests or watches run. Use local retained pages, full-note viewing and
 direct/nested conversations as in the ordinary terminal feed. A conversation-only
-author stays outside the home feed. History, secondary, reconnect, drafts and
-persistence remain unavailable in home mode.
+author stays outside the home feed. History, configured secondary, reconnect,
+drafts and persistence remain unavailable in home mode.
 
 The warning reports pending initial sources, including a silent source after the
 startup deadline, and interrupted sources. EOSE does not establish complete
@@ -83,3 +83,60 @@ independent altered-wire and frame controls. After building, run
 then repeat with `-O` and another fresh directory. The signed two-peer cases
 require all 65 retained IDs, nested replies, distinct reopen IDs, stale callback
 exclusion, complete narrow fields, cancellation, refusal diagnostics and cleanup.
+
+## Explicit author view
+
+In live home only, select a verified note and press `u`. Pipsqueak opens a new
+connection to the first configured source and asks for exactly
+`{"authors":[SELECTED_PUBLIC_KEY],"kinds":[1],"limit":50}`. The source learns that
+author. Names, hints, selection, mouse clicks and resize never grant this request.
+There are no profile, history or automatic reconnect requests. A configured `a`
+secondary in ordinary author mode keeps its existing rules.
+
+The author starts at the chosen note when retained. Its selection and retained
+pages are independent. Primary arrivals continue in the same store. Back preserves
+the home selection, retained page anchor, usable selected-row offset and arrival
+count. The selected ID and ordering key remain the departure basis while hidden,
+including if that ID temporarily disappears and returns. Inserting a note between
+the page anchor and selection adjusts the display start instead of moving the
+selected row. A changed grid uses the nearest available row. New notes above a pinned
+anchor stay reachable with `g`, which returns home newest and clears that count.
+If the home selection or anchor is absent in the current retained snapshot,
+the affected view discloses the loss and uses
+the closest older retained note in timestamp-descending, ID-ascending order. It
+uses the closest newer note only when no older note remains. Back commits that
+chosen fallback, so a nearer note arriving afterward cannot steal it. A later
+selection identity change resets full-note scrolling. An empty store has no
+selected note. Local pages cannot establish complete history.
+
+Within the author, Enter/`t` and `n` use the existing finite direct/nested window
+on the original first-source connection only, with
+`{"#e":[SELECTED_NOTE_ID],"kinds":[1],"limit":50}`. Replies may have other authors. If the original first session ends, an author
+thread is refused rather than opening a replacement socket or using another
+source. Ordinary `--author` reconnect rules are unchanged.
+Back first leaves the thread, then closes the author. `g` closes both and returns
+home newest. A stale or missing selection cannot authorize a request. Closed
+views ignore callbacks, even after reopening the same author.
+
+Each explicit `u` has the configured duration from that action through local SDK
+admission. The dedicated transport stays inert until a timely grant is accepted.
+Admission and withdrawal compete for one state. A withdrawn stage cannot rearm;
+failed or withdrawn staging starts no socket. An accepted author remains active
+until close or source failure. It never silently retries. Another author waits
+for the old driver to join. Source outcomes remain scoped to the author. Pending, EOSE and ended state remain
+visible through unrelated primary updates and local action refusals. The author
+status counts skipped inputs as the sum of store drops, invalid, unmatched,
+future-dated and undecodable inputs reported by its SDK read. This is not a count
+of omitted notes or complete history. A live EOSE is not a closed subscription.
+
+Dedicated author transport accepts at most 65,536 bytes per message and frame,
+uses a 100 ms idle timeout and a 250 ms WebSocket close bound. After cancellation,
+the caller watches latest lifecycle state without adding demand, waits at most
+500 ms for natural retirement, then shuts down and joins the pool. KeepingAlive
+is not an acknowledgment. A stalled transport can still lose a CLOSE; no remote
+delivery acknowledgment is claimed. Main feed settings and deadlines stay intact.
+
+Run `python3 -B dev/check-home --binary BINARY --out NEW_DIRECTORY` and repeat
+with `-O`. The author case verifies source-scoped connections, exact filters,
+signed note selection, nested reply and primary progress, anchored return,
+explicit newest, retired-ID probes, a second author, cleanup and restoration.

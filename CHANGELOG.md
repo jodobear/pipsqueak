@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+- In live home, press `u` on a selected verified note to open its author on the
+  first configured source. This creates one separate bounded connection. Back
+  restores the home selection and visible position when retained and space permits.
+  Eviction shows a visible fallback while the primary feed progresses.
+  No follow-list change, history request or automatic reconnect.
+
 - Select visible note bodies with a left mouse press. Selection grants no network
   request, thread opening or draft approval. Keyboard navigation stays available.
   Truncated reports can consume keys; use Escape then q to quit. After the timed

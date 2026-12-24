@@ -1,5 +1,8 @@
 """Independent wire, retained-order and frame checks for synthetic home peers."""
 from layout_oracle import validated_reading_offset
+from layout_oracle import FEED_HELP
+HOME_HELP = {**FEED_HELP, 120: FEED_HELP[120] + ' · u author',
+             80: FEED_HELP[80] + ' u author'}
 import json
 import re
 from terminal_vt import require
@@ -10,7 +13,7 @@ def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False)
 
 
-def request_role(message, owner, authors, roots):
+def request_role(message, owner, authors, roots, *, source=None, author=None, author_root=None):
     require(type(message) is list and len(message) == 3 and message[0] == 'REQ',
             'one filter per home request')
     require(type(message[1]) is str and 1 <= len(message[1]) <= 64,
@@ -24,17 +27,43 @@ def request_role(message, owner, authors, roots):
         require(set(query) == {'#e', 'kinds', 'limit'}, 'home thread fields')
         require(query['kinds'] == [1] and query['limit'] == 50, 'home thread kind/bound')
         require(type(query['#e']) is list and len(query['#e']) == 1
-                and query['#e'][0] in roots, 'selected verified home root')
-        return 'thread:' + query['#e'][0]
+                and type(query['#e'][0]) is str, 'one verified thread root')
+        root = query['#e'][0]
+        if author is not None and author_root is not None and root == author_root:
+            require(source == 0, 'author thread only on first home source')
+            return 'author-thread:' + root
+        require(root in roots, 'selected verified home root')
+        return 'thread:' + root
     require(set(query) == {'authors', 'kinds', 'limit'}, 'home list/feed fields')
     require(type(query.get('authors')) is list
             and all(type(key) is str for key in query['authors']), 'home author vector')
     if canonical(query) == canonical(dict(authors=[owner], kinds=[3], limit=1)):
         return 'list'
+    if author is not None and canonical(query) == canonical(dict(authors=[author], kinds=[1], limit=50)):
+        require(source == 0, 'author follow only on first home source')
+        return 'author'
     require(bool(authors), 'empty home list cannot grant note interest')
     require(canonical(query) == canonical(dict(authors=authors, kinds=[1], limit=50)),
             'exact frozen home feed scope')
     return 'feed'
+
+
+def check_author_connection(role, connection, primary_connection, author_connection):
+    if role == 'author':
+        require(author_connection is not None and connection == author_connection
+                and connection != primary_connection, 'author requires its fresh first-source connection')
+    elif role.startswith('author-thread:'):
+        require(primary_connection is not None and connection == primary_connection,
+                'author thread requires the original first home feed connection')
+
+
+def close_subscription(message, connection, roles, closes):
+    require(type(message) is list and len(message) == 2 and message[0] == 'CLOSE'
+            and type(message[1]) is str, 'malformed home CLOSE')
+    key = (connection, message[1])
+    require(key in roles, 'CLOSE without REQ on this home connection')
+    require(key not in closes, 'duplicate CLOSE on this home connection')
+    return key
 
 
 def ordered(rows, authors):
@@ -64,6 +93,14 @@ def selected(screen, event, narrow=False):
         require('selected ' + event['id'][:12] in screen.row_text(screen.grid[1]),
                 'selected home ID differs')
     reverse_selected(screen)
+
+
+def completed_selection(screen, raw, event):
+    footer = screen.row_text(screen.grid[-1]).rstrip()
+    end = f'\x1b[{screen.rows};1H{footer}\x1b[0m'.encode()
+    require(not screen.pending and not screen.style and raw.endswith(end),
+            'selected note frame is incomplete')
+    selected(screen, event)
 
 
 def visible_rows(screen, rows):
