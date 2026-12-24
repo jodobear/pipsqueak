@@ -404,6 +404,7 @@ class VerdictTests(unittest.TestCase):
                 column += 1
         put(0, 0, 'Pipsqueak / verified feed')
         put(1, 0, 'selected ' + events[selected]['id'][:12])
+        put(27, 0, check.FEED_HELP[120])
         for row in range(2, 26):
             put(row, 0, {2: 'FEEDS', 4: 'g newest'}.get(row, '').ljust(18) + '│ ')
         for index, event in enumerate(events):
