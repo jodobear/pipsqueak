@@ -143,6 +143,22 @@ metadata labels depth 0, direct replies depth 1 with indented content. Enter wit
 this direct-only view does not recursively open another level. Escape returns
 to feed. `t`/`b` provide alternate open/close keys. Outside the editor, `q` quits.
 Ctrl-C and Ctrl-D quit even while editing.
+
+An unmodified left mouse press on visible note body text selects that verified
+note. It does not open a thread, author, link or draft, and makes no request.
+Metadata, blank cells and the sidebar do not select. Wheel, motion and release
+reports are ignored. Keyboard selection stays available. Mouse reports inside
+an active editor do not become draft text or confirmation.
+
+Mouse input is bounded and tied to the completed frame where its first byte
+arrived. A resize, view change or pending repaint invalidates a fragmented click.
+An unfinished report consumes input until `M`/`m` or Escape, Ctrl-G, Ctrl-C/D or a
+signal. If `q` is swallowed by a truncated report, press Escape then `q`.
+A lone Escape keeps its 50 ms timer. The first following `[` waits at most one
+more existing tick to distinguish a delayed mouse prefix from paging. After that
+second boundary paging may already have happened, but a following mouse tail
+still cannot activate a command. This does not guarantee arbitrary-delay input
+recovery. Ordinary standalone bracket paging is unchanged.
 SIGINT, SIGTERM and SIGHUP also request shutdown. Handlers register before raw
 mode entry. Resize uses the existing 50 ms poll when output drains; full-note reflow adds
 work proportional to the accepted note size. Small terminals
