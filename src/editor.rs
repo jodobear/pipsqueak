@@ -85,7 +85,14 @@ impl Editor {
     }
 
     pub fn raw_sequence(&self) -> bool {
-        self.pasted || self.control || self.prefix != 0
+        self.pasted
+    }
+
+    pub fn mouse_report(&mut self) {
+        // An actual report interrupts a previous keyboard prefix, but never
+        // cancels or edits a draft. Pasted bytes bypass the mouse decoder.
+        self.prefix = 0;
+        self.control = false;
     }
 
     pub fn permits_mouse(&self) -> bool {

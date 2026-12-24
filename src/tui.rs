@@ -1807,7 +1807,14 @@ fn consume_input(
             size,
             generation: view.generation,
         });
-        match mouse.feed(byte, stamp) {
+        let input = mouse.feed(byte, stamp);
+        if mouse.take_report_start() {
+            keys.0 = 0;
+            if let Some(editor) = &mut view.editor {
+                editor.mouse_report();
+            }
+        }
+        match input {
             mouse::Input::Byte(byte) => ordinary.push(byte),
             mouse::Input::Keys(bytes) => {
                 if bytes == [27] {

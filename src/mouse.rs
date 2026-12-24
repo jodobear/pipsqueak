@@ -17,10 +17,13 @@ pub(super) struct Mouse {
     first: Option<Stamp>,
     malformed: bool,
     legacy_remaining: usize,
+    report_start: bool,
+    // 1: timed Escape, 2: held bracket, 3: bracket already released.
+    after_escape: u8,
 }
 impl Mouse {
     pub fn idle(&self) -> bool {
-        self.bytes.is_empty()
+        self.bytes.is_empty() && self.after_escape != 2
     }
     pub fn cancel(&mut self) {
         self.reset();
@@ -30,23 +33,43 @@ impl Mouse {
         self.first = None;
         self.malformed = false;
         self.legacy_remaining = 0;
+        self.report_start = false;
+        self.after_escape = 0;
     }
     pub fn invalidate(&mut self) {
         self.first = None;
+    }
+    pub fn take_report_start(&mut self) -> bool {
+        std::mem::take(&mut self.report_start)
     }
     pub fn feed(&mut self, byte: u8, stamp: Option<Stamp>) -> Input {
         if !self.idle() && self.first != stamp {
             self.invalidate();
         }
-        if self.legacy_remaining > 0 {
-            self.legacy_remaining -= 1;
-            if self.legacy_remaining == 0 {
-                self.reset();
+        // A timed Escape leaves one bounded chance to recognize its mouse tail.
+        if byte != 27 && self.bytes.is_empty() && self.after_escape != 0 {
+            let phase = std::mem::take(&mut self.after_escape);
+            if phase == 1 && byte == b'[' {
+                self.after_escape = 2;
+                return Input::Pending;
             }
-            return Input::Pending;
+            if phase >= 2 && matches!(byte, b'M' | b'<') {
+                self.bytes.extend_from_slice(b"\x1b[");
+                self.bytes.push(byte);
+                self.first = None; // A timed-out prefix can never select a row.
+                self.legacy_remaining = if byte == b'M' { 3 } else { 0 };
+                self.report_start = true;
+                return Input::Pending;
+            }
+            if phase == 2 {
+                return Input::Keys(vec![b'[', byte]);
+            }
         }
+        // Escape cannot be an X10 coordinate. It starts a new input episode.
         if byte == 27 {
-            let prior = if self.bytes.len() < 3 {
+            let prior = if self.after_escape == 2 {
+                vec![b'[']
+            } else if self.bytes == [27] {
                 self.bytes.clone()
             } else {
                 Vec::new()
@@ -60,42 +83,81 @@ impl Mouse {
                 Input::Keys(prior)
             };
         }
+        if self.legacy_remaining > 0 {
+            self.legacy_remaining -= 1;
+            if self.legacy_remaining == 0 {
+                self.reset();
+            }
+            return Input::Pending;
+        }
         if self.idle() {
             return Input::Byte(byte);
         }
-        if self.bytes.len() == 2 && byte == b'M' {
-            self.bytes.push(byte);
-            self.legacy_remaining = 3;
-            self.invalidate();
-            return Input::Pending;
-        }
-        if self.bytes.len() < 3 {
-            let expected = if self.bytes.len() == 1 { b'[' } else { b'<' };
-            self.bytes.push(byte);
-            if byte == expected {
-                return Input::Pending;
-            }
-            let keys = self.bytes.clone();
-            self.reset();
-            return Input::Keys(keys);
-        }
-        if matches!(byte, b'M' | b'm') {
-            let point =
-                if byte == b'M' && !self.malformed && self.first.is_some() && self.first == stamp {
+        if self.bytes.starts_with(b"\x1b[<") {
+            if matches!(byte, b'M' | b'm') {
+                let point = if byte == b'M'
+                    && !self.malformed
+                    && self.first.is_some()
+                    && self.first == stamp
+                {
                     self.point()
                 } else {
                     None
                 };
-            self.reset();
-            return point.map_or(Input::Pending, |(column, row)| Input::Press { column, row });
+                self.reset();
+                return point.map_or(Input::Pending, |(column, row)| Input::Press { column, row });
+            }
+            self.malformed |= !byte.is_ascii_digit() && byte != b';';
+            if self.bytes.len() < 32 {
+                self.bytes.push(byte);
+            } else {
+                self.malformed = true;
+            }
+            return Input::Pending;
         }
-        self.malformed |= !byte.is_ascii_digit() && byte != b';';
         if self.bytes.len() < 32 {
             self.bytes.push(byte);
         } else {
             self.malformed = true;
         }
+        if self.bytes.len() == 2 {
+            if matches!(byte, b'[' | b'O') {
+                return Input::Pending;
+            }
+            return self.keyboard_sequence();
+        }
+        if self.bytes[1] == b'O' {
+            return self.keyboard_sequence();
+        }
+        if self.bytes.len() == 3 {
+            if byte == b'M' {
+                self.legacy_remaining = 3;
+                self.invalidate();
+                self.report_start = true;
+                return Input::Pending;
+            }
+            if byte == b'<' {
+                self.report_start = true;
+                return Input::Pending;
+            }
+        }
+        if (0x40..=0x7e).contains(&byte) {
+            return self.keyboard_sequence();
+        }
         Input::Pending
+    }
+    fn keyboard_sequence(&mut self) -> Input {
+        let bytes = if self.malformed {
+            Vec::new()
+        } else {
+            self.bytes.clone()
+        };
+        self.reset();
+        if bytes.is_empty() {
+            Input::Pending
+        } else {
+            Input::Keys(bytes)
+        }
     }
     fn point(&self) -> Option<(usize, usize)> {
         let mut fields = self.bytes[3..].split(|&b| b == b';');
@@ -122,21 +184,22 @@ impl Mouse {
         }
         Some((x - 1, y - 1))
     }
-    // Only an ambiguous ordinary Escape prefix returns to the keyboard parser.
-    // Recognized mouse reports remain inert during editing across timer ticks.
-    pub fn expire(&mut self, editing: bool) -> Vec<u8> {
-        if self.legacy_remaining > 0 {
+    // Ordinary lone Escape keeps its existing timer. Complete control sequences,
+    // including known mouse reports, have one byte owner across timer ticks.
+    pub fn expire(&mut self, _editing: bool) -> Vec<u8> {
+        if self.bytes.len() >= 2 {
             return Vec::new();
         }
-        if editing && self.bytes.starts_with(b"\x1b[<") {
+        if self.after_escape == 2 {
+            self.after_escape = 3;
+            return vec![b'['];
+        }
+        if self.bytes.is_empty() {
             return Vec::new();
         }
-        let keys = if self.bytes.len() < 3 {
-            self.bytes.clone()
-        } else {
-            Vec::new()
-        };
+        let keys = self.bytes.clone();
         self.reset();
+        self.after_escape = 1;
         keys
     }
 }
@@ -156,6 +219,57 @@ mod tests {
             .map(|&b| mouse.feed(b, frame))
             .filter(|x| *x != Input::Pending)
             .collect()
+    }
+    #[test]
+    fn timed_escape_mouse_tail_has_one_extra_bracket_tick() {
+        for tail in [b"M t$".as_slice(), b"<0;23;9M"] {
+            for split in 0..=tail.len() {
+                let mut mouse = Mouse::default();
+                send(&mut mouse, b"\x1b", stamp(1));
+                assert_eq!(mouse.expire(false), b"\x1b");
+                assert!(send(&mut mouse, b"[", stamp(1)).is_empty());
+                assert!(!mouse.idle());
+                assert!(send(&mut mouse, &tail[..split], stamp(1)).is_empty());
+                assert!(send(&mut mouse, &tail[split..], stamp(1)).is_empty());
+                assert_eq!(send(&mut mouse, b"q", stamp(1)), vec![Input::Byte(b'q')]);
+            }
+        }
+    }
+    #[test]
+    fn released_bracket_pages_once_but_delayed_mouse_tail_stays_inert() {
+        for tail in [b"M t$".as_slice(), b"<0;23;9M"] {
+            let mut mouse = Mouse::default();
+            send(&mut mouse, b"\x1b", stamp(1));
+            assert_eq!(mouse.expire(false), b"\x1b");
+            send(&mut mouse, b"[", stamp(1));
+            assert_eq!(mouse.expire(false), b"[");
+            assert!(mouse.expire(false).is_empty());
+            assert!(send(&mut mouse, tail, stamp(1)).is_empty());
+            assert_eq!(send(&mut mouse, b"q", stamp(1)), vec![Input::Byte(b'q')]);
+        }
+    }
+    #[test]
+    fn held_bracket_preserves_next_key_and_fresh_escape() {
+        for next in [b'q', b']', b'j'] {
+            let mut mouse = Mouse::default();
+            assert_eq!(send(&mut mouse, b"[", stamp(1)), vec![Input::Byte(b'[')]);
+            send(&mut mouse, b"\x1b", stamp(1));
+            mouse.expire(false);
+            send(&mut mouse, b"[", stamp(1));
+            assert_eq!(
+                send(&mut mouse, &[next], stamp(1)),
+                vec![Input::Keys(vec![b'[', next])]
+            );
+        }
+        let mut mouse = Mouse::default();
+        send(&mut mouse, b"\x1b", stamp(1));
+        mouse.expire(false);
+        send(&mut mouse, b"[", stamp(1));
+        assert_eq!(
+            send(&mut mouse, b"\x1b", stamp(1)),
+            vec![Input::Keys(vec![b'['])]
+        );
+        assert_eq!(mouse.expire(false), b"\x1b");
     }
     #[test]
     fn fragmented_press_uses_first_completed_frame() {
