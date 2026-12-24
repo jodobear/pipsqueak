@@ -55,6 +55,10 @@ jobs:
         run: |
           python3 -B dev/test-layout.py
           python3 -O -B dev/test-layout.py
+      - name: Home caller controls
+        run: |
+          python3 -B dev/test-home.py
+          python3 -O -B dev/test-home.py
       - name: Mouse parser controls
         run: |
           python3 -B dev/test-mouse.py
@@ -91,6 +95,8 @@ jobs:
           python3 -B dev/check-hierarchy --out "$work/hierarchy" -- "$binary"
           python3 -B dev/check-mouse --out "$work/mouse" -- "$binary"
           python3 -O -B dev/check-mouse --out "$work/mouse-optimized" -- "$binary"
+          python3 -B dev/check-home --binary "$binary" --out "$work/home"
+          python3 -O -B dev/check-home --binary "$binary" --out "$work/home-optimized"
       - name: Validate candidate revision
         if: inputs.sdk_sha != ''
         env:
