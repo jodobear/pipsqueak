@@ -1,0 +1,649 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pipsqueak · Reader and keyboard study</title>
+<style>
+*{box-sizing:border-box}
+html,body,main{margin:0;background:transparent;color:var(--foreground,#253c34);font:14px/1.5 var(--font-sans,system-ui)}
+main{max-width:1040px;margin:auto}
+button,select{font:inherit;color:inherit;border:0;padding:0;background:none;cursor:pointer}
+button:focus-visible,select:focus-visible{outline:2px solid currentColor;outline-offset:-2px}
+nav,.options,header,.line,footer,.meta,.row{display:flex;align-items:center;gap:10px}
+nav,.options{flex-wrap:wrap;gap:5px;font-size:13px;margin:0 0 12px}
+nav button,select,.options button{padding:4px 8px;border-radius:5px;border:1px solid var(--border,#aab6b1)}
+select{background:var(--background,#fff)}
+button[aria-pressed=true],nav button:hover,.options button:hover{border-color:currentColor;font-weight:600}
+.end,time{margin-left:auto}
+main{padding:0}
+.options{margin:11px 0 0}
+p{margin:9px 0;font-size:13px}
+#terminal{font:13px/1.5 'DejaVu Sans Mono',monospace;color:#edf1ef;background:#030404;
+ --accent:#87eac1;--soft:#a0aca7;--edge:#202724;--wash:#0b1b15;--warn:#f1bc75;
+ border-radius:var(--radius,6px);overflow:hidden;container-type:inline-size;margin:auto;outline:none}
+#terminal.narrow{max-width:430px}
+#terminal.mono{--accent:#fff;--soft:#ccc;--edge:#393939;--wash:#202020;--warn:#fff;background:#000;color:#fff}
+.mono .art{filter:grayscale(1)}
+#terminal button:hover{text-decoration:underline}
+header{border-bottom:1px solid var(--edge);min-height:50px;gap:0}
+.brand,aside{width:23%;min-width:154px;max-width:202px;flex-shrink:0}
+.brand{text-align:left;padding-left:17px;font-weight:bold;letter-spacing:-.3px}
+.brand svg{width:21px;vertical-align:middle;color:var(--accent);margin-right:8px}
+.line{padding:0 18px;flex:1;min-width:0;flex-wrap:wrap;gap:4px 12px}
+.line b{font-size:14px}
+.muted,small,time,footer,.activity{color:var(--soft);font-size:12px}
+.hot,kbd,.active{color:var(--accent);font:inherit}
+.hot{font-size:12px}
+.workspace{display:flex;height:489px}
+aside{padding:0 12px 14px;border-right:1px solid var(--edge);overflow-y:auto;scrollbar-width:thin}
+.railTitle{color:var(--soft);text-transform:uppercase;letter-spacing:1.3px;font-size:11px;margin:20px 5px 8px}
+aside button{display:block;text-align:left;padding:6px 5px;width:100%}
+.active{background:var(--wash);font-weight:bold}
+aside .info{padding:3px 5px 12px;overflow-wrap:anywhere}
+.info b{font-weight:normal;display:block;margin-bottom:4px}
+.info:last-of-type{padding-bottom:4px}
+aside .tool{padding-block:5px;font-size:12px;color:var(--accent)}
+section{flex:1;min-width:0;display:flex;flex-direction:column}
+.focus{position:relative}
+.focus:before{content:'';position:absolute;inset:0 0 auto;height:2px;background:var(--accent);z-index:1}
+.list{overflow:auto;min-height:0;scrollbar-width:thin;scrollbar-color:#40504a transparent}
+article{position:relative;border-bottom:1px solid var(--edge);border-left:3px solid transparent;padding:13px 19px 14px}
+article.chosen{border-left-color:var(--accent);background:var(--wash)}
+.chosen:before{content:'›';position:absolute;left:5px;color:var(--accent);font-weight:bold}
+.meta{gap:9px}
+.meta b{letter-spacing:-.2px}
+.copy{max-width:70ch;display:block;text-align:left;margin:6px 0 0;overflow-wrap:anywhere;cursor:pointer}
+.art{display:block;width:min(100%,580px);margin-top:10px}
+.activity{margin-top:9px;word-spacing:1px}
+.depth{padding-left:36px}
+.depth:after{content:'↳';position:absolute;left:17px;top:13px;color:var(--soft)}
+.scan{display:grid;grid-template-columns:4ch 12ch 1fr;gap:8px;align-items:center;padding-block:10px}
+.scan time{margin:0}
+.scan .copy{margin:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.preview{border-top:1px solid var(--edge);padding:13px 20px 18px;margin-top:auto;overflow:auto;max-height:48%;flex-shrink:0}
+.preview .art{max-width:350px}
+footer,.alert{border-top:1px solid var(--edge);padding:10px 15px;gap:6px 16px;flex-wrap:wrap}
+footer button{white-space:nowrap}
+.alert{font-size:12px;color:var(--warn)}
+.sheet{flex:1;min-width:0;overflow:auto;padding:17px max(16px,8%)}
+.sheet .meta{margin-bottom:13px}
+.row{width:100%;text-align:left;padding:8px 12px;border-bottom:1px solid var(--edge);gap:8px}
+.row kbd{margin-left:auto}
+.blank{padding:60px 22px;text-align:center}
+.blank button{color:var(--accent)}
+@container(max-width:640px){
+ .workspace{flex-direction:column;height:510px}
+ .brand{min-width:0;width:41px;padding-left:12px}
+ .brand span,.scope{display:none}
+ .line{padding:0 12px 0 2px;gap:5px}
+ .line b{font-size:13px}
+ .line .hot{font-size:11px}
+ aside{width:100%;max-width:none;max-height:44%;border:0;border-top:1px solid var(--edge);order:2;padding:9px 12px;overflow:auto}
+ aside .railTitle{margin:4px 4px}
+ aside button{display:inline-block;width:auto;margin-right:5px}
+ aside .info{display:inline-block;vertical-align:top;padding:3px 14px 3px 4px}
+ aside .info b{margin:0}
+ aside .tool{display:inline-block}
+ aside .tools{display:block}
+ .activity{letter-spacing:-.2px}
+ section{min-height:0}
+ .meta{gap:6px}
+ .scan{grid-template-columns:4ch 10ch 1fr;gap:4px;font-size:12px}
+ article,.preview{padding-right:12px}
+ .activity{word-spacing:0;font-size:11px}
+ footer{gap:5px 11px;font-size:11px;padding:9px 10px}
+ footer .optional{display:none}
+ .sheet{padding:14px 10px}
+}
+@container(max-width:355px){
+ footer{gap:4px 8px;font-size:10px}
+ footer .move{display:none}
+ .line{gap:4px}
+ .activity{font-size:10px}
+}
+@media(max-width:500px){nav,.options{font-size:12px}nav button,select,.options button{padding:4px 6px}}
+mark{background:#473612;color:#ffe6a4;text-decoration:underline;text-underline-offset:3px}
+.mono mark{color:white;background:#303030}
+#terminal .picked{background:var(--accent);color:#05130d;text-decoration:none}
+.libraryTab{display:flex;gap:16px;margin:0 0 14px;border-bottom:1px solid var(--edge);font-size:12px}
+.libraryTab button{padding:6px 0;color:var(--soft)}
+.libraryTab .on{border-bottom:2px solid var(--accent);color:var(--accent)}
+.saved{display:block;text-align:left;border-bottom:1px solid var(--edge);padding:12px;width:100%}
+.saved .excerpt{display:block;margin-top:6px;font-weight:normal;color:#edf1ef}
+.saved small{font-weight:normal}
+.sheet .byline{margin-bottom:14px;overflow-wrap:anywhere}
+.sheet h2{font-size:15px;margin:0}
+.sheet .art{max-width:440px}
+.selection{line-height:2.1;margin:22px 0}
+.selection button{display:inline;text-align:left;white-space:normal}
+.selection .caret{border-bottom:2px solid var(--accent)}
+.sheet .hint{color:var(--soft);font-size:12px;margin:15px 0}
+.sheet .feedback{color:var(--accent)}
+.sheet .partial{color:var(--warn)}
+#terminal .chosenAction{color:var(--accent);font-weight:bold}
+#terminal .chosenAction kbd{text-decoration:underline}
+#terminal .saved:hover{text-decoration:none;background:var(--wash)}
+#terminal .saveCount{float:right;color:var(--soft)}
+@container(max-width:640px){
+ .libraryTab{gap:12px;flex-wrap:wrap}
+ .libraryTab button{font-size:11px}
+ .saveCount{display:none}
+ .sheet .meta{flex-wrap:wrap}
+ .sheet .row{padding-inline:6px}
+ footer .move{display:none}
+}
+body{background:#111514;color:#e3ece7;padding:20px 8px}main{color:inherit}select{background:#111514}nav button,select,.options button{border-color:#45514a}</style>
+<main>
+<nav aria-label="Sample screens"></nav>
+<div id="terminal" tabindex="0" aria-label="Interactive reader proposal"></div>
+<div class="options">
+<label for="preset">Keys</label>
+<select id="preset"><option>Standard</option><option>Vim</option></select>
+<button id="size" aria-pressed="false">Narrow</button>
+<button id="mono" aria-pressed="false">Mono</button>
+<button id="failure" aria-pressed="false">Failed refresh</button>
+<button id="reset" class="end">Reset</button>
+</div>
+<p id="caption"></p>
+<p>Proposal · Local simulation. Reset or reload clears changes. No network, file writes or sync.</p>
+</main>
+<template id="lake">
+<svg class="art" viewBox="0 0 720 186" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Moon over a mountain lake. A cabin glows among the pines.">
+<defs>
+  <linearGradient id="sky" x2="0" y2="1">
+    <stop stop-color="#14233e"/><stop offset=".7" stop-color="#608a97"/><stop offset="1" stop-color="#eac093"/>
+  </linearGradient>
+  <linearGradient id="water" x2="0" y2="1">
+    <stop stop-color="#73989a"/><stop offset="1" stop-color="#153445"/>
+  </linearGradient>
+  <path id="pine" d="M0 0l-5 16 3-1-7 14 5-2-8 14h24L4 27l5 2-7-14 3 1Z"/>
+  <g id="grove"><use href="#pine"/><use href="#pine" transform="translate(14 11) scale(.75)"/>
+    <use href="#pine" transform="translate(25 5) scale(.93)"/><use href="#pine" transform="translate(37 17) scale(.62)"/></g>
+</defs>
+<path fill="url(#sky)" d="M0 0h720v126H0z"/>
+<path stroke="#c3e4ef" stroke-width="1.7" stroke-linecap="round" d="M40 24h.1M89 38h.1M145 13h.1M243 21h.1M299 11h.1M351 52h.1M379 18h.1M472 24h.1M512 45h.1M605 11h.1M657 31h.1"/>
+<circle cx="428" cy="49" r="23" fill="#fff3cb"/>
+<path fill="#475f76" d="M0 74l93-52 58 33 21-6 35 22 56-30 61 42 43 9 30 13 75-42 15 5 66-41 58 39 49-15 60 40v36H0Z"/>
+<path fill="#aabdc7" d="M58 42l35-20 46 26-36-12 5 8-19-13-16 11 2-6ZM228 60l35-19 33 23-33-14-9 9 2-7ZM511 53l42-26 43 29-32-13 5 8-18-16-19 17 3-8Z"/>
+<path fill="#284559" d="M0 44l76 33 47-10 86 29 37-16 65 17 78 23 81-24 67-24 44 4 93-48 46 19v84H0Z"/>
+<path fill="#163641" d="M0 72l122 30 49-7 156 29 165-11 116-28 112-9v57H0Z"/>
+<path fill="url(#water)" d="M0 124h720v62H0z"/>
+<path fill="#235063" d="M66 124l121 21 120-21zm423 0 61 16 127-16Z"/>
+<path stroke="#ffe6ab" stroke-width="2" d="M410 128h36m-27 4h16m-29 4h35m-11 5h22m-34 5h20m-35 6h19m4 4h10m-20 9h17"/>
+<path stroke="#9cc9bd" d="M244 134h38m30-5h42m-82 13h62m-127 6h78m-50 9h24m94 1h30m85-14h55m-26-9h68m-51 17h25m-215 22h80m34 4h47"/>
+<g fill="#0a232b"><use href="#grove" x="12" y="75"/><use href="#grove" x="56" y="78"/><use href="#grove" x="135" y="82"/>
+  <use href="#grove" transform="translate(172 95) scale(.67)"/><use href="#grove" x="597" y="84"/><use href="#grove" x="635" y="78"/>
+  <use href="#grove" transform="translate(686 54) scale(1.7)"/>
+  <path d="M0 102l210 20 36 6H0Zm720 11-150 12-32 5h182Z"/>
+  <path d="M89 120v-17l19-14h23l16 16h-6v15z"/></g>
+<path fill="#ffd389" d="M99 106h5v7h-5zm8 0h5v7h-5zm15 1h11v6h-11z"/>
+<path stroke="#f5b86a" stroke-width="2" d="M96 131h21m-15 4h8m10-4h17m-20 8h12m-33 4h10m-2 5h10"/>
+<g fill="#07171f"><path d="M0 141l105 33 94 12H0zm720 7-85 20-140 18h225Z"/>
+<use href="#grove" transform="translate(5 47) scale(2.6)"/><use href="#grove" transform="translate(672 91) scale(1.7)"/></g>
+</svg>
+</template>
+<script>
+const el = id => document.getElementById(id)
+const term = el('terminal')
+const logo = '<svg viewBox="0 0 16 14" fill="currentColor" aria-hidden="true"><path d="M0 3h2v2h3v1h2V3h2V1h4v2h1v1h2v1h-2v3h-2v2H9v2h2v1H6v-1h1v-2H4V9H2V7H1V5H0Z"/><path fill="#030404" d="M11 3h1.5v1.5H11z"/></svg>'
+const lake = el('lake').innerHTML
+const people = [
+  ['Jun Mori','4cb0ac8d'],['Mara Ellis','1ac6c775'],['Nia Park','dbffe541'],['Ivo Vale','c5192ed6']
+]
+const notes = [
+  [1,'3m','The night train is back. I booked the last seat by the window.','East'],
+  [0,'9m','Caught the last light on the walk home. The lake was still enough to see the moon twice.','West'],
+  [2,'18m','The seed library is open again. Plenty of basil and sweet peas left. 🌱','East, West'],
+  [3,'26m','Does anyone have a good field guide to birdsong?','Unknown'],
+  [0,'41m','One roll of film, twelve exposures. It took me a week to finish the last frame.','West'],
+  [1,'1h','Found a secondhand radio and spent the afternoon tuning it with my daughter.','East'],
+  [2,'2h','The best part of the garden exchange is the handwriting on the envelopes.','West'],
+  [3,'3h','I made a list of every sound on our block before sunrise.','Unknown']
+]
+const feeds = {Following:notes, Photos:[notes[1]], }
+const screens = ['Feed','Library','Highlight','Offline','Details','Scan','Author','Thread','Commands','Compact']
+const nav = document.querySelector('nav')
+let views, stack, narrow, failed, menu, rail, cursor, closed, count, small
+const current = () => stack.at(-1)
+const selected = () => current().items[current().index]
+const vim = () => el('preset').value==='Vim'
+const escapeKey = () => vim() ? 'b' : 'Esc'
+// The study keeps everything in memory. Real records need a stable event ID.
+const bookmarks = new Set(), highlights = [], copies = new Map(), threads = new Map()
+const tabs = ['Bookmarks','Highlights','Offline']
+let panel, tab, pos, anchor, edge, target, context, selectedMark, feedback
+const words = n => n[2].split(' ')
+const quote = h => words(h.note).slice(h.start,h.end+1).join(' ')
+function initLibrary(){
+  bookmarks.clear()
+  copies.clear()
+  highlights.length=0
+  for(const n of [notes[7],notes[4],notes[2]])bookmarks.add(n)
+  highlights.push({note:notes[1],start:8,end:17},{note:notes[4],start:0,end:4})
+  copies.set(notes[2],'Text saved')
+  copies.set(notes[1],'Text saved · Image missing')
+}
+function highlighted(n,marks=highlights){
+  const marked=i=>marks.some(h=>h.note===n&&h.start<=i&&h.end>=i)
+  return words(n).map((w,i)=>(marked(i)&&!marked(i-1)?'<mark>':'')+w+
+    (marked(i)&&!marked(i+1)?'</mark>':'')).join(' ')
+}
+function libraryItems(){
+  if(tab===0)return [...bookmarks].reverse().map(note=>({note,caption:'Bookmark'}))
+  if(tab===1)return highlights.map(h=>({note:h.note,mark:h,caption:'Highlight'}))
+  return [...copies].reverse().map(([note,caption])=>({note,caption}))
+}
+function openPanel(name,n=selected()){
+  menu=false
+  if(rail==='feeds')rail=''
+  context=''
+  target=n
+  selectedMark=null
+  feedback=''
+  panel=name
+  pos=0
+  if(name==='library')tab=0
+  if(name==='highlight'){anchor=0;edge=0}
+}
+function title(n){
+  return '<div class="byline"><b>'+people[n[0]][0]+'</b>　<small>'+people[n[0]][1]+'…</small></div>'
+}
+function copyActions(){
+  const state=copies.get(target)
+  const options=[]
+  if(!state)options.push(['text','Save text only'])
+  if(target===notes[1]&&state!=='Text + image saved')
+    options.push(['image',state?.includes('missing')?'Retry image':state?'Add image':'Save text + image'])
+  if(state)options.push(['close','Keep current copy'],['remove','Remove offline copy'])
+  return options
+}
+function panelHTML(){
+  const n=target
+  const start='<div class="sheet"><div class="meta"><h2>'
+  const end='</h2><button class="end muted" data-op="close">Esc Back</button></div>'
+  if(panel==='library'){
+    const rows=libraryItems()
+    return '<div class="sheet"><div class="libraryTab">'+tabs.map((t,i)=>
+      '<button class="'+(tab===i?'on':'')+'" data-tab="'+i+'">'+t+' '+[bookmarks.size,highlights.length,copies.size][i]+'</button>').join('')+'</div>'+
+      (rows.map(({note,caption,mark},i)=>'<button class="saved '+(i===pos?'active':'')+'" data-open="'+i+'">'+
+      '<span class="meta"><b>'+people[note[0]][0]+'</b><small class="end">'+
+      (tab===2?caption:copies.has(note)?'Offline text':tab===0?'Reference only':'Excerpt only')+
+      '</small></span><span class="excerpt">'+(mark?'“'+quote(mark)+'”':note[2])+'</span></button>').join('')||
+      '<p class="muted">Nothing here yet. Return to a note and press '+['m','x','d'][tab]+'.</p>')+
+      '<p class="hint">'+['A bookmark keeps a reference. Unsaved text can leave the cache.','Open a passage in its original context.','Copies stay on this device. Media availability is listed separately.'][tab]+'</p></div>'
+  }
+  if(panel==='highlight'){
+    return start+'Highlight passage'+end+title(n)+
+      '<div class="selection">'+words(n).map((w,i)=>'<button data-word="'+i+'" class="'+
+      (i>=Math.min(anchor,edge)&&i<=Math.max(anchor,edge)?'picked ':'')+(i===edge?'caret':'')+'">'+w+'</button>').join(' ')+'</div>'+
+      '<p class="hint">Use ← → to choose a word. Press Space, then extend with arrows. Or click the first and last words.</p>'+
+      '<button class="row active" data-op="save">Keep this passage<kbd>Enter</kbd></button>'+
+      '<p class="hint">Private excerpt and source reference. Full offline copy is separate.</p></div>'
+  }
+  if(panel==='copy'){
+    const state=copies.get(n)
+    return start+'Keep offline'+end+title(n)+'<p>'+n[2]+'</p>'+
+      '<p class="'+(state?.includes('missing')?'partial':'feedback')+'">'+(state||'No offline copy')+'</p>'+
+      copyActions().map(([id,label],i)=>'<button data-op="'+id+'" class="row '+(pos===i?'active':'')+'">'+label+
+      '<small class="end">'+(id==='text'?'On device':id==='image'?'lake.example · 86 KB':id==='close'?'Esc':'Local only')+'</small></button>').join('')+
+      '<p class="hint">This note only. Replies, links and profiles stay out. Removing a copy keeps bookmarks and highlights.</p>'+
+      (n===notes[1]?'<p class="hint">Sample image transfer. First attempt fails, retry succeeds.</p>':'')+'</div>'
+  }
+  const local=tab===2
+  const body=highlighted(n,selectedMark?[selectedMark]:highlights)
+  return start+(local?'Offline copy':'Source note')+end+title(n)+'<p>'+body+'</p>'+
+    (local&&copies.get(n)==='Text + image saved'?lake:'')+
+    '<p class="hint">'+(local?'Saved today · '+copies.get(n)+' · No live refresh':'Showing retained text · No lookup')+'</p>'+
+    '<button class="row" data-op="delete">'+['Remove bookmark','Remove highlight','Remove offline copy'][tab]+'<kbd>Del</kbd></button></div>'
+}
+function panelBar(){
+  if(panel==='library')return hint('← →','Section','cycle')+' '+hint('Enter','Open','choose')
+  if(panel==='highlight')return hint('← →','Word','nextword')+' '+hint('Enter','Keep','choose')
+  if(panel==='copy')return '<span><kbd>↑ ↓</kbd> Move</span> '+hint('Enter','Choose','choose')
+  return hint('Del','Remove','delete')
+}
+function op(id){
+  if(id==='close'){panel=panel==='source'?'library':'';return}
+  if(id==='save'){
+    const start=Math.min(anchor,edge),end=Math.max(anchor,edge)
+    if(!highlights.some(h=>h.note===target&&h.start===start&&h.end===end))
+      highlights.unshift({note:target,start,end})
+    panel=''
+    feedback='Highlight kept in Library.'
+  }else if(id==='delete'){
+    if(tab===0)bookmarks.delete(target)
+    if(tab===1)highlights.splice(highlights.indexOf(selectedMark),1)
+    if(tab===2)copies.delete(target)
+    pos=Math.max(0,Math.min(pos,libraryItems().length-1))
+    panel='library'
+  }else if(id==='remove'){
+    copies.delete(target)
+    pos=0
+  }else if(id==='text'||id==='image'){
+    const status=id==='text'?'Text saved':copies.get(target)?.includes('missing')?'Text + image saved':'Text saved · Image missing'
+    copies.delete(target)
+    copies.set(target,status)
+    pos=0
+    if(!status.includes('missing')){panel='';feedback=status+' in Library.'}
+  }
+}
+function panelAction(a,extend=false){
+  if(a==='dismiss')op('close')
+  else if(panel==='library'){
+    if(['feeds','reader','cycle'].includes(a)){tab=(tab+(a==='feeds'?2:1))%3;pos=0}
+    const rows=libraryItems()
+    if(a==='choose'&&rows.length){
+      target=rows[pos].note
+      selectedMark=rows[pos].mark
+      panel='source'
+    }
+    if(a==='up'||a==='down')pos=Math.max(0,Math.min(rows.length-1,pos+(a==='up'?-1:1)))
+  }else if(panel==='source'&&a==='delete')op('delete')
+  else if(panel==='highlight'){
+    if(a==='choose')op('save')
+    if(a==='menu'){anchor=edge;context='extend'}
+    if(['feeds','reader','nextword'].includes(a)){
+      edge=Math.max(0,Math.min(words(target).length-1,edge+(a==='feeds'?-1:1)))
+      if(!extend&&context!=='extend')anchor=edge
+    }
+  }else if(panel==='copy'){
+    if(a==='choose')op(copyActions()[pos][0])
+    if(a==='up'||a==='down')pos=Math.max(0,Math.min(copyActions().length-1,pos+(a==='up'?-1:1)))
+  }
+}
+
+initLibrary()
+function view(name,items,index=0,kind='feed'){
+  return {name,items,index,kind,scan:false,pin:false,top:0}
+}
+function author(){
+  const who = selected()[0]
+  stack.push(view(people[who][0],notes.filter(n=>n[0]===who),0,'author'))
+  rail=''
+}
+function thread(){
+  const n=selected(), lakeNote=n===notes[1]
+  if(!threads.has(n))threads.set(n,[n,[(n[0]+1)%4,'2m',lakeNote?'Was that from the old footbridge?':'I would love to hear more.','East'],
+    [(n[0]+2)%4,'1m',lakeNote?'We used to swim there after school. I still remember the cold.':'Saving this for tomorrow.','Unknown']])
+  const replies=threads.get(n)
+  stack.push(view('Thread',replies,1,'thread'))
+  rail=''
+}
+function preset(name){
+  panel=feedback=''
+  views=Object.fromEntries(Object.entries(feeds).map(([k,v])=>[k,view(k,v)]))
+  stack=[views.Following]
+  current().index=1
+  count=4
+  rail=''
+  cursor=0
+  closed=false
+  menu=name==='Commands'
+  failed=narrow=name==='Compact'
+  term.classList.toggle('narrow',narrow)
+  small=term.clientWidth<=640
+  if(name==='Library')openPanel('library')
+  if(name==='Highlight'){openPanel('highlight');anchor=8;edge=17}
+  if(name==='Offline')openPanel('copy')
+  if(name==='Scan') current().scan=true
+  if(name==='Details') rail='details'
+  if(name==='Author') author()
+  if(name==='Thread') thread()
+  render()
+}
+function details(){
+  return rail==='details'||(!rail && current().pin && !small)
+}
+function switchFeed(name){
+  stack=[views[name]]
+  rail=''
+}
+function choices(){
+  const v=current()
+  return [
+    ['bookmark',bookmarks.has(selected())?'Remove bookmark':'Bookmark note','m'],
+    ['highlight','Highlight passage','x'],['copy','Keep offline','d'],['library','Library','L'],
+    ['feeds','Feeds',vim()?'h':'←'],
+    ...(v.pin&&!small?[]:[['details',details()?'Hide details':'Note details','i']]),
+    ...(v.kind==='thread'?[]:[['pin',v.pin?'Unpin details':'Pin details','p'],
+      ['scan',v.scan?'Read layout':'Scan layout','s'],['thread','Open replies','Enter']]),
+    ...(v===views.Following?[['author','View author','u']]:[]),
+    ['newest','Newest in Following','g'],
+    ...(stack.length>1?[['back','Back',escapeKey()]]:[]),
+    ['quit','Quit preview','q']
+  ]
+}
+function hint(key,label,action,optional=false){
+  return '<button '+(optional?'class="optional" ':'')+'data-action="'+action+'"><kbd>'+key+'</kbd> '+label+'</button>'
+}
+function info(title,text){
+  return '<div class="info"><b>'+title+'</b><span class="muted">'+text+'</span></div>'
+}
+function side(scope){
+  const v=current(), n=selected()
+  if(details()){
+    const match=v.kind==='author'?'Selected author':v.kind==='thread'?(v.index?'Direct reply':'Thread root'):
+      v===views.Photos?'Photo attached':'You follow '+people[n[0]][0]+'.'
+    return '<aside><div class="railTitle">Details'+(v.pin?' · pinned':'')+'</div>'+
+      info('Feed match',match)+info('Seen on',n[3])+info('Author key',people[n[0]][1]+'…')+
+      '<div class="tools">'+(v.kind==='thread'?'':'<button class="tool" data-action="pin">p '+(v.pin?'Unpin':'Pin here')+'</button>')+
+      (v.pin&&!small?'':'<button class="tool" data-action="details">i Close</button>')+'</div></aside>'
+  }
+  if(small&&rail!=='feeds')return ''
+  return '<aside class="'+(rail==='feeds'?'focus':'')+'"><div class="railTitle">Feeds</div>'+
+    Object.keys(feeds).map((name,i)=>'<button data-feed="'+name+'" class="'+
+    ((rail==='feeds'?cursor===i:stack[0]===views[name])?'active':'')+'">'+
+    ((rail==='feeds'?cursor===i:stack[0]===views[name])?'› ':'')+name+'</button>').join('')+
+    (small?'<div class="muted">Scope · '+scope+'</div>':'')+
+    '<button class="'+(rail==='feeds'&&cursor===Object.keys(feeds).length?'active':'')+'" data-action="library">Library <small class="saveCount">L</small></button>'+
+    (rail==='feeds'?'':'<div class="railTitle">View</div><button data-action="details">Details</button>'+
+    (v.kind==='thread'?'':'<button data-action="scan">'+(v.scan?'Read':'Scan')+'</button>'))+'</aside>'
+}
+function content(n,showImage=true){
+  return '<div class="meta"><b>'+people[n[0]][0]+'</b><small>'+people[n[0]][1]+'…</small><time>'+n[1]+'</time></div>'+
+    '<span class="copy">'+highlighted(n)+'</span>'+
+    (n===notes[1]&&showImage?lake+'<div class="activity">↳ 2 replies　 ↻ 5 reposts　 ♡ 18 likes</div>':'')
+}
+function reader(){
+  const v=current()
+  return '<section class="'+(rail!=='feeds'?'focus':'')+'"><div class="list">'+v.items.map((n,i)=>
+    '<article data-index="'+i+'" class="'+(v.index===i?'chosen ':'')+
+    (v.scan?'scan':v.kind==='thread'&&i?'depth':'')+'">'+
+    (v.scan?'<time>'+n[1]+'</time><b>'+people[n[0]][0]+'</b><span class="copy">'+n[2]+'</span>':content(n))+
+    '</article>').join('')+'</div>'+
+    (v.scan?'<div class="preview">'+content(selected(),false)+'</div>':'')+'</section>'
+}
+function commands(){
+  return '<div class="sheet"><div class="meta"><b>Commands</b><small>'+el('preset').value+
+    '</small><button class="end muted" data-action="menu">Esc Close</button></div>'+
+    choices().map(([action,title,key],i)=>'<button class="row '+(cursor===i?'active':'')+
+      '" data-action="'+action+'">'+title+'<kbd>'+key+'</kbd></button>').join('')+'</div>'
+}
+function render(){
+  const v=current()
+  for(const [id,on] of [['size',narrow],['failure',failed],['mono',term.classList.contains('mono')]])
+    el(id).setAttribute('aria-pressed',on)
+  const displayed=panel==='library'||panel==='source'?'Library':panel==='copy'?'Offline':panel==='highlight'?'Highlight':menu?'Commands':v.kind==='thread'?'Thread':v.kind==='author'?'Author':
+    details()?'Details':v.scan?'Scan':narrow?'Compact':'Feed'
+  nav.innerHTML=screens.map(s=>'<button aria-pressed="'+(displayed===s&&!closed)+'">'+s+'</button>').join('')
+  if(closed){
+    term.innerHTML='<div class="blank">Preview closed. <button data-action="reset">Restart</button></div>'
+    el('caption').textContent='Choose any screen to reopen.'
+    return
+  }
+  const source=stack.some(layer=>layer.kind==='author')?'East':stack[0]===views.Following?'East + West':'Local'
+  const scope=v.kind==='thread'?'2 direct · '+source:source
+  const heading=(stack.length>1&&!menu?'<button class="hot" aria-label="Back" data-action="back">←</button>':'')+
+    '<b>'+v.name+'</b><small class="scope">'+scope+'</small>'
+  const arrives=count&&!menu&&!panel?'<button class="end hot" data-action="newest">'+(v===views.Following?'':'Home · ')+count+' new ↑</button>':''
+  const moving=vim()?'k j':'↑ ↓'
+  let bar='<span class="move"><kbd>'+moving+'</kbd> Move</span>'
+  if(panel){
+    bar=panelBar()+hint('Esc','Back','dismiss')
+  }else if(menu||rail==='feeds'){
+    bar+=hint('Enter','Choose','choose')+hint('Esc','Cancel','dismiss')
+  }else{
+    if(v.kind!=='thread')bar+=hint('Enter','Replies','thread')
+    if(stack.length>1&&rail!=='details')bar+=hint(escapeKey(),'Back','back')
+    if(rail==='details')bar+=hint('Esc','Close','dismiss')
+    const marked=bookmarks.has(selected())
+    bar+=hint('m',marked?'Bookmarked':'Bookmark','bookmark')+hint('x','Highlight','highlight')+
+      hint('d',copies.has(selected())?(selected()===notes[1]&&copies.get(selected())!=='Text + image saved'?'Offline · text':'Offline ✓'):'Offline','copy')+
+      hint('?','Keys','menu')
+  }
+  bar+=hint('q','Quit','quit')
+  if(!menu&&!panel&&!small&&rail!=='feeds')bar+='<span class="end optional">'+(v.index+1)+' / '+v.items.length+'</span>'
+  term.innerHTML='<header><button aria-label="Feeds" class="brand" data-action="feeds">'+logo+'<span>pipsqueak</span></button>'+
+    '<div class="line">'+(panel?'<b>Library</b><small>On device</small>'+(panel==='library'?'<button class="end hot" data-op="close">Esc Back</button>':''):heading)+arrives+'</div></header><div class="workspace">'+
+    (panel?panelHTML():menu?commands():side(scope)+reader())+'</div>'+
+    (failed?'<div class="alert">! Following · Refresh failed. Previous list retained.</div>':'')+
+    '<footer>'+bar+'</footer>'
+  term.querySelectorAll('[data-action="bookmark"],[data-action="copy"]').forEach(b=>{
+    if(b.closest('footer'))b.classList.toggle('chosenAction',b.dataset.action==='bookmark'?bookmarks.has(selected()):copies.has(selected()))
+  })
+  const list=term.querySelector('.list')
+  if(list){
+    list.scrollTop=v.top
+    const r=list.querySelector('.chosen').getBoundingClientRect(), box=list.getBoundingClientRect()
+    if(r.top<box.top||r.height>box.height)list.scrollTop+=r.top-box.top
+    else if(r.bottom>box.bottom)list.scrollTop+=r.bottom-box.bottom
+    v.top=list.scrollTop
+    list.onscroll=()=>{if(list.isConnected)v.top=list.scrollTop}
+  }else{
+    const active=term.querySelector('.sheet .active')
+    if(active)active.parentElement.scrollTop=Math.max(0,active.offsetTop-active.parentElement.offsetTop-250)
+  }
+  el('caption').textContent=feedback||(
+    panel==='library'?'Switch sections with ← and →. Enter opens a saved item. Esc returns to the reader.':
+    panel==='source'?'Removing one item leaves other saved material intact.':
+    panel==='highlight'?context==='extend'?'Start fixed. Move to the end, then press Enter.':'Select a passage with the keyboard or two clicks. Esc cancels.':
+    panel==='copy'?'Simulated only. Text and media have independent outcomes.':
+    menu?'Only available actions appear. Switch the key preset to compare hints.':
+    rail==='feeds'?'Move between local sample feeds. Enter opens one. Esc cancels.':
+    details()?'Details explains the selected note. '+(v.pin?'The pin belongs to this feed.':'Esc dismisses this view.'):
+    v.kind==='thread'?'Replies stay with their parent. Esc returns to the same note.':
+    v.kind==='author'?'Independent author feed. The live action would share this key with East. Esc restores Following.':
+    v.scan?'One line per note. Read the selection below without moving the other rows.':
+    small?'The bird opens Feeds. A narrow window keeps the note and warnings visible.':
+    'Press m to bookmark, x to highlight, d for offline options or L to open your library.')
+}
+function dispatch(action){
+  if(closed&&action!=='reset')return
+  const v=current()
+  if(action==='reset'){preset('Feed');return}
+  feedback=''
+  if(action==='quit'){closed=true;render();return}
+  if(panel){panelAction(action);render();return}
+  if(['library','copy','highlight'].includes(action)){openPanel(action);render();return}
+  if(action==='bookmark'){
+    menu=false
+    if(bookmarks.has(selected())){bookmarks.delete(selected());feedback='Bookmark removed. Other saved items are unchanged.'}
+    else {bookmarks.add(selected());feedback='Added to Library → Bookmarks. Offline copies are separate.'}
+    render();return
+  }
+  if(action==='menu'){
+    if(rail==='feeds')rail=''
+    menu=!menu
+    cursor=0
+  }else if(action==='dismiss'){
+    if(menu)menu=false
+    else if(rail)rail=''
+    else if(stack.length>1)stack.pop()
+  }else if(action==='up'||action==='down'){
+    const delta=action==='up'?-1:1
+    if(menu||rail==='feeds')cursor=Math.max(0,Math.min(cursor+delta,(menu?choices().length:Object.keys(feeds).length+1)-1))
+    else v.index=Math.max(0,Math.min(v.index+delta,v.items.length-1))
+  }else if(action==='choose'){
+    if(menu){const id=choices()[cursor][0];menu=false;dispatch(id);return}
+    if(rail==='feeds'){
+      if(cursor===Object.keys(feeds).length)openPanel('library')
+      else switchFeed(Object.keys(feeds)[cursor])
+    }
+    else if(v.kind!=='thread')thread()
+  }else{
+    menu=false
+    if(action==='feeds'){
+      rail='feeds'
+      cursor=Object.values(views).indexOf(stack[0])
+    }
+    if(action==='reader')rail=''
+    if(action==='back'){rail='';if(stack.length>1)stack.pop()}
+    if(action==='details'){
+      if(details()){rail='';if(!small)v.pin=false}
+      else rail='details'
+    }
+    if(action==='pin'&&v.kind!=='thread'){
+      v.pin=!v.pin
+      rail=v.pin&&small?'details':''
+    }
+    if(action==='thread'&&v.kind!=='thread')thread()
+    if(action==='author'&&v===views.Following)author()
+    if(action==='scan'&&v.kind!=='thread'){v.scan=!v.scan;v.top=0}
+    if(action==='newest'){switchFeed('Following');current().index=0;current().top=0;count=0}
+  }
+  render()
+}
+nav.onclick=e=>{if(e.target.tagName==='BUTTON'){preset(e.target.textContent);term.focus({preventScroll:true})}}
+term.onclick=e=>{
+  const b=e.target.closest('button')
+  const body=e.target.closest('article .copy')
+  if(panel){
+    if(b?.dataset.tab!=null){tab=Number(b.dataset.tab);pos=0}
+    else if(b?.dataset.open!=null){pos=Number(b.dataset.open);panelAction('choose')}
+    else if(b?.dataset.word!=null){
+      edge=Number(b.dataset.word)
+      if(!context){anchor=edge;context='start'}else context=''
+    }
+    else if(b?.dataset.op)op(b.dataset.op)
+    else if(b?.dataset.action==='feeds')op('close')
+    else if(b?.dataset.action){dispatch(b.dataset.action);term.focus({preventScroll:true});return}
+    render()
+  }
+  else if(b?.dataset.feed){switchFeed(b.dataset.feed);render()}
+  else if(b)dispatch(b.dataset.action)
+  else if(body){
+    current().index=Number(body.closest('article').dataset.index)
+    if(rail==='feeds')rail=''
+    render()
+  }
+  term.focus({preventScroll:true})
+}
+term.onkeydown=e=>{
+  if(e.ctrlKey||e.altKey||e.metaKey||e.isComposing)return
+  if((e.key==='Enter'||e.key===' ')&&e.target.tagName==='BUTTON')return
+  const keys={ArrowUp:'up',ArrowDown:'down',ArrowLeft:'feeds',ArrowRight:'reader',
+    k:'up',j:'down',Enter:'choose',Escape:'dismiss',b:'dismiss',q:'quit','?':'menu',' ':'menu',
+    m:'bookmark',x:'highlight',d:'copy',L:'library',Delete:'delete',u:'author',g:'newest',i:'details',p:'pin',s:'scan'}
+  if(vim()){keys.h='feeds';keys.l='reader'}
+  const a=keys[e.key]
+  if(!a)return
+  e.preventDefault()
+  if(e.repeat&&!['up','down'].includes(a))return
+  if(panel&&a!=='quit'){panelAction(a,e.shiftKey);render();term.focus({preventScroll:true});return}
+  if(menu&&!['up','down','choose','dismiss','menu','quit'].includes(a)){
+    if(!choices().some(c=>c[0]===a))return
+  }
+  if(rail==='feeds'&&!['up','down','choose','dismiss','menu','quit','reader','feeds'].includes(a))return
+  dispatch(a)
+  term.focus({preventScroll:true})
+}
+el('preset').onchange=()=>{render();term.focus({preventScroll:true})}
+el('size').onclick=()=>{
+  narrow=!narrow
+  term.classList.toggle('narrow',narrow)
+  resize()
+  term.focus({preventScroll:true})
+}
+el('failure').onclick=()=>{failed=!failed;render();term.focus({preventScroll:true})}
+el('mono').onclick=()=>{term.classList.toggle('mono');render();term.focus({preventScroll:true})}
+el('reset').onclick=()=>{initLibrary();term.classList.remove('mono');el('preset').value='Standard';preset('Feed');term.focus({preventScroll:true})}
+function resize(){
+  const next=term.clientWidth<=640
+  if(next!==small&&current().pin)rail=''
+  small=next
+  render()
+}
+preset('Feed')
+window.addEventListener('resize',resize)
+</script>
+</html>
