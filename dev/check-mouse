@@ -66,7 +66,8 @@ async def one_case(command, out, mode):
         await case.relay.deliver('profile', 'EOSE')
         await case.relay.deliver('feed', 'EOSE')
         await case.wait(lambda: selected(case.tty.screen, notes[0])
-                        and 'live eose' in case.tty.screen.text(), 'completed initial frame')
+                        and 'Status: ' in case.tty.screen.text()
+                        and ' eose ' in case.tty.screen.text(), 'completed initial frame')
         screen = case.tty.screen
         require(screen.modes[1000] and screen.modes[1006], 'mouse reporting not enabled')
         require(not screen.modes[1002] and not screen.modes[1003], 'motion reporting enabled')

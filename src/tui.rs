@@ -2355,6 +2355,85 @@ mod tests {
     }
 
     #[test]
+    fn mouse_first_click_after_editor_cancel_matches_keyboard() {
+        let rows = page(&notes());
+        let mut view = View {
+            cached: true,
+            editor: Some(draft_editor()),
+            ..Default::default()
+        };
+        view.timeline(&rows);
+        let mut keys = Keys::default();
+        let mut mouse = mouse::Mouse::default();
+        keys.consume(b"c", &mut view);
+        assert!(view.editor.as_ref().unwrap().active());
+        consume_input(
+            b"\x1b",
+            &mut keys,
+            &mut mouse,
+            &mut view,
+            (120, 28),
+            InputFrame {
+                rendered: None,
+                pending: false,
+                hits: &[],
+            },
+        );
+        let prefix = mouse.expire(false);
+        keys.consume_sized(&prefix, &mut view, 120);
+        keys.escape(&mut view);
+        assert!(!view.editor.as_ref().unwrap().active());
+        let painted = paint_input_frame(&mut mouse, &view, None, (120, 28));
+        let generation = view.generation;
+        consume_input(
+            b"\x1b[<0;23;9M",
+            &mut keys,
+            &mut mouse,
+            &mut view,
+            (120, 28),
+            InputFrame {
+                rendered: Some(((120, 28), generation)),
+                pending: false,
+                hits: &painted.hits,
+            },
+        );
+        let mut keyboard = View::default();
+        keyboard.timeline(&rows);
+        Keys::default().consume(b"j", &mut keyboard);
+        assert_eq!(view.selected, keyboard.selected);
+    }
+
+    #[test]
+    fn mouse_unknown_nonmouse_csi_preserves_quit_after_storage_bound() {
+        for editor in [false, true] {
+            let mut view = View::default();
+            if editor {
+                view.editor = Some(draft_editor());
+            }
+            let mut keys = Keys::default();
+            let mut mouse = mouse::Mouse::default();
+            let mut bytes = b"\x1b[".to_vec();
+            bytes.extend([b'0'; 30]);
+            bytes.push(b'q');
+            assert!(
+                consume_input(
+                    &bytes,
+                    &mut keys,
+                    &mut mouse,
+                    &mut view,
+                    (120, 28),
+                    InputFrame {
+                        rendered: None,
+                        pending: false,
+                        hits: &[]
+                    }
+                ),
+                "unknown nonmouse CSI lost quit"
+            );
+        }
+    }
+
+    #[test]
     fn mouse_body_matches_keyboard_selection_without_demand() {
         let events = notes();
         let page = page(&events);
