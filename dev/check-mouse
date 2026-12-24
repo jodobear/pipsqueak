@@ -57,6 +57,7 @@ async def one_case(command, out, mode):
     private = out / 'private'
     private.mkdir(mode=0o700)
     destination = private / 'fresh.json'
+    result = dict(case=mode, passed=True)
     extra = []
     if mode == 'editor':
         extra = ['--draft-author', bundle['author'], '--draft-out', str(destination)]
@@ -81,6 +82,8 @@ async def one_case(command, out, mode):
             column, row = body_point(screen, notes[1])
             case.tty.send(f'\x1b[<0;{column};{row}M'.encode())
             await case.wait(lambda: selected(screen, notes[1], mode == 'editor'), 'mouse second ID and style')
+            result.update(expected_equivalent_id=notes[1]['id'],
+                          observed_selected_prefix=screen.row_text(screen.grid[1]).split('selected ')[1].split()[0])
             # A later keyboard movement is the input-consumption barrier. Every
             # inert report must leave the second ID selected before that movement.
             case.tty.send(b'\x1b[<0;qt;999M\x1b[M t$\x1b[<64;23;9M'
@@ -121,8 +124,7 @@ async def one_case(command, out, mode):
     sentinel = json.loads((out / 'pty/sentinel.json').read_text())
     sentinel['errors'] = list(case.sentinel.errors)
     final_capture(peer, sentinel, bundle['author'], bytes(case.tty.raw), case.forbidden)
-    (out / 'result.json').write_text(json.dumps(dict(case=mode, passed=True,
-        keyboard_id=notes[1]['id'], mouse_id=notes[1]['id'])) + '\n')
+    (out / 'result.json').write_text(json.dumps(result) + '\n')
 
 
 async def run(command, out):

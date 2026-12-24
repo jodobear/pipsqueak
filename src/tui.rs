@@ -2200,6 +2200,9 @@ pub async fn run_tui(mut config: Config, store: EventStore) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    mod mouse_parser {
+        include!("mouse_tests.rs");
+    }
     use super::*;
     use applecider::{
         Filter,
