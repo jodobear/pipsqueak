@@ -12,6 +12,36 @@ pub(crate) struct Pages {
     pub(crate) used: bool,
 }
 impl Pages {
+    pub(crate) fn recover_anchor(&mut self, page: &Timeline) -> bool {
+        let Some(anchor) = &self.anchor else {
+            return false;
+        };
+        if page
+            .events
+            .iter()
+            .any(|event| &event.as_event().id == anchor)
+        {
+            return false;
+        }
+        let old = self.retained.as_ref().and_then(|old| {
+            old.events
+                .iter()
+                .find(|event| &event.as_event().id == anchor)
+        });
+        self.anchor = old
+            .and_then(|old| nearest(page, old))
+            .map(|event| event.as_event().id.clone());
+        self.start = self
+            .anchor
+            .as_ref()
+            .and_then(|id| {
+                page.events
+                    .iter()
+                    .position(|event| &event.as_event().id == id)
+            })
+            .unwrap_or(0);
+        true
+    }
     pub(crate) fn pin(&mut self) {
         if self.anchor.is_none() {
             self.anchor = self
@@ -113,6 +143,24 @@ impl Pages {
             .extend_from_slice(retained.events.get(self.start..end)?);
         Some(page)
     }
+}
+
+// Snapshots use timestamp descending, then ID ascending. Prefer the first
+// retained row after the lost note, otherwise the last row before it.
+pub(crate) fn nearest<'a>(
+    page: &'a Timeline,
+    old: &applecider::event::VerifiedEvent,
+) -> Option<&'a applecider::event::VerifiedEvent> {
+    let order = |event: &applecider::event::VerifiedEvent| {
+        old.as_event()
+            .created_at
+            .cmp(&event.as_event().created_at)
+            .then_with(|| event.as_event().id.cmp(&old.as_event().id))
+    };
+    page.events
+        .iter()
+        .find(|event| order(event).is_gt())
+        .or_else(|| page.events.iter().rev().find(|event| order(event).is_lt()))
 }
 
 #[cfg(test)]

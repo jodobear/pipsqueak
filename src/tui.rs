@@ -76,6 +76,7 @@ struct View {
     pages: crate::pages::Pages,
     secondary_author: Option<String>,
     selected_author: Option<String>,
+    navigation_notice: String,
     author_timeout: Duration,
     secondary_cache: Option<Timeline>,
     secondary: Option<Box<View>>,
@@ -452,6 +453,30 @@ impl View {
     }
 
     fn retained_timeline(&mut self, page: &Timeline) {
+        if self.selected_author.is_some() {
+            let selected_lost = self
+                .selected
+                .as_ref()
+                .is_some_and(|id| !page.events.iter().any(|event| &event.as_event().id == id));
+            if selected_lost {
+                let old = self.page.as_ref().and_then(|page| {
+                    page.events
+                        .iter()
+                        .find(|event| Some(&event.as_event().id) == self.selected.as_ref())
+                });
+                self.selected = old
+                    .and_then(|old| crate::pages::nearest(page, old))
+                    .map(|event| event.as_event().id.clone());
+                self.note_offset = 0;
+                self.pending_scroll.clear();
+                self.note_layout.get_mut().take();
+            }
+            let anchor_lost = self.pages.recover_anchor(page);
+            if selected_lost || anchor_lost {
+                self.navigation_notice =
+                    "selection or anchor evicted · nearest retained neighbor".into();
+            }
+        }
         let (window, added) = self.pages.update(page, self.selected.as_deref());
         self.updates = self.updates.saturating_add(added);
         self.set_page(&window, false);
@@ -1427,6 +1452,24 @@ fn paint(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Pai
             lines[1].1.push_str(&retained);
         }
     }
+    if !feed.navigation_notice.is_empty() {
+        let suffix = "selection evicted";
+        let chosen = [
+            format!("{} · {suffix}", lines[1].1),
+            format!(
+                "{suffix} · selected {}",
+                feed.selected.as_deref().map_or("none", |id| &id[..12])
+            ),
+            suffix.into(),
+            "evicted".into(),
+        ];
+        if let Some(label) = chosen
+            .into_iter()
+            .find(|label| whole_field_fits(label, columns))
+        {
+            lines[1].1 = label;
+        }
+    }
     if let Some(notice) = view.thread_notice {
         use crate::thread::Notice;
         let (detail, brief) = match notice {
@@ -1771,6 +1814,7 @@ impl Keys {
                 view.note_offset = 0;
                 view.pending_scroll.clear();
                 view.updates = 0;
+                view.navigation_notice.clear();
                 continue;
             }
             let in_thread = view.thread.is_some();
@@ -2494,6 +2538,77 @@ mod tests {
         view.retained_timeline(&page(notes));
         view
     }
+    #[test]
+    fn author_detour_discloses_canonical_primary_eviction_fallback() {
+        let rows = page(&notes()).events;
+        for (retained, expected) in [
+            (&rows[2..], Some(&rows[2])),
+            (&rows[..1], Some(&rows[0])),
+            (&rows[..0], None),
+        ] {
+            let mut view = home_for_author(&rows);
+            view.move_by(1);
+            let old = view.selected.clone();
+            view.open_author();
+            view.retained_timeline(&page(retained));
+            assert_eq!(
+                view.selected.as_deref(),
+                expected.map(|event| event.as_event().id.as_str())
+            );
+            assert_eq!(
+                view.secondary.as_ref().unwrap().selected,
+                old,
+                "child movement must remain independent"
+            );
+            view.close_secondary();
+            let wide = String::from_utf8(frame(&view, 120, 28)).unwrap();
+            assert!(wide.contains("selection evicted"));
+            let tiny = String::from_utf8(frame(&view, 13, 8)).unwrap();
+            assert!(tiny.contains("evicted") && tiny.contains("q quit"));
+            Keys::default().consume(b"g", &mut view);
+            assert!(view.navigation_notice.is_empty());
+        }
+    }
+    #[test]
+    fn author_detour_pins_home_anchor_and_shows_retained_range_without_paging() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../dev/fixtures/home.json")).unwrap();
+        let mut store = EventStore::new();
+        for row in fixture["notes"].as_array().unwrap() {
+            store.insert(
+                VerifiedEvent::try_from(
+                    serde_json::from_value::<applecider::event::Event>(row.clone()).unwrap(),
+                )
+                .unwrap(),
+                None,
+                u64::MAX,
+            );
+        }
+        let mut view = home_for_author(&page(&notes()).events);
+        let initial = store.timeline(&Filter::default(), Capacity::new(65536).unwrap());
+        assert_eq!(initial.events.len(), 65);
+        view.retained_timeline(&initial);
+        let anchor = view.page.as_ref().unwrap().events[0].as_event().id.clone();
+        view.open_author();
+        for key in ["during", "after"] {
+            store.insert(
+                VerifiedEvent::try_from(
+                    serde_json::from_value::<applecider::event::Event>(fixture[key].clone())
+                        .unwrap(),
+                )
+                .unwrap(),
+                None,
+                u64::MAX,
+            );
+        }
+        view.retained_timeline(&store.timeline(&Filter::default(), Capacity::new(65536).unwrap()));
+        assert!(!view.pages.used);
+        assert_eq!(view.page.as_ref().unwrap().events[0].as_event().id, anchor);
+        view.close_secondary();
+        let wide = String::from_utf8(frame(&view, 120, 28)).unwrap();
+        assert!(wide.contains("retained 3-52 / 67"), "{wide}");
+    }
+
     #[test]
     fn author_action_requires_exact_current_verified_selection() {
         let rows = notes();

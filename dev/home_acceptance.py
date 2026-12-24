@@ -390,6 +390,12 @@ async def author_detour(binary, out):
         require(first.contacts == second.contacts == 2, 'extra contact before explicit author action')
         require(all(case.role_inventory(peer) == ['list', 'feed'] for peer in case.peers),
                 'author or thread demand before explicit action')
+        def home_rows(event):
+            row, _ = screen.token(event['content'])
+            return row, tuple(screen.grid[row - 1]), tuple(screen.grid[row])
+
+        initial_home_rows = home_rows(home_note)
+        require(re.search(r'\b1 new\b', screen.row_text(screen.grid[1])), 'initial home arrival count')
         primary = {peer: peer.by_role('feed') for peer in case.peers}
 
         def primary_open():
@@ -464,13 +470,25 @@ async def author_detour(binary, out):
         press('b')
         case.author_key = None
         await case.wait(lambda: author_request in first.closes and author_socket.writer not in first.active
-                        and frame(home_note, home_heading) and next_author['content'] in screen.text(),
-                        'second back closes author connection and restores original home selection')
+                        and frame(home_note, home_heading) and home_rows(home_note) == initial_home_rows
+                        and re.search(r'\b3 new\b', screen.row_text(screen.grid[1])),
+                        'second back closes author connection and restores exact home anchor and count')
         primary_open()
         case.capture('home-return')
 
         press('g')
-        await case.wait(lambda: frame(next_author, home_heading), 'second author note selected in home')
+        def newest_home():
+            if not frame(next_author, home_heading):
+                return False
+            try:
+                require(visible_rows(screen, [next_author, root, home_note]) == [next_author, root, home_note],
+                        'newest home must show the exact canonical retained rows')
+                require(re.search(r'\b0 new\b', screen.row_text(screen.grid[1])), 'newest clears arrival count')
+            except ta.Failure:
+                return False
+            return True
+
+        await case.wait(newest_home, 'explicit newest reveals retained arrivals in canonical order')
         # The author socket is closed. Probe its old ID on the primary socket.
         live_socket, live_id = primary[first]
         if author_id == live_id:
