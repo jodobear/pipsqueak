@@ -55,6 +55,7 @@ revision and Cargo.lock fixes dependency resolution. No SDK internals used.
 
 [Product direction](docs/PRODUCT.md) defines intended workflows and platform goals.
 [Architecture](docs/ARCHITECTURE.md) describes current implementation and shared-core ownership.
+[Terminal design](docs/VISUAL_DESIGN.md) shows proposed screens and keyboard navigation.
 Android, web and richer social workflows remain future work.
 
 ## Run
