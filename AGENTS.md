@@ -32,3 +32,20 @@ Each Rust suite emits `SDK_SUITE NAME` before its test output. Keep names unique
 Use reviewed commits only. The runner executes SDK code with access to this checkout. Run normal [native checks](README.md#checks) at the app pin first. Then run `dev/check-sdk /path/to/sdk FULL_SDK_SHA` from this repo. Both trees come from committed snapshots. Uncommitted changes are excluded. Requires Bash, Git, tar, Python 3 and the pinned Rust toolchain. Populate the native Cargo cache first. Replay runs Cargo locked and offline.
 
 Alternatively run **Native checks** manually on the reviewed app branch with the full SDK commit. Run focused checks at the app pin and record the revisions and results in the PR for independent review. [CI](.github/workflows/ci.yml) runs the native checks at the app pin on every PR. Require them to pass on the PR head before merging. Master repeats them unless its files match a PR head that already passed. Manual runs also replay the headless, TUI and selected-thread checks against the candidate. Cargo metadata must select the archived SDK, the remaining dependency lock must hold and at least one headless test must pass. If dependencies change, review the lock update separately before claiming compatibility. Record the two commits and test counts privately.
+
+## CI selection and shared helpers
+
+Only reviewed plain changes to root `AGENTS.md` may use guidance checks. Changed
+commands, code blocks, package inputs, schemas, mixed changes or ambiguity run
+full native checks. `docs/output.schema.json` remains a Rust build input. Both
+isolated Python modes, real CLI build, terminal acceptance and manual SDK replay
+remain required on the full route. CI checks complete named job results before
+reusing a merged PR result; a failed lookup runs full checks.
+
+`dev/shared/REVISION` pins CI helpers independently of the application SDK.
+Regenerate with `dev/export-shared FULL_COMMIT CONSUMER` from a matching reviewed
+Applecider checkout, then repeat with `--check`. Never edit generated files.
+Run `python3 -IB dev/shared/pin.py`, `python3 -B dev/test-passed-pr.py` and
+`python3 -O -B dev/test-passed-pr.py` offline before adopting a new tool revision.
+Keep project job names and policy expectations local. Workflow or policy edits
+always run full checks, including the first adoption.
