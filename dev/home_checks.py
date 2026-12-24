@@ -48,6 +48,58 @@ def request_role(message, owner, authors, roots, *, source=None, author=None, au
     return 'feed'
 
 
+def refresh_request_role(message, owner, authors, replacement_authors, roots, *,
+                         expected, enabled, both_eose):
+    scope = replacement_authors if expected == 'replacement' else authors
+    actual = request_role(message, owner, scope, roots)
+    if actual == 'list':
+        require(expected in ('list', 'refused-list', 'retry-list') and enabled,
+                'unsolicited home refresh list REQ')
+    elif actual == 'feed':
+        require(expected in ('feed', 'replacement') and enabled, 'unsolicited home feed REQ')
+        require(expected != 'replacement' or both_eose, 'replacement REQ before both list EOSE')
+    else:
+        require(actual == expected and enabled, 'unsolicited home child REQ')
+    return expected
+
+
+REFRESH_CONNECTIONS = {'list': 1, 'feed': 2, 'thread': 2, 'refused-list': 3,
+                       'retry-list': 4, 'replacement': 5}
+REFRESH_FAILURE = re.compile(rb'\brefresh (?:failed|refused|expired)\b', re.I)
+
+
+def check_refresh_connection(role, connection):
+    require(connection == REFRESH_CONNECTIONS[role.split(':', 1)[0]],
+            'wrong home refresh connection for ' + role)
+
+
+def require_refresh_total(screen, count):
+    summary = screen.row_text(screen.grid[1]).rstrip()
+    match = re.fullmatch(
+        r'(\d+) notes · \d+ new · \d+/(\d+) · selected [0-9a-f]{12}'
+        r'(?: · retained (\d+)-(\d+) / (\d+))?', summary)
+    require(match is not None, 'missing exact home refresh summary')
+    require(tuple(map(int, match.groups()[:2])) == (count, count)
+            and (match[3] is None or tuple(map(int, match.groups()[2:])) == (1, count, count)),
+            'home refresh retained total differs')
+
+
+def require_no_refresh_failure(raw, after):
+    require(not REFRESH_FAILURE.search(raw, after), 'refresh failed before held list refusal')
+
+
+def refresh_failure_row(screen, raw, after=0):
+    frame = raw.rfind(b'\x1b[H\x1b[2J')
+    if frame < after:
+        return False
+    for row in range(screen.rows - 3, screen.rows - 1):
+        text = screen.row_text(screen.grid[row]).rstrip().encode()
+        rendered = f'\x1b[{row + 1};1H'.encode() + text + b'\x1b[0m'
+        if REFRESH_FAILURE.search(text) and raw.find(rendered, frame) != -1:
+            return True
+    return False
+
+
 def check_author_connection(role, connection, primary_connection, author_connection):
     if role == 'author':
         require(author_connection is not None and connection == author_connection

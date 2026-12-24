@@ -9,8 +9,9 @@ from terminal_pty import Terminal
 from terminal_vt import require
 from history_checks import close_peers
 from home_checks import (
-    check_author_connection, close_subscription, completed_selection, request_role,
-    HOME_HELP, ordered, selected, visible_rows,
+    check_author_connection, check_refresh_connection, close_subscription, completed_selection,
+    HOME_HELP, ordered, refresh_failure_row, refresh_request_role, request_role, require_no_refresh_failure,
+    require_refresh_total, selected, visible_rows,
 )
 from layout_oracle import FEED_HELP, THREAD_HELP
 F = json.loads((P / 'fixtures/home.json').read_text())
@@ -42,6 +43,11 @@ class AuthorRelay(ta.ThreadRelay):
         self.contact_limit += 1
         self.author_connection = self.contact_limit
 
+    def check_role_connection(self, role, connection):
+        primary = self.by_role('feed')
+        primary_connection = self.connections[primary[0].writer] if primary else None
+        check_author_connection(role, connection, primary_connection, self.author_connection)
+
     async def accept(self, reader, writer):
         task = asyncio.current_task()
         connection = self.connections[writer]
@@ -59,9 +65,7 @@ class AuthorRelay(ta.ThreadRelay):
                 self.events.append(('in', msg))
                 if msg[0] == 'REQ':
                     role = ta.request_role(msg, self.bundle)
-                    primary = self.by_role('feed')
-                    primary_connection = self.connections[primary[0].writer] if primary else None
-                    check_author_connection(role, connection, primary_connection, self.author_connection)
+                    self.check_role_connection(role, connection)
                     key = self.request_key(ws, msg[1])
                     require(key not in self.roles, 'subscription ID reused on this home connection')
                     require(not any(self.roles[self.request_key(peer, req[1])] == role
@@ -565,6 +569,236 @@ async def author_detour(binary, out):
         require(retired_note['content'].encode() not in case.tty.raw, 'note with retired author ID rendered')
 
 
+class RefreshRelay(AuthorRelay):
+    def check_role_connection(self, role, connection):
+        check_refresh_connection(role, connection)
+
+
+class RefreshCase(HomeCase):
+    def __init__(self, binary, out):
+        super().__init__(binary, out)
+        self.peers = [RefreshRelay(peer.bundle) for peer in self.peers]
+        self.relay, self.other = self.peers
+        self.original_authors = [F['root']['pubkey']]
+        self.child = 'thread:' + F['root']['id']
+        self.roles = ['list', 'feed', self.child, 'refused-list', 'retry-list', 'replacement']
+        self.allowed = {'list'}
+        self.retry_eose = set()
+        self.refused = None
+
+    def wire_role(self, source, message):
+        peer = self.peers[source]
+        index = len(peer.requests)
+        expected = self.roles[index] if index < len(self.roles) else None
+        return refresh_request_role(message, F['owner'], self.original_authors, F['authors'],
+                                    self.home_roots, expected=expected,
+                                    enabled=expected in self.allowed, both_eose=len(self.retry_eose) == 2)
+
+    def refresh(self, role):
+        self.allowed.add(role)
+        for peer in self.peers:
+            peer.contact_limit += 1
+            peer.events.append(('observation', ['r', role]))
+        self.tty.send(b'r')
+
+    async def wait_role(self, role):
+        await self.wait(lambda: all(peer.by_role(role) for peer in self.peers), role + ' on both sources')
+
+    async def wait_frame(self, anchor, winner, rows, *, refused_after=None):
+        screen = self.tty.screen
+        authors = self.original_authors if winner == F['older'] else F['authors']
+        header = (f"Pipsqueak / home owner {F['owner'][:12]} · {len(authors)} authors"
+                  f" · list {winner['id'][:12]}")
+
+        def ready():
+            text = screen.text()
+            footer = screen.row_text(screen.grid[-1]).rstrip()
+            if (not screen.row_text(screen.grid[0]).startswith(header)
+                    or not re.search(r'\bq quit\b', footer)
+                    or 'initial EOSE' not in text
+                    or any(row['content'] not in text for row in rows)):
+                return False
+            try:
+                completed_selection(screen, self.tty.raw, anchor)
+            except ta.Failure:
+                return False
+            if refused_after is not None and not refresh_failure_row(screen, self.tty.raw, refused_after):
+                return False
+            if winner == F['selected']:
+                require(not refresh_failure_row(screen, self.tty.raw), 'refresh failure survived replacement')
+            require_refresh_total(screen, len(rows))
+            require(visible_rows(screen, rows) == rows, 'exact active home rows through refresh')
+            return True
+
+        label = 'fresh refresh failure with original selection, list and rows' if refused_after is not None else (
+            'verified home frame for list ' + winner['id'][:12])
+        await self.wait(ready, label)
+
+    def check_original(self):
+        for peer in self.peers:
+            ws, ident = peer.by_role('feed')
+            require(ws.writer in peer.active and peer.request_key(ws, ident) not in peer.closes,
+                    'original home transport retired before replacement')
+
+    async def finish(self):
+        await ta.i1.Case.finish(self)
+        end = time.monotonic() + 2
+        while any(peer.active for peer in self.peers) and time.monotonic() < end:
+            await asyncio.sleep(0.005)
+        for source, peer in enumerate(self.peers):
+            require(not peer.active and not peer.errors, 'refresh peer survives quit or reported a wire error')
+            requests = {peer.request_key(ws, msg[1]) for ws, msg in peer.requests}
+            require(self.role_inventory(peer) == self.roles, 'exact ordered refresh role inventory')
+            require(requests - set(peer.closes) <= ({self.refused} if source == 1 else set()),
+                    'refresh subscription missing CLOSE')
+            require(peer.contacts == 5, 'exact home refresh contact count')
+        require(self.sentinel.contacts == 0, 'denied hint contacted during refresh')
+
+
+async def refresh_trial(binary, out):
+    async with RefreshCase(binary, out) as case:
+        first, second = case.peers
+        root, older, newer = F['root'], F['older'], F['selected']
+        notes = {row['content']: row for row in F['notes']}
+        progress = [notes[name] for name in ('HB034', 'HB035', 'HB031', 'HB032')]
+        fresh, unsolicited = F['during'], notes['HC028']
+        require([tag[1] for tag in older['tags']] == case.original_authors
+                and list(dict.fromkeys(tag[1] for tag in newer['tags'])) == F['authors']
+                and newer['created_at'] > older['created_at']
+                and fresh['pubkey'] == unsolicited['pubkey'] == F['authors'][1]
+                and all(note['pubkey'] == root['pubkey'] for note in progress),
+                'refresh signed fixture membership')
+
+        await case.wait(lambda: 'list pending' in case.tty.screen.text()
+                        and 'q quit' in case.tty.screen.row_text(case.tty.screen.grid[-1]),
+                        'refresh bootstrap')
+        for peer in case.peers:
+            peer.gate.set()
+        await case.wait_role('list')
+        await first.deliver('list', 'EVENT', older)
+        await first.deliver('list', 'EOSE')
+        case.allowed.add('feed')
+        await second.deliver('list', 'EOSE')
+        await case.wait_role('feed')
+        await first.deliver('feed', 'EVENT', root)
+        for peer in case.peers:
+            await peer.deliver('feed', 'EOSE')
+        await case.wait_frame(root, older, [root])
+        case.ui()
+        case.tty.resize(38, 120)
+        await case.wait_frame(root, older, [root])
+        require(case.tty.screen.rows == 38 and case.tty.screen.drawn_after_resize,
+                'complete 120×38 home frame after resize')
+        case.capture('refresh-resized')
+
+        case.allowed.add(case.child)
+        case.tty.send(b'n')
+        await case.wait_role(case.child)
+        await case.wait(lambda: case.ready_frame(thread=True)
+                        and case.tty.screen.text().startswith('Pipsqueak / nested replies'),
+                        'nested home view before r')
+        case.tty.send(b'rb')
+        await case.wait(lambda: all(peer.request_key(*peer.by_role(case.child)) in peer.closes
+                                    for peer in case.peers),
+                        'nested r ignores refresh and back closes both subscriptions')
+        await case.wait_frame(root, older, [root])
+
+        quiet_until = time.monotonic() + 0.15
+        await case.wait(lambda: time.monotonic() >= quiet_until, 'nested r stayed inactive after back')
+        require(all(peer.contacts == 2 for peer in case.peers), 'nested r queued a resolver contact')
+        case.check_original()
+        held_after = len(case.tty.raw)
+        case.refresh('refused-list')
+        await case.wait_role('refused-list')
+        await first.deliver('refused-list', 'EVENT', newer)
+        await first.deliver('refused-list', 'EOSE')
+        case.tty.send(b'rrr')
+        await first.deliver('feed', 'EVENT', progress[0])
+        await second.deliver('feed', 'EVENT', progress[1])
+        await case.wait_frame(root, older, ordered([root, *progress[:2]], case.original_authors))
+        case.check_original()
+        case.capture('refresh-held')
+        hold_until = time.monotonic() + 0.1
+        await case.wait(lambda: time.monotonic() >= hold_until, 'held refresh before explicit refusal')
+        require_no_refresh_failure(case.tty.raw, held_after)
+        ws, ident = second.by_role('refused-list')
+        case.refused = second.request_key(ws, ident)
+        refusal = ['CLOSED', ident, 'explicit refresh refusal']
+        second.events.append(('out', refusal))
+        refused_after = len(case.tty.raw)
+        async with asyncio.timeout(2):
+            await ws.send(refusal)
+        await case.wait_frame(root, older, ordered([root, *progress[:2]], case.original_authors),
+                              refused_after=refused_after)
+        await case.wait(lambda: all(peer.by_role('refused-list')[0].writer not in peer.active
+                                    for peer in case.peers),
+                        'both refused refresh resolver sockets retired before retry')
+        await second.deliver('feed', 'EVENT', progress[2])
+        await case.wait_frame(root, older, ordered([root, *progress[:3]], case.original_authors),
+                              refused_after=refused_after)
+        case.check_original()
+        require(newer['id'][:12].encode() not in case.tty.raw,
+                'refused refresh published a provisional home list')
+        case.capture('refresh-failed')
+        hold_until = time.monotonic() + 0.1
+        await case.wait(lambda: time.monotonic() >= hold_until, 'pending r did not queue a retry')
+
+        case.refresh('retry-list')
+        await case.wait_role('retry-list')
+        case.allowed.add('replacement')
+        await second.deliver('retry-list', 'EVENT', newer)
+        await second.deliver('retry-list', 'EOSE')
+        case.retry_eose.add(second)
+        await first.deliver('retry-list', 'EVENT', newer)
+        await first.deliver('feed', 'EVENT', progress[3])
+        old_rows = ordered([root, *progress], case.original_authors)
+        await case.wait_frame(root, older, old_rows)
+        case.check_original()
+        hold_until = time.monotonic() + 0.1
+        await case.wait(lambda: time.monotonic() >= hold_until, 'replacement still gated by first list EOSE')
+        case.check_original()
+        require(newer['id'][:12].encode() not in case.tty.raw,
+                'home list changed before both retry EOSE')
+        for peer in case.peers:
+            peer.contact_limit += 1
+        case.retry_eose.add(first)
+        ws, ident = first.by_role('retry-list')
+        message = ['EOSE', ident]
+        first.events.append(('out', message))
+        async with asyncio.timeout(2):
+            await ws.send(message)
+        await case.wait_role('replacement')
+
+        for peer in case.peers:
+            await peer.deliver('replacement', 'EOSE')
+        await case.wait_frame(root, newer, old_rows)
+        await case.wait(lambda: all(peer.by_role('retry-list')[0].writer not in peer.active
+                                    for peer in case.peers),
+                        'successful refresh resolver sockets retired')
+
+        ws, _ = second.by_role('replacement')
+        unknown_id = 'unsolicited-replacement'
+        require(second.request_key(ws, unknown_id) not in second.roles, 'unsolicited fixture ID in use')
+        message = ['EVENT', unknown_id, unsolicited]
+        second.events.append(('out', message))
+        async with asyncio.timeout(2):
+            await ws.send(message)
+        invalid = 'INVALID_REPLACEMENT_SIGNATURE'
+        await second.deliver('replacement', 'EVENT', F['unrelated'])
+        await second.deliver('replacement', 'EVENT', dict(fresh, content=invalid))
+        await second.deliver('replacement', 'EVENT', fresh)
+        await case.wait_frame(root, newer, ordered([*old_rows, fresh], F['authors']))
+        case.capture('refresh-replaced')
+        await case.wait(lambda: all(peer.by_role('feed')[0].writer not in peer.active
+                                    and peer.request_key(*peer.by_role('feed')) in peer.closes
+                                    for peer in case.peers),
+                        'both original feeds closed and retired before quit')
+        await case.finish()
+        require(unsolicited['content'].encode() not in case.tty.raw,
+                'unsolicited signed replacement event rendered')
+        require(invalid.encode() not in case.tty.raw, 'invalid signature replacement event rendered')
+
+
 async def run(binary, out):
     out = Path(out)
     out.mkdir()
@@ -572,6 +806,7 @@ async def run(binary, out):
     cases = [('forward', lambda: trial(binary, out / 'forward', False)), ('reverse', lambda: trial(binary, out / 'reverse', True))]
     cases.extend(((mode, lambda mode=mode: refusal(binary, out / mode, mode)) for mode in ['cancel', 'unreadable', 'closed']))
     cases.append(('author-detour', lambda: author_detour(binary, out / 'author-detour')))
+    cases.append(('refresh', lambda: refresh_trial(binary, out / 'refresh')))
     results = []
     for name, case in cases:
         try:
