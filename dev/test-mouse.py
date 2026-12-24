@@ -45,6 +45,13 @@ class SelectionTests(unittest.TestCase):
         self.screen.grid[-1][-50] = Cell('X')
         self.assertFalse(mouse.selected(self.screen, self.event))
 
+    def test_idle_draft_requires_its_own_complete_footer(self):
+        from layout_oracle import FEED_HELP
+        text = 'c reply · ' + FEED_HELP[120]
+        self.screen.grid[-1] = [Cell(char) for char in text.ljust(120)]
+        self.assertTrue(mouse.selected(self.screen, self.event, True))
+        self.assertFalse(mouse.selected(self.screen, self.event))
+
     def test_body_coordinate_uses_cells_not_text_offset(self):
         event = dict(self.event, content='word')
         row = [Cell(' ')] * 120

@@ -425,7 +425,8 @@ at 120×28 and 80×24, including the reading pane's selected style and the uncha
 ## Mouse selection and restoration
 
 Run `python3 -B dev/check-mouse --out NEW_DIRECTORY -- BINARY` and repeat with
-`python3 -O -B`. Four actual PTY cases check keyboard/body-click ID and own-row
+`python3 -O -B`. Run `python3 -B dev/test-mouse.py` and its `-O` variant for six independent
+checker controls. Four actual PTY cases check keyboard/body-click ID and own-row
 reverse-style equivalence, inert legacy and malformed reports, editor text and
 cancel, SIGTERM, and a checkpoint conflict created after admission. Every case
 checks reporting modes 1000/1006, restoration, final feed/profile-only wire
