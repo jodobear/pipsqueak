@@ -14,9 +14,11 @@ Client usefulness guides feature priority. SDK trials exercise actual client nee
 
 ## Product scope
 
-Baseline observed at app revision `29b2c0e0ed7b92c235803bc99751d33b1b4b8da7` includes native TUI/headless reads, selected-author feeds, profiles, bounded conversations, retained pages, history, explicit recovery, loopback checkpoints and unsigned reply export. These capabilities have mode-specific restrictions. Public reading starts empty and rejects cache/checkpoint/draft options at this baseline. Primary-author profile labels do not imply metadata resolution for every author. README, resilience and restart contracts own exact support.
+The original baseline observed at app revision `29b2c0e0ed7b92c235803bc99751d33b1b4b8da7` includes native TUI/headless reads, selected-author feeds, profiles, bounded conversations, retained pages, history, explicit recovery, loopback checkpoints and unsigned reply export. These capabilities have mode-specific restrictions. Public reading starts empty and rejects cache/checkpoint/draft options at this baseline. Primary-author profile labels do not imply metadata resolution for every author. README, resilience and restart contracts own exact support.
 
 Read selectors now accept canonical lowercase npub input and normalize it to hex before duplicate and history checks. Draft authors remain hex-only; an npub selects one author, not their follows. A finite verified follow-list preview now reads kind-3 lists from explicit sources and emits bounded parts with source outcomes. It does not request followed notes. Machine home reads one finite note page; `--home --tui` instead keeps a frozen-list feed live until explicit stop. Both require complete valid follow-list resolution before note demand. Empty or incomplete lists start no note work. Neither refreshes the list automatically or requests owner profiles. Offline browsing now accepts a trusted private immutable single-author version-1 checkpoint generation and strict fixture metadata. It creates no source permission, refresh or save. Public persistence and home save/refresh require their own delivered behavior and support documentation. Keep local proof, reviewed change, adopted dependency and shipped support distinct. Pending work stays pending.
+
+Wide feeds separate navigation from note reading at 120 columns and 12 rows or larger. An unmodified left mouse press selects visible note body text without activation or contact. In live home, explicit `u` opens the selected verified note author on a separate bounded connection to the first configured source. Back retires that author work and restores the retained home selection and visible position where space permits, with a visible fallback after eviction. This action does not change the follow list.
 
 Intended direction:
 
@@ -29,7 +31,7 @@ Intended workflows include composing and publishing posts; following, configured
 
 Trending over the last 24 hours is a discovery candidate. Define source, time window, ranking and incomplete-data behavior before delivery. Third-party ranking services remain explicit dependencies rather than implicit protocol behavior.
 
-Richer media, animated GIFs and video are later capability-dependent work. Keep text, alt text, links and external playback fallbacks useful. Intended TUI styling starts near-black with restrained accents and clear typography; configurable theming comes later. Mouse interaction is intended alongside complete keyboard operation. Detailed UX remains under research.
+Richer media, animated GIFs and video are later capability-dependent work. Keep text, alt text, links and external playback fallbacks useful. Intended TUI styling starts near-black with restrained accents and clear typography; configurable theming comes later. Basic mouse selection works alongside keyboard navigation. Broader pointer actions remain future work. Detailed UX remains under research.
 
 Account/signing integration, DM privacy, media sources, moderation, search and notifications need scoped implementation decisions and acceptance. Public composing/publishing is an intended workflow, not permission for live sends or expanded grants. Reading permission never implies signing, delivery or persistence permission.
 
