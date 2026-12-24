@@ -7,11 +7,12 @@
 * { box-sizing:border-box }
 body { margin:0; background:#101213; color:#e5ebe9; font:15px/1.5 system-ui,sans-serif }
 main { max-width:1260px; margin:24px auto; padding:0 18px }
-nav { display:flex; flex-wrap:wrap; gap:5px; margin-bottom:12px }
+nav, .options { display:flex; flex-wrap:wrap; gap:5px; margin-bottom:12px }
 button { font:inherit; background:none; color:inherit; border:0; padding:0; cursor:pointer }
-nav button { color:#b6bfbc; font-size:14px; padding:5px 10px; border:1px solid #36403c }
-nav button[aria-pressed=true], nav button:hover { background:#d1f9e5; color:#08120e }
-button:focus-visible, #terminal:focus-visible { outline:2px solid #89ecc3; outline-offset:2px }
+.options { margin-top:12px }
+.options button, nav button { color:#b6bfbc; font-size:14px; padding:5px 10px; border:1px solid #36403c }
+.options button[aria-pressed=true], .options button:hover, nav button[aria-pressed=true], nav button:hover { background:#d1f9e5; color:#08120e }
+button:focus-visible, #terminal:focus-visible { outline:2px solid var(--mint,#89ecc3); outline-offset:2px }
 p { margin:10px 0; color:#bcc5c1 }
 #caption { color:#ebf2ee; font-weight:500 }
 #terminal { container-type:inline-size; margin:auto; max-width:100%; color:#edf1ef; background:#030404;
@@ -29,8 +30,9 @@ em, kbd { color:var(--mint); font:inherit }
 .right, time { margin-left:auto }
 time { color:var(--dim); font-size:13px }
 .warn { color:var(--warn) }
-.grid { min-height:0; display:grid; grid-template-columns:200px minmax(0,1fr) 232px }
+.grid { min-height:0; display:grid; grid-template-columns:202px minmax(0,1fr) }
 aside { padding:10px 15px; line-height:1.7; overflow:auto; border-right:1px solid var(--line) }
+.grid.inspect { grid-template-columns:202px minmax(0,1fr) 280px }
 aside:last-child { border:0; border-left:1px solid var(--line); padding-inline:20px }
 .label { color:var(--dim); font-size:12px; letter-spacing:1.6px; text-transform:uppercase; margin:22px 0 10px }
 aside b { color:#edf1ef }
@@ -40,9 +42,9 @@ aside button:hover, .keys button:hover, .menu button:hover { color:var(--mint); 
 .current { padding:7px 8px; background:var(--wash); color:var(--mint); font-size:14px }
 .focus { box-shadow:inset 0 2px var(--mint) }
 .focus .label:first-child { color:var(--mint) }
-.mark { color:var(--mint); background:#112a21 }
-.reader { overflow:auto; scrollbar-width:thin; scrollbar-color:#40504a transparent; min-height:0 }
-.bar { padding:17px 22px; border-bottom:1px solid var(--line); font-size:17px }
+.mark { color:var(--mint); background:var(--wash) }
+.reader { min-width:0; overflow:auto; scrollbar-width:thin; scrollbar-color:#40504a transparent; min-height:0 }
+.bar { padding:14px 22px; border-bottom:1px solid var(--line); font-size:17px }
 .bar em { font-size:13px }
 article { border-bottom:1px solid var(--line); border-left:3px solid transparent; padding:17px 22px }
 article.chosen { background:var(--wash); border-left-color:var(--mint) }
@@ -55,7 +57,7 @@ article.chosen { background:var(--wash); border-left-color:var(--mint) }
 .stats { color:#b9d6c8 }
 .prose { margin:1.2em 0; max-width:74ch }
 .end { padding:32px; text-align:center }
-.art { display:block; width:100%; height:auto; margin:13px 0 4px }
+.art { display:block; width:100%; max-width:86ch; height:auto; margin:13px 0 4px }
 footer { border-top:1px solid #34413a; background:#080b0a }
 .status { padding-block:10px; border-bottom:1px solid var(--line) }
 .keys { min-height:42px; gap:7px 21px; padding-block:8px }
@@ -70,10 +72,42 @@ footer { border-top:1px solid #34413a; background:#080b0a }
 .veil { position:absolute; inset:0; display:grid; place-items:center; background:#000a; padding:12px }
 .menu { width:min(100%, 510px); border:1px solid var(--mint); background:#080e0c; padding:18px 22px; max-height:100%; overflow:auto }
 .menu button { display:block; padding:5px 0; width:100%; text-align:left }
-.menu kbd { display:inline-block; width:9ch }
+.menu kbd { display:inline-block; width:5ch }
 .menu .label { margin:12px 0 4px }
+.menu { display:grid; grid-template-columns:1fr 1fr; gap:8px 20px }
+.menu .wide { grid-column:1/-1 }
+.menu .wide kbd { width:7ch }
+.layout { margin-left:12px; display:flex; align-items:center; gap:15px; font-size:13px; color:var(--dim) }
+.layout button { padding:3px 0; border-bottom:2px solid transparent }
+.layout button[aria-pressed=true] { color:var(--mint); border-color:currentColor }
+.layout button:hover { color:var(--mint) }
+.notes { display:grid; grid-template-rows:auto minmax(0,1fr) auto; min-height:0; min-width:0 }
+.position { margin-left:auto; white-space:nowrap }
+.match { border-top:1px solid var(--line); padding-top:12px; margin-top:14px; font-size:13px; color:var(--dim); overflow-wrap:anywhere }
+.match b { display:block; color:#edf1ef; margin-bottom:6px }
+.match .label { margin:14px 0 3px }
+.inline .match { margin:0; padding:12px 18px }
+.scan { display:grid; grid-template-columns:4ch 15ch minmax(0,1fr); gap:12px; align-items:center;
+  padding:11px 22px; font-size:14px }
+.scan time { margin:0 }
+.scan .excerpt { overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
+.scan.chosen time::before { content:'›'; color:var(--mint); position:absolute; margin-left:-14px }
+.scan strong { overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
+.preview { overflow:auto; max-height:210px; border-top:1px solid var(--line); padding:16px 22px }
+.preview .label { margin:0 0 10px; color:var(--mint) }
+.preview .copy { max-width:76ch }
+#terminal.mono { --mint:#fff; --dim:#bababa; --line:#353535; --warn:#fff; --wash:#222; filter:grayscale(1) }
+@container (width < 560px) {
+  .scan { grid-template-columns:4ch 9ch minmax(0,1fr); gap:6px; padding:10px 15px; font-size:13px }
+  .menu { grid-template-columns:1fr; gap:0; padding:12px }
+  .menu button { padding:3px 0 }
+  .menu .label { margin:6px 0 2px }
+  .layout { margin-left:0; gap:10px }
+  .preview { padding:12px 15px }
+  .position { margin-left:0 }
+}
 @container (width < 1080px) {
-  .grid:not(.single) { grid-template-columns:188px minmax(0,1fr) }
+  .grid:not(.single) { grid-template-columns:198px minmax(0,1fr) }
   aside:last-child { display:none }
 }
 @container (width < 720px) {
@@ -97,8 +131,13 @@ footer { border-top:1px solid #34413a; background:#080b0a }
 <main>
 <nav aria-label="Study scenes"></nav>
 <div id="terminal" role="region" tabindex="0" aria-label="Pipsqueak keyboard study"></div>
+<div class="options" role="group" aria-label="Study options">
+<button id="narrow" aria-pressed="false">Narrow</button>
+<button id="mono" aria-pressed="false">Monochrome</button>
+<button id="reset">Reset study</button>
+</div>
 <p id="caption" aria-live="polite"></p>
-<p>Design study · All data and actions simulated. Select a scene, then use arrows or click a footer hint. Space opens commands outside review. No network, storage or export.</p>
+<p>Study only · Sample names and data. Scenes reset the feed. Use arrows or click hints inside the study. No network, storage or export.</p>
 </main>
 
 <template id="lake">
@@ -141,7 +180,7 @@ const terminal = document.querySelector('#terminal')
 const nav = document.querySelector('nav')
 const lake = document.querySelector('#lake').innerHTML
 const scenes = {
-  Following: 'Move down, open an author with Space then a, then press Enter for replies. Esc twice returns to your note.',
+  Following: 'Switch between Read, Scan and Inspect. The selection stays with the note.',
   Author: 'An author has a separate selection. Home keeps receiving notes. Esc restores your place.',
   Thread: 'Indentation follows parents. Explicit depth labels still work when narrow. Use f to expand the selected reply.',
   'Full note': 'Scroll the note with ↑ and ↓. Esc returns to the same summary.',
@@ -149,10 +188,10 @@ const scenes = {
   Offline: 'Time and gap count travel with the saved view. No live actions appear.',
   Review: 'Unsigned reply review, loopback only. Sample is read-only. No approval or file action here.',
   Commands: 'Space opens a temporary keymap. Numbers focus panes. Only explicit actions would start reads.',
-  Social: 'Future concept. Optional image, profile labels and observed reactions. Press f on the lake note to enlarge.',
+  Social: 'Future concept. Optional image, profile labels and observed reactions. Press f to read the full lake note.',
 }
 const people = [
-  ['Jun Mori','4cb0ac8d'], ['Mara Ellis','1ac6c775'], ['Ivo Cruz','c5192ed6'], ['Nia Park','dbffe541'],
+  ['Jun Mori','4cb0ac8d'], ['Mara Ellis','1ac6c775'], ['','c5192ed6'], ['Nia Park','dbffe541'],
 ]
 const home = [
   {by:1, age:'3m', id:'5ad40e10d7ac', text:'The night train is back. I booked the last seat by the window.'},
@@ -160,6 +199,9 @@ const home = [
   {by:2, age:'18m', id:'5cd8e5a84316', text:'What are you making this weekend? I’m rebuilding a pocket radio with my daughter.'},
   {by:3, age:'26m', id:'dbc34e456248', text:'The seed library is open again. Plenty of basil and sweet peas left. 🌱'},
   {by:0, age:'41m', id:'a8bf53aed318', text:'One roll of film, twelve exposures. It took me a week to finish the last frame.'},
+  {by:3, age:'52m', id:'c93ac481e015', text:'Is anyone bringing a spare bike light for the ride tonight?'},
+  {by:1, age:'1h', id:'ad5f9044a1d0', text:'A stranger on platform six handed me a map of all the secondhand bookshops along the way.'},
+  {by:2, age:'2h', id:'284da91c38ff', text:'Antenna cut to length. Now all we need is a clear sky.'},
 ]
 const lakeStory = [
   'The path starts behind the station. For the first mile you can still hear the crossing bell, then the trees close in and all you hear is water.',
@@ -175,12 +217,13 @@ const older = [
   'Soldering the antenna fixed the static. We can hear the weather station again.',
   'Saved the first handful of seeds for next year.',
 ]
+const layouts = {d:'Read', s:'Scan', i:'Inspect'}
 const commands = {a:'View author', t:'Direct replies', n:'Nested replies', r:'Refresh list', f:'Full note', Escape:'Back'}
 const logo = '<svg viewBox="0 0 16 14" fill="currentColor" aria-hidden="true"><path d="M0 3h2v2h3v1h2V3h2V1h4v2h1v1h2v1h-2v3h-2v2H9v2h2v1H6v-1h1v-2H4V9H2V7H1V5H0Z"/><path fill="#030404" d="M11 3h1.5v1.5H11z"/></svg>'
 let scene, stack, pane, action, menu, arrivals, failed, stopped
 const current = () => stack.at(-1)
 const selected = () => current().rows[current().index]
-const layer = (name, rows, index=0) => ({name, rows, index, scroll:0})
+const layer = (name, rows, index=0) => ({name, rows, index, scroll:0, layout:'Read'})
 function openAuthor() {
   const note = selected()
   const rows = home.filter(row => row.by === note.by)
@@ -208,14 +251,13 @@ function preset(name) {
   action = 0
   menu = name === 'Commands'
   failed = name === 'Compact'
-  terminal.classList.toggle('narrow',failed)
+  setOption('narrow',failed)
   if (name === 'Author') openAuthor()
   if (name === 'Thread') { openThread(true); current().index = 1 }
   if (name === 'Full note') stack.push(layer('Full note',[selected()]))
   if (name === 'Offline') stack = [layer('Offline',home.filter(row => row.by === 0))]
   if (name === 'Review') stack = [layer('Unsigned reply',[home[1]])]
   for (const button of nav.children) button.setAttribute('aria-pressed',button.textContent === name)
-  document.querySelector('#caption').textContent = scenes[name]
   render()
 }
 function actions() {
@@ -228,9 +270,12 @@ function actions() {
     default: return ['Escape','f']
   }
 }
+function feedLayout() {
+  return ['Following','Author','Offline'].includes(current().name) ? current().layout : null
+}
 function panes() {
-  if (!['Following','Author','Offline'].includes(current().name)) return [2]
-  return [1,2,3].filter(p => p === 2 || (p === 1 ? terminal.clientWidth >= 720 : terminal.clientWidth >= 1080))
+  if (!feedLayout() || terminal.clientWidth < 720) return [2]
+  return feedLayout() === 'Inspect' && terminal.clientWidth >= 1080 ? [1,2,3] : [1,2]
 }
 const pretty = key => ({Escape:'Esc',' ':'Space',Enter:'Enter',ArrowDown:'↓',ArrowUp:'↑'}[key] || key)
 function hint(key, label, cls='') {
@@ -242,12 +287,14 @@ function noteHTML(note,i) {
   const thread = current().name.endsWith('replies')
   const full = current().name === 'Full note'
   const depth = note.depth || 0
-  const label = social ? name : key + '…'
-  const initials = social ? name.split(' ').map(s => s[0]).join('') : key.slice(0,2)
+  const label = name || key+'…'
+  if (feedLayout() === 'Scan') return `<article class="scan ${i === current().index ? 'chosen' : ''}">
+    <time>${note.age}</time><strong>${label}</strong><span class="excerpt" data-row="${i}">${note.text}</span></article>`
+  const initials = !name ? '··' : name.split(' ').map(s => s[0]).join('')
   const reactions = ['↩ 3 replies　↻ 1 repost　♡ 12 likes','↩ 2 replies　↻ 3 reposts　♡ 28 likes','↩ 7 replies　↻ ? reposts　♡ 9 likes']
   return `<article class="depth${full ? 0 : depth} ${i === current().index ? 'chosen' : ''}">
     <div class="head"><span class="initials">${initials}</span><b>${label}</b>
-    <span class="meta">${social ? key+'…' : note.id}</span>
+    <span class="meta">${!name ? '' : key+'…'}</span>
     ${thread ? '<small>'+(depth ? 'depth '+depth : 'root')+'</small>' : ''}<time>${note.age}</time></div>
     <div class="copy">${full ? note.text : '<span data-row="'+i+'">'+note.text+'</span>'}</div>
     ${social && note.image ? lake : ''}
@@ -267,8 +314,41 @@ function review() {
     <div class="copy warn">Read-only example · Save disabled</div></div>`
 }
 const titles = ['','Actions','Notes','Details']
+function feedControls(layout) {
+  return '<div class="layout" role="group" aria-label="Feed layout">'+Object.entries(layouts).map(([key,label]) =>
+    `<button tabindex="-1" data-layout="${key}" aria-pressed="${layout===label}">${label}</button>`).join('')+'</div>'
+}
+function explain(view, note, scope, wide) {
+  const reason = {
+    Following:'The author is on the active follow list.',
+    Author:'The author key matches the one you opened.',
+    Offline:'This note belongs to the saved author.'
+  }[view.name]
+  const id = (note.id+'201a').repeat(4)
+  const seen = view.name === 'Offline' ? 'Offline · no contact' : 'Unknown for this note'
+  if (!wide) {
+    return `<div class="match"><b>Why this note?</b>${reason}<br>Seen on · ${seen}<br>ID · ${id}</div>`
+  }
+  return `<div class="match"><b>Why this note?</b>${reason}
+    <div class="label">Author key</div>${people[note.by][1]}…
+    <div class="label">Event ID</div>${id}
+    <div class="label">Scope</div>${scope}
+    <div class="label">Seen on</div>${seen}
+    <div class="label">History</div>${view.name === 'Offline' ? '! 2 unresolved gaps' : 'Coverage unknown'}</div>`
+}
+function preview(note) {
+  const [name,key] = people[note.by]
+  return `<div class="preview"><div class="label">Selected note</div>
+    <b>${name || 'Author'}</b> <small>${key}… · ${note.age} ago</small>
+    <div class="copy">${note.text}</div></div>`
+}
 function render() {
+  const caption = document.querySelector('#caption')
+  const viewName = current().name
+  caption.textContent = menu ? scenes.Commands : viewName.endsWith('replies') ? scenes.Thread :
+    scenes[viewName === 'Following' && ['Compact','Social'].includes(scene) ? scene : viewName] || scenes[scene]
   if (stopped) {
+    caption.textContent = ''
     terminal.innerHTML = '<div class="end">Preview closed. Pick a scene above to restart.</div>'
     return
   }
@@ -283,13 +363,16 @@ function render() {
   const multi = available.length > 1
   const focus = n => pane === n ? 'focus' : ''
   const author = people[note.by]
-  const identity = scene === 'Social' ? author[0] : author[1]+'…'
-  const disclosure = list.includes('a') ? '<div class="label">Author read</div>First source learns the selected key.' : ''
+  const identity = !author[0] ? author[1]+'…' : author[0]+' · '+author[1]+'…'
+  const layout = feedLayout()
+  if (!menu && layout === 'Scan') caption.textContent = 'Skim by age and author. Move the selection to read the preview below.'
+  if (!menu && layout === 'Inspect') caption.textContent = 'Check why a note matched. Configured sources alone cannot establish where it was seen.'
+  const disclosure = list.includes('a') ? '<div class="label">View author</div>First source learns the author key.' : ''
   const choices = list.map((key,i) =>
     (key === 'Escape' ? '<div class="label">Return</div>' : '') +
     hint(key,commands[key],pane === 1 && action === i ? 'mark' : '')).join('')
   const heading = (multi ? '<small>2 / </small>' : '') + (view.name === 'Author' ? 'Author · '+identity : view.name)
-  const path = stack.length > 1 ? stack.map(v => v.name).join(' / ') : 'Reader'
+  const path = stack.length > 1 ? stack.slice(0,-1).map(v => v.name).join(' / ') : 'Reader'
   const scope = offline ? 'Offline · saved 12 Jun' : draft ? 'Loopback · private' :
     stack.some(v => v.name === 'Author') ? 'Author · first source' : 'Home · 2 sources'
   const status = offline ? '! Stale · 2 unresolved gaps' : draft ? 'Unsigned · no publishing' :
@@ -304,27 +387,28 @@ function render() {
   const arrive = offline || draft ? '' : '<em class="right">'+(stack.length>1?'Home · ':'')+arrivals+' new</em>'
   const side = `<aside class="${focus(1)}"><div class="label">1 / Actions</div>
     <div class="current">› ${view.name}</div><div class="label">Space then letter</div>${choices}${disclosure}</aside>`
-  const info = `<aside class="${focus(3)}"><div class="label">3 / Details</div>
-    <b>${identity}</b><br>${scene === 'Social' ? author[1]+'…' : 'Author key'}<div class="label">Event</div>${note.id}…<br>${note.age} ago
-    ${pane === 3 ? '<div class="label">Event ID</div><div style="overflow-wrap:anywhere">'+(note.id+'201a').repeat(4)+'</div>' : ''}
-    <div class="label">Source</div>${scope}<br>${offline ? 'No contact' : 'Live · history unknown'}
-    ${scene === 'Social' ? '<div class="label">Activity</div>Observed counts<br>? unknown' : ''}</aside>`
+  const details = layout === 'Inspect' ? explain(view,note,scope,available.includes(3)) : ''
+  const info = available.includes(3) ? `<aside class="${focus(3)}"><div class="label">3 / Details</div>${details}</aside>` : ''
+  const below = layout === 'Scan' ? preview(note) : details && !info ? '<div class="inline">'+details+'</div>' : ''
   const sheet = `<div class="veil"><section class="menu" aria-label="Commands">
-    <b>Commands</b><div class="label">Focus</div>
-    ${available.map(n => hint(String(n), titles[n])).join('')}
-    <div class="label">${view.name}</div>${list.filter(key => key !== 'Escape').map(key => hint(key,commands[key])).join('')}
-    ${disclosure}<div class="label">Study</div>${hint('Escape','Close menu')}</section></div>`
+    <div class="wide"><b>Commands</b>　<small>${view.name}</small></div>
+    <div><div class="label">Focus</div>${available.map(n => hint(String(n), titles[n])).join('')}
+    ${layout ? '<div class="label">Layout</div>'+Object.entries(layouts).map(([key,label])=>hint(key,label)).join('') : ''}</div>
+    <div><div class="label">Actions</div>${list.filter(key => key !== 'Escape').map(key => hint(key,commands[key])).join('')}</div>
+    <div class="wide">${disclosure}${hint('Escape','Close menu')}</div></section></div>`
   terminal.innerHTML = `<div class="shell">
     <header><span class="logo">${logo}pipsqueak</span><small class="trail">/　${path}</small>
       <small class="right">${draft ? 'Review' : offline ? 'Local only' : scene === 'Social' ? 'Future · social' : 'Live home'}</small></header>
-    <div class="grid ${multi ? '' : 'single'}">
+    <div class="grid ${info ? 'inspect' : multi ? '' : 'single'}">
       ${multi ? side : ''}
-      <section class="reader ${focus(2)}"><div class="bar"><b>${heading}</b>${arrive}</div>
-        ${draft ? review() : view.rows.map(noteHTML).join('')}</section>
-      ${multi ? info : ''}
+      <section class="notes ${focus(2)}">
+        <div class="bar"><b>${heading}</b>${layout ? feedControls(layout) : ''}${arrive}</div>
+        <div class="reader">${draft ? review() : view.rows.map(noteHTML).join('')}</div>${below}
+      </section>
+      ${info}
     </div>
     <footer><div class="status"><span>${scope}</span><span class="right ${failed || offline ? 'warn' : ''}">${status}</span></div>
-      <div class="keys">${hints}</div></footer>
+      <div class="keys">${hints}${layout ? '<span class="position">'+(view.index+1)+' / '+view.rows.length+'</span>' : ''}</div></footer>
     ${menu ? sheet : ''}</div>`
   const reader = terminal.querySelector('.reader')
   reader.scrollTop = view.scroll
@@ -347,6 +431,7 @@ function dispatch(key) {
   else if (menu) {
     menu = false
     if (available.includes(Number(key))) { pane = Number(key); action = 0 }
+    else if (feedLayout() && layouts[key]) setLayout(key)
     else if (key !== 'Escape' && list.includes(key)) run(key)
   } else if (key === ' ' || key === '?') menu = true
   else if (key === 'Escape' && pane !== 2) pane = 2
@@ -364,6 +449,10 @@ function dispatch(key) {
   } else if (['f','Escape'].includes(key) && list.includes(key)) run(key)
   render()
 }
+function setLayout(key) {
+  current().layout = layouts[key]
+  pane = 2
+}
 function run(key) {
   if (key === 'Escape' && stack.length > 1) stack.pop()
   if (key === 'a') openAuthor()
@@ -375,7 +464,7 @@ function run(key) {
 }
 terminal.onkeydown = event => {
   if (stopped || event.ctrlKey || event.altKey || event.metaKey || scene === 'Review') return
-  if (!['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Enter','Escape',' ','?','1','2','3','q','a','t','n','r','f'].includes(event.key)) return
+  if (!['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Enter','Escape',' ','?','1','2','3','q','a','t','n','r','f',...Object.keys(layouts)].includes(event.key)) return
   event.preventDefault()
   if (!event.repeat || event.key.startsWith('Arrow')) dispatch(event.key)
 }
@@ -384,7 +473,11 @@ terminal.onclick = event => {
   const button = event.target.closest('button')
   if (menu && !button?.closest('.menu')) return
   const row = event.target.closest('[data-row]')
-  if (button && button.closest('aside')) {
+  if (button?.dataset.layout) {
+    current().scroll = terminal.querySelector('.reader').scrollTop
+    setLayout(button.dataset.layout)
+    render()
+  } else if (button && button.closest('aside')) {
     current().scroll = terminal.querySelector('.reader').scrollTop
     run(button.dataset.key)
     render()
@@ -395,6 +488,21 @@ terminal.onclick = event => {
     pane = 2
     render()
   }
+}
+function setOption(id,on) {
+  terminal.classList.toggle(id,on)
+  document.getElementById(id).setAttribute('aria-pressed',on)
+}
+for (const id of ['mono','narrow']) {
+  document.getElementById(id).onclick = () => {
+    setOption(id,!terminal.classList.contains(id))
+    terminal.focus({preventScroll:true})
+  }
+}
+document.getElementById('reset').onclick = () => {
+  setOption('mono',false)
+  preset('Following')
+  terminal.focus({preventScroll:true})
 }
 for (const name of Object.keys(scenes)) {
   const button = document.createElement('button')
