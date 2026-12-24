@@ -3572,20 +3572,73 @@ async fn tui_signal_during_stalled_startup_exits_and_restores_termios() {
 struct CheckpointDir(PathBuf);
 impl CheckpointDir {
     fn new() -> Self {
+        Self::under(&std::env::temp_dir()).unwrap()
+    }
+
+    // Successful gap round trips exercise real pipes and the unchanged 100 ms
+    // drain bound. Avoid making that success depend on persistent-disk fsync
+    // latency when Linux tmpfs is available. Other checkpoint/failure fixtures
+    // still use the ordinary temporary directory. This is not a durability or
+    // scheduling guarantee; unsupported or unavailable tmpfs falls back.
+    fn gap_fixture() -> Self {
+        Self::gap_fixture_at(std::path::Path::new("/dev/shm"))
+    }
+
+    fn gap_fixture_at(preferred: &std::path::Path) -> Self {
+        const TMPFS_MAGIC: u64 = 0x0102_1994;
+        if rustix::fs::statfs(preferred).is_ok_and(|stat| stat.f_type as u64 == TMPFS_MAGIC)
+            && let Ok(directory) = Self::under(preferred)
+        {
+            return directory;
+        }
+        Self::new()
+    }
+
+    fn under(root: &std::path::Path) -> std::io::Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
-        let p = std::env::temp_dir().join(format!(
+        let p = root.join(format!(
             "timeline-restart-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::DirBuilder::new().mode(0o700).create(&p).unwrap();
-        Self(p)
+        std::fs::DirBuilder::new().mode(0o700).create(&p)?;
+        Ok(Self(p))
     }
 }
 impl Drop for CheckpointDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn gap_fixture_is_private_distinct_and_removed() {
+    use std::os::unix::fs::PermissionsExt;
+    let first = CheckpointDir::gap_fixture();
+    let second = CheckpointDir::gap_fixture();
+    assert_ne!(first.0, second.0);
+    assert_eq!(
+        std::fs::symlink_metadata(&first.0)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    let path = first.0.clone();
+    std::fs::write(path.join("owned"), b"fixture").unwrap();
+    drop(first);
+    assert!(!path.exists());
+    assert!(second.0.is_dir());
+}
+
+#[test]
+fn gap_fixture_falls_back_without_changing_ordinary_checkpoint_root() {
+    let ordinary = CheckpointDir::new();
+    let fallback = CheckpointDir::gap_fixture_at(&ordinary.0.join("absent"));
+    assert_eq!(ordinary.0.parent(), Some(std::env::temp_dir().as_path()));
+    assert_eq!(fallback.0.parent(), ordinary.0.parent());
+    assert_ne!(fallback.0, ordinary.0);
 }
 
 #[tokio::test]
@@ -4215,7 +4268,7 @@ impl GapRestart {
             )
         });
 
-        let directory = CheckpointDir::new();
+        let directory = CheckpointDir::gap_fixture();
         let (socket, url) = listener().await;
         let primary = socket.into_std().unwrap();
         let (socket, other) = listener().await;
