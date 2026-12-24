@@ -1,8 +1,8 @@
 """Independent wire, retained-order and frame checks for synthetic home peers."""
 from layout_oracle import validated_reading_offset
 from layout_oracle import FEED_HELP
-HOME_HELP = {**FEED_HELP, 120: FEED_HELP[120] + ' · u author',
-             80: FEED_HELP[80] + ' u author'}
+HOME_HELP = {**FEED_HELP, 120: FEED_HELP[120] + ' · u author · r refresh',
+             80: FEED_HELP[80] + ' u author r refresh'}
 import json
 import re
 from terminal_vt import require
@@ -82,6 +82,17 @@ def require_refresh_total(screen, count):
     require(tuple(map(int, match.groups()[:2])) == (count, count)
             and (match[3] is None or tuple(map(int, match.groups()[2:])) == (1, count, count)),
             'home refresh retained total differs')
+
+
+def require_refresh_progress(screen, raw, anchor, new_count, *, body_row=None):
+    completed_selection(screen, raw, anchor)
+    summary = screen.row_text(screen.grid[1]).rstrip()
+    match = re.match(r'^\d+ notes · (\d+) new · ', summary)
+    require(match is not None and int(match[1]) == new_count,
+            'refresh arrival count differs')
+    if body_row is not None:
+        require(screen.token(anchor['content'])[0] == body_row,
+                'refresh moved the anchored selected row')
 
 
 def require_no_refresh_failure(raw, after):

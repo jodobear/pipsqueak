@@ -61,6 +61,8 @@ struct ProfileLabel {
 }
 
 struct HomeContext {
+    selection: Option<crate::refresh::Current>,
+    sources: BTreeSet<String>,
     owner: String,
     list_id: Option<String>,
     authors: usize,
@@ -78,6 +80,9 @@ struct SelectionIntent {
 #[derive(Default)]
 struct View {
     home: Option<HomeContext>,
+    refresh_generation: u64,
+    refresh_pending: bool,
+    refresh_failure: String,
     offline: Option<crate::offline::Info>,
     editor: Option<Editor>,
     page: Option<Timeline>,
@@ -161,28 +166,7 @@ impl View {
             );
         }
     }
-    fn open_author(&mut self) {
-        if self.home.is_none()
-            || self.thread.is_some()
-            || self.secondary.is_some()
-            || self.full_note
-        {
-            self.local_status("Author view requires a selected live-home note");
-            return;
-        }
-        let Some(note) = self
-            .page
-            .as_ref()
-            .and_then(|p| {
-                self.selected
-                    .as_ref()
-                    .and_then(|id| p.events.iter().find(|event| &event.as_event().id == id))
-            })
-            .cloned()
-        else {
-            self.local_status("Select a verified live-home note before opening its author");
-            return;
-        };
+    fn capture_selection(&mut self, note: &VerifiedEvent) {
         self.pages.pin();
         let (columns, rows) = if self.viewport_size.1 > 0 {
             self.viewport_size
@@ -208,6 +192,70 @@ impl View {
             row: slot * step,
         });
         self.viewport_row = Some(slot * step);
+    }
+    fn rebase_selection(&mut self) {
+        let chosen = self
+            .page
+            .as_ref()
+            .and_then(|page| {
+                self.selected
+                    .as_ref()
+                    .and_then(|id| page.events.iter().find(|n| &n.as_event().id == id))
+            })
+            .cloned();
+        if let Some(note) = chosen {
+            self.capture_selection(&note);
+        } else {
+            self.selection_intent = None;
+            self.viewport_row = None;
+        }
+    }
+    fn request_refresh(&mut self) {
+        if self.home.as_ref().is_none_or(|h| h.list_id.is_none())
+            || self.refresh_pending
+            || self.thread.is_some()
+            || self.secondary.is_some()
+            || self.full_note
+        {
+            return;
+        }
+        self.rebase_selection();
+        self.refresh_generation += 1;
+        self.refresh_pending = true;
+        self.refresh_failure.clear();
+        self.status = "Refresh pending · current home remains active".into();
+        self.ui_command(crate::ui_command::Command::Refresh {
+            request: crate::refresh::Request::new(
+                self.refresh_generation,
+                Instant::now() + self.author_timeout,
+            ),
+        });
+        self.generation += 1;
+    }
+    fn open_author(&mut self) {
+        if self.home.is_none()
+            || self.thread.is_some()
+            || self.secondary.is_some()
+            || self.full_note
+            || self.refresh_pending
+        {
+            self.local_status("Author view requires a selected live-home note");
+            return;
+        }
+        let Some(note) = self
+            .page
+            .as_ref()
+            .and_then(|p| {
+                self.selected
+                    .as_ref()
+                    .and_then(|id| p.events.iter().find(|event| &event.as_event().id == id))
+            })
+            .cloned()
+        else {
+            self.local_status("Select a verified live-home note before opening its author");
+            return;
+        };
+        self.capture_selection(&note);
         self.secondary_generation += 1;
         self.selected_author = Some(note.as_event().pubkey.clone());
         self.author_ended = false;
@@ -345,7 +393,7 @@ impl View {
             self.local_status("Conversations unavailable offline");
             return;
         }
-        if self.thread.is_some() {
+        if self.thread.is_some() || self.refresh_pending {
             return;
         }
         let source = self.secondary.as_deref().unwrap_or(self);
@@ -601,6 +649,76 @@ struct Projection {
     ui_commands: Rc<RefCell<Option<tokio::sync::mpsc::Receiver<crate::ui_command::Command>>>>,
 }
 impl Output for Projection {
+    fn refresh_accepts(&self, generation: u64) -> bool {
+        let view = self.view.borrow();
+        view.home.is_some() && view.refresh_pending && view.refresh_generation == generation
+    }
+    fn home_current(&self) -> Option<crate::refresh::Current> {
+        self.view.borrow().home.as_ref()?.selection.clone()
+    }
+    fn refresh_update(&mut self, update: crate::refresh::Update) -> Result<()> {
+        let mut view = self.view.borrow_mut();
+        match update {
+            crate::refresh::Update::Failed(generation, error) => {
+                if generation != view.refresh_generation {
+                    return Ok(());
+                }
+                view.refresh_pending = false;
+                view.refresh_failure = terminal_text(&error, 256);
+            }
+            crate::refresh::Update::Committed(generation, selected, replaced, retiring) => {
+                if generation != view.refresh_generation {
+                    return Err("stale home refresh commit".into());
+                }
+                if replaced {
+                    if let Some(page) = view.pages.for_authors(&selected.authors) {
+                        view.retained_timeline(&page);
+                    }
+                    view.rebase_selection();
+                    view.recheck_editor();
+                }
+                let home = view.home.as_mut().ok_or("home refresh without context")?;
+                home.selection = Some(crate::refresh::Current::from_selection(&selected));
+                home.list_id = Some(selected.event_id);
+                home.authors = selected.authors.len();
+                if replaced {
+                    home.pending = if selected.authors.is_empty() {
+                        BTreeSet::new()
+                    } else {
+                        home.sources.clone()
+                    };
+                    home.skipped.clear();
+                    home.deadline = selected.deadline;
+                    home.deadline_seen = false;
+                    view.ended_sources.clear();
+                    view.retry_exhausted = false;
+                }
+                view.refresh_pending = retiring;
+                view.refresh_failure.clear();
+                view.status = if retiring {
+                    "Refresh pending · retiring previous home"
+                } else if selected.authors.is_empty() {
+                    "Empty selected list · no note requests"
+                } else {
+                    "Home list refreshed"
+                }
+                .into();
+            }
+            crate::refresh::Update::Ready => {
+                view.refresh_pending = false;
+                view.status = if view.home.as_ref().is_some_and(|home| home.authors == 0) {
+                    "Empty selected list · no note requests"
+                } else {
+                    "Home list refreshed"
+                }
+                .into();
+            }
+        }
+        view.generation += 1;
+        self.changed.notify_one();
+        Ok(())
+    }
+
     fn profile(&mut self, profile: &applecider::store::ProfileView) -> Result<()> {
         let mut view = self.view.borrow_mut();
         let next = profile.current.as_ref().map(|event| {
@@ -1154,6 +1272,7 @@ fn shortcuts(feed: &View, view: &View, width: usize) -> String {
         .as_ref()
         .is_some_and(|page| !page.events.is_empty());
     let home_author = feed.home.is_some()
+        && !feed.refresh_pending
         && !back
         && view.selected.as_ref().is_some_and(|id| {
             view.page
@@ -1161,7 +1280,7 @@ fn shortcuts(feed: &View, view: &View, width: usize) -> String {
                 .is_some_and(|page| page.events.iter().any(|event| &event.as_event().id == id))
         });
     let compose = selected && feed.cached && feed.editor.is_some();
-    let replies = selected && !thread;
+    let replies = selected && !thread && !feed.refresh_pending;
     let wide = [
         compose.then_some("c reply"),
         selected.then_some("j/k ↑/↓ move"),
@@ -1178,8 +1297,19 @@ fn shortcuts(feed: &View, view: &View, width: usize) -> String {
     .flatten()
     .collect::<Vec<_>>()
     .join(" · ");
+    let refresh = feed
+        .home
+        .as_ref()
+        .is_some_and(|home| home.list_id.is_some() && (selected || home.authors == 0))
+        && !back
+        && !feed.refresh_pending;
     if wide.width() <= width {
-        return wide;
+        let with_refresh = format!("{wide} · r refresh");
+        return if refresh && with_refresh.width() <= width {
+            with_refresh
+        } else {
+            wide
+        };
     }
 
     if !back && !compose && selected && width < "q quit j/k move [/] pages".len() {
@@ -1205,6 +1335,12 @@ fn shortcuts(feed: &View, view: &View, width: usize) -> String {
         }
         row.push(' ');
         row.push_str(group);
+    }
+    if refresh {
+        let extra = format!("{row} r refresh");
+        if extra.width() <= width {
+            row = extra;
+        }
     }
     row
 }
@@ -1853,6 +1989,27 @@ fn paint(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Pai
                 .find(|label| whole_field_fits(label, columns))
                 .unwrap_or_default()
             }
+        } else if feed.home.is_some()
+            && !is_secondary
+            && feed.thread.is_none()
+            && (columns >= 35 || feed.ended_sources.is_empty())
+            && (!feed.refresh_failure.is_empty() || feed.refresh_pending)
+        {
+            let text = if feed.refresh_pending {
+                "Refresh pending"
+            } else {
+                "Refresh failed"
+            };
+            let choices = [
+                format!("{text} · q quit"),
+                text.into(),
+                "q quit".into(),
+                "q".into(),
+            ];
+            choices
+                .into_iter()
+                .find(|s| whole_field_fits(s, columns))
+                .unwrap_or_default()
         } else if is_secondary && feed.selected_author.is_some() {
             author_status(feed, view, columns, rows < footer)
         } else if columns < 35 || rows < 7 {
@@ -2007,6 +2164,10 @@ impl Keys {
                 if !view.leave_active_note() {
                     view.back();
                 }
+                continue;
+            }
+            if self.0 == 0 && byte == b'r' {
+                view.request_refresh();
                 continue;
             }
             if self.0 == 0 && byte == b'u' {
@@ -2456,6 +2617,8 @@ pub async fn run_tui(mut config: Config, store: EventStore) -> Result<()> {
         ))?;
         let mut view = projection.view.borrow_mut();
         view.home = Some(HomeContext {
+            selection: None,
+            sources: config.relays.iter().cloned().collect(),
             owner: config.author.clone(),
             list_id: None,
             authors: 0,
@@ -2515,6 +2678,7 @@ pub async fn run_tui(mut config: Config, store: EventStore) -> Result<()> {
             {
                 let mut view = projection.view.borrow_mut();
                 let home = view.home.as_mut().ok_or("missing home context")?;
+                home.selection = Some(crate::refresh::Current::from_selection(&selected));
                 home.list_id = Some(selected.event_id);
                 home.authors = selected.authors.len();
                 home.pending = if selected.authors.is_empty() {
@@ -2532,10 +2696,6 @@ pub async fn run_tui(mut config: Config, store: EventStore) -> Result<()> {
                 view.generation += 1;
             }
             projection.changed.notify_one();
-            if selected.authors.is_empty() {
-                stop.await?;
-                return Ok(store);
-            }
             config.home_authors = Some(selected.authors);
             config.home_deadline = Some(selected.deadline);
             let mut view = projection.view.borrow_mut();
@@ -2737,12 +2897,200 @@ mod tests {
         assert_eq!(view.selected, selected);
     }
 
+    fn refresh_selection(notes: &[VerifiedEvent], deadline: Instant) -> crate::follows::Selection {
+        crate::follows::Selection {
+            authors: notes
+                .iter()
+                .map(|n| n.as_event().pubkey.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+            event_id: "ab".repeat(32),
+            created_at: 100,
+            source_indices: vec![1],
+            deadline,
+        }
+    }
+    #[test]
+    fn home_refresh_requires_primary_and_blocks_duplicate_or_child_commands() {
+        let all = notes();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+        let mut view = home_for_author(&all);
+        view.ui_sender = Some(tx);
+        Keys::default().consume(b"rrrun", &mut view);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            crate::ui_command::Command::Refresh { .. }
+        ));
+        assert!(rx.try_recv().is_err());
+        assert!(view.secondary.is_none() && view.thread.is_none());
+        assert!(view.refresh_pending);
+        for disabled in [
+            View::default(),
+            View {
+                full_note: true,
+                ..home_for_author(&all)
+            },
+            View {
+                thread: Some(Box::default()),
+                ..home_for_author(&all)
+            },
+        ] {
+            let mut disabled = disabled;
+            disabled.request_refresh();
+            assert!(!disabled.refresh_pending);
+        }
+    }
+    #[test]
+    fn home_refresh_first_committed_frame_filters_membership_and_rebases_fallback() {
+        let a = notes();
+        let b = notes();
+        let mut projection = Projection::default();
+        *projection.view.borrow_mut() = home_for_author(&[a[3].clone(), b[2].clone()]);
+        projection.view.borrow_mut().selected = Some(a[3].as_event().id.clone());
+        projection.view.borrow_mut().rebase_selection();
+        projection.view.borrow_mut().request_refresh();
+        projection
+            .refresh_update(crate::refresh::Update::Committed(
+                1,
+                refresh_selection(&b, Instant::now() + Duration::from_secs(1)),
+                true,
+                true,
+            ))
+            .unwrap();
+        {
+            let view = projection.view.borrow();
+            assert_eq!(view.selected.as_deref(), Some(b[2].as_event().id.as_str()));
+            assert_eq!(view.page.as_ref().unwrap().events.len(), 1);
+            assert!(
+                view.page
+                    .as_ref()
+                    .unwrap()
+                    .events
+                    .iter()
+                    .all(|n| n.as_event().pubkey == b[0].as_event().pubkey)
+            );
+        }
+        projection
+            .refresh_update(crate::refresh::Update::Ready)
+            .unwrap();
+        // Re-adding the departed author cannot reclaim the chosen fallback.
+        projection.view.borrow_mut().request_refresh();
+        projection
+            .refresh_update(crate::refresh::Update::Committed(
+                2,
+                refresh_selection(
+                    &[a[3].clone(), b[2].clone()],
+                    Instant::now() + Duration::from_secs(1),
+                ),
+                true,
+                false,
+            ))
+            .unwrap();
+        projection
+            .timeline(&page(&[a[3].clone(), b[2].clone()]))
+            .unwrap();
+        assert_eq!(
+            projection.view.borrow().selected.as_deref(),
+            Some(b[2].as_event().id.as_str())
+        );
+        projection.view.borrow_mut().request_refresh();
+        projection
+            .refresh_update(crate::refresh::Update::Committed(
+                3,
+                refresh_selection(&[], Instant::now() + Duration::from_secs(1)),
+                true,
+                true,
+            ))
+            .unwrap();
+        assert!(projection.view.borrow().selected.is_none());
+        assert!(
+            projection
+                .view
+                .borrow()
+                .page
+                .as_ref()
+                .unwrap()
+                .events
+                .is_empty()
+        );
+        projection
+            .refresh_update(crate::refresh::Update::Ready)
+            .unwrap();
+        assert!(!projection.view.borrow().refresh_pending);
+        assert!(
+            projection
+                .view
+                .borrow()
+                .status
+                .starts_with("Empty selected list")
+        );
+        projection.view.borrow_mut().request_refresh();
+        assert!(
+            projection.view.borrow().refresh_pending,
+            "settled empty home cannot refresh"
+        );
+    }
+    #[test]
+    fn home_refresh_failure_is_durable_without_hiding_active_source_or_author() {
+        let all = notes();
+        let mut projection = Projection::default();
+        *projection.view.borrow_mut() = home_for_author(&all);
+        projection.view.borrow_mut().request_refresh();
+        projection
+            .refresh_update(crate::refresh::Update::Failed(
+                1,
+                "Refresh failed: explicit refusal".into(),
+            ))
+            .unwrap();
+        projection
+            .emit(json!({"type":"live","relay":"ws://127.0.0.1:1","end":"eose"}))
+            .unwrap();
+        assert!(
+            String::from_utf8(frame(&projection.view.borrow(), 120, 28))
+                .unwrap()
+                .contains("Refresh failed")
+        );
+        projection.view.borrow_mut().open_author();
+        assert!(
+            String::from_utf8(frame(&projection.view.borrow(), 32, 10))
+                .unwrap()
+                .contains("Author")
+        );
+        projection.view.borrow_mut().close_secondary();
+        projection
+            .view
+            .borrow_mut()
+            .ended_sources
+            .insert("ws://127.0.0.1:1".into());
+        let text = String::from_utf8(frame(&projection.view.borrow(), 20, 8)).unwrap();
+        assert!(text.contains("Source ended"));
+        assert!(!projection.view.borrow().refresh_failure.is_empty());
+        assert!(
+            String::from_utf8(frame(&projection.view.borrow(), 120, 28))
+                .unwrap()
+                .contains("Refresh failed")
+        );
+    }
+    #[test]
+    fn home_refresh_stale_acceptance_is_rejected_before_transport_commit() {
+        let all = notes();
+        let projection = Projection::default();
+        *projection.view.borrow_mut() = home_for_author(&all);
+        projection.view.borrow_mut().request_refresh();
+        assert!(projection.refresh_accepts(1));
+        assert!(!projection.refresh_accepts(0));
+        projection.view.borrow_mut().refresh_pending = false;
+        assert!(!projection.refresh_accepts(1));
+    }
     fn home_for_author(notes: &[VerifiedEvent]) -> View {
         let mut view = View {
             author_timeout: Duration::from_secs(1),
             ..Default::default()
         };
         view.home = Some(HomeContext {
+            selection: None,
+            sources: BTreeSet::new(),
             owner: notes[0].as_event().pubkey.clone(),
             list_id: Some(notes[0].as_event().id.clone()),
             authors: 1,
@@ -3185,11 +3533,11 @@ mod tests {
         let mut home = home_for_author(&rows);
         assert_eq!(
             shortcuts(&home, &home, 119),
-            "j/k ↑/↓ move · Enter replies · n nested · g newest · q quit · v full · [/] pages · u author"
+            "j/k ↑/↓ move · Enter replies · n nested · g newest · q quit · v full · [/] pages · u author · r refresh"
         );
         assert_eq!(
             shortcuts(&home, &home, 79),
-            "q quit j/k move [/] pages t replies n nested g newest v full u author"
+            "q quit j/k move [/] pages t replies n nested g newest v full u author r refresh"
         );
         for (width, expected) in [
             (
@@ -7057,6 +7405,8 @@ mod tests {
     }
     fn home_context(deadline: Instant) -> HomeContext {
         HomeContext {
+            selection: None,
+            sources: BTreeSet::new(),
             owner: AUTHOR.into(),
             list_id: Some("a".repeat(64)),
             authors: 2,

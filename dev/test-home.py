@@ -4,7 +4,7 @@ import unittest
 from home_checks import (
     check_author_connection, check_refresh_connection, close_subscription, completed_selection,
     ordered, refresh_failure_row, refresh_request_role, request_role, require_no_refresh_failure,
-    require_refresh_total, selected, visible_rows,
+    require_refresh_progress, require_refresh_total, selected, visible_rows,
 )
 from terminal_vt import Cell, Failure, Screen
 OWNER = 'a' * 64
@@ -12,6 +12,26 @@ AUTHORS = ['b' * 64, 'c' * 64]
 ROOT = 'd' * 64
 
 class HomeChecks(unittest.TestCase):
+
+    def test_refresh_progress_requires_exact_count_selection_and_anchor_row(self):
+        screen = Screen(12, 80)
+        event = dict(id=ROOT, content='HC000')
+        def row(index, text, style=()):
+            screen.grid[index] = [Cell(ch, style) for ch in text.ljust(80)]
+        row(1, '5 notes · 6 new · 1/5 · selected ' + ROOT[:12])
+        row(2, '> by selected', (('7', True),))
+        row(3, event['content'])
+        row(11, 'q quit')
+        raw = b'\x1b[H\x1b[2J\x1b[12;1Hq quit\x1b[0m'
+        require_refresh_progress(screen, raw, event, 6, body_row=3)
+        with self.assertRaisesRegex(Failure, 'arrival count'):
+            require_refresh_progress(screen, raw, event, 5, body_row=3)
+        row(1, '5 notes · 6 new · 1/5 · selected ' + 'f' * 12)
+        with self.assertRaisesRegex(Failure, 'ID differs'):
+            require_refresh_progress(screen, raw, event, 6, body_row=3)
+        row(1, '5 notes · 6 new · 1/5 · selected ' + ROOT[:12])
+        with self.assertRaisesRegex(Failure, 'anchored selected row'):
+            require_refresh_progress(screen, raw, event, 6, body_row=4)
 
     def test_three_explicit_roles_and_no_empty_feed(self):
         for query, name in [(dict(authors=[OWNER], kinds=[3], limit=1), 'list'), (dict(authors=AUTHORS, kinds=[1], limit=50), 'feed'), ({'#e': [ROOT], 'kinds': [1], 'limit': 50}, 'thread:' + ROOT)]:

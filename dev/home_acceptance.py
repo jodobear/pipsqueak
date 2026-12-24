@@ -11,7 +11,7 @@ from history_checks import close_peers
 from home_checks import (
     check_author_connection, check_refresh_connection, close_subscription, completed_selection,
     HOME_HELP, ordered, refresh_failure_row, refresh_request_role, request_role, require_no_refresh_failure,
-    require_refresh_total, selected, visible_rows,
+    require_refresh_progress, require_refresh_total, selected, visible_rows,
 )
 from layout_oracle import FEED_HELP, THREAD_HELP
 F = json.loads((P / 'fixtures/home.json').read_text())
@@ -604,7 +604,7 @@ class RefreshCase(HomeCase):
     async def wait_role(self, role):
         await self.wait(lambda: all(peer.by_role(role) for peer in self.peers), role + ' on both sources')
 
-    async def wait_frame(self, anchor, winner, rows, *, refused_after=None):
+    async def wait_frame(self, anchor, winner, rows, *, refused_after=None, new_count=None, body_row=None):
         screen = self.tty.screen
         authors = self.original_authors if winner == F['older'] else F['authors']
         header = (f"Pipsqueak / home owner {F['owner'][:12]} · {len(authors)} authors"
@@ -622,6 +622,11 @@ class RefreshCase(HomeCase):
                 completed_selection(screen, self.tty.raw, anchor)
             except ta.Failure:
                 return False
+            if new_count is not None:
+                try:
+                    require_refresh_progress(screen, self.tty.raw, anchor, new_count, body_row=body_row)
+                except ta.Failure:
+                    return False
             if refused_after is not None and not refresh_failure_row(screen, self.tty.raw, refused_after):
                 return False
             if winner == F['selected']:
@@ -787,7 +792,12 @@ async def refresh_trial(binary, out):
         await second.deliver('replacement', 'EVENT', F['unrelated'])
         await second.deliver('replacement', 'EVENT', dict(fresh, content=invalid))
         await second.deliver('replacement', 'EVENT', fresh)
-        await case.wait_frame(root, newer, ordered([*old_rows, fresh], F['authors']))
+        # The new note is above the pinned departure anchor. Observe its
+        # arrival count before explicitly returning to newest.
+        await case.wait_frame(root, newer, old_rows, new_count=6, body_row=3)
+        case.capture('refresh-anchored-fresh')
+        case.tty.send(b'g')
+        await case.wait_frame(fresh, newer, ordered([*old_rows, fresh], F['authors']), new_count=0)
         case.capture('refresh-replaced')
         await case.wait(lambda: all(peer.by_role('feed')[0].writer not in peer.active
                                     and peer.request_key(*peer.by_role('feed')) in peer.closes

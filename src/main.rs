@@ -121,11 +121,14 @@ follows-end record gives the bounded result; missing terminal means incomplete.
 --home KEY resolves the same finite list, then requests one kind-1 page per source.
 Each chosen home source learns the owner and selected follow set. Finite home
 ignores stdin, including EOF and stop. Ctrl-C cancels. Its home-end must be final;
-a missing terminal means incomplete. Add --tui for a frozen-list live feed until q.
+a missing terminal means incomplete. Add --tui for a live home feed until q.
 No owner profiles, discovery, automatic list refresh or home persistence.
 In live home, u explicitly opens the selected verified note's author on a new
 connection to the first configured source only. That source learns the author.
 No profile, history or reconnect. b/Escape returns; g returns home newest.
+In live primary home, r explicitly resolves the same chosen list sources again.
+Old home stays active on failure. Changed membership stages one note follow per
+source; a settled empty list sends none. No automatic refresh.
 In --author mode, live feed runs until stop or EOF on stdin.
 With --author --tui press q to quit.
 --offline DIR --tui reads one trusted private immutable local fixture generation.

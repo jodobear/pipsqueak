@@ -134,9 +134,47 @@ uses a 100 ms idle timeout and a 250 ms WebSocket close bound. After cancellatio
 the caller watches latest lifecycle state without adding demand, waits at most
 500 ms for natural retirement, then shuts down and joins the pool. KeepingAlive
 is not an acknowledgment. A stalled transport can still lose a CLOSE; no remote
-delivery acknowledgment is claimed. Main feed settings and deadlines stay intact.
+delivery acknowledgment is claimed. Main feed mode limits and deadlines stay intact.
 
 Run `python3 -B dev/check-home --binary BINARY --out NEW_DIRECTORY` and repeat
 with `-O`. The author case verifies source-scoped connections, exact filters,
 signed note selection, nested reply and primary progress, anchored return,
 explicit newest, retired-ID probes, a second author, cleanup and restoration.
+
+## Explicit live-home refresh
+
+Press `r` from the live primary home to resolve one current list from the same
+chosen sources. Each source learns the owner again. A complete valid result is
+required. A newer timestamp wins; a lower event ID wins a timestamp tie. An older
+list is refused. A matching membership set retains its existing author order
+and makes no new note request. No refresh runs automatically.
+
+The existing home remains active while resolution or local admission is pending.
+Failure leaves its list, rows and scope intact and shows `Refresh failed`. Press
+`r` again after the attempt settles. Source failures and author status keep their
+own scope. There is no refresh in ordinary author, finite home, preview or
+offline mode, or while a child, full note, replacement or retirement is active.
+Quit remains available.
+
+A membership change stages at most one new note read per chosen source, with
+`authors` set to the accepted list, `kinds:[1]` and `limit:50`. The independent
+list resolver joins before staging starts. One absolute configured timeout
+covers that action through all local grants and transport release. Failed,
+withdrawn or late staging starts no new note transport. Accepted live interest
+lasts until quit, explicit replacement or source failure. An empty accepted list
+sends no note requests and remains available for a later explicit `r`.
+
+Replacement uses the same bounded verified store. The first committed frame
+contains only eligible authors. Selection and a usable row offset survive when
+the note remains eligible. Otherwise the canonical older-first fallback becomes
+the new selection; re-adding a previous author cannot steal it. Missing selection
+and anchor notices remain scoped to the affected view.
+
+The active and staged note pools together use at most 16 local leases across
+eight sources, within the existing 26-read client bound. A third generation is
+not admitted. Old reads drop before their transport retires. Refresh remains
+pending until that driver joins. Connection, message, frame, close and 60-second
+mode idle limits are unchanged. Retirement alone permits a 100 ms local cleanup
+window after last-demand KeepingAlive, races terminal states, and bounds all
+peers together before explicit shutdown. Neither KeepingAlive nor initial or
+coalesced Dormant proves remote CLOSE receipt. Cleanup errors remain errors.

@@ -91,6 +91,12 @@ impl Pages {
                 .map(|e| e.as_event().id.clone());
         }
     }
+    pub(crate) fn for_authors(&self, keys: &[String]) -> Option<Timeline> {
+        let mut page = self.retained.clone()?;
+        page.events
+            .retain(|event| event.as_event().kind == 1 && keys.contains(&event.as_event().pubkey));
+        Some(page)
+    }
     pub(crate) fn for_author(&self, key: &str) -> Option<Timeline> {
         let mut page = self.retained.clone()?;
         page.events

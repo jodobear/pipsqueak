@@ -53,6 +53,7 @@ replay_suite headless --test headless
 replay_suite follows --lib follows::tests
 replay_suite home --lib home::tests
 replay_suite home-live --lib home_live_tests
+replay_suite refresh --lib refresh::tests
 replay_suite offline --lib offline::tests
 replay_suite tui --lib tui::tests
 replay_suite thread --lib tui::thread_tests
