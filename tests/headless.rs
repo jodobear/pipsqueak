@@ -3577,8 +3577,9 @@ impl CheckpointDir {
 
     // Successful gap round trips exercise real pipes and the unchanged 100 ms
     // drain bound. Avoid making that success depend on persistent-disk fsync
-    // latency when Linux tmpfs is available. Other checkpoint/failure fixtures
-    // still use the ordinary temporary directory. This is not a durability or
+    // latency when Linux tmpfs is available. All GapRestart cases, including
+    // conflicts, share this fixture. Other checkpoint/failure fixtures still use
+    // the ordinary temporary directory. This is not a durability or
     // scheduling guarantee; unsupported or unavailable tmpfs falls back.
     fn gap_fixture() -> Self {
         Self::gap_fixture_at(std::path::Path::new("/dev/shm"))
@@ -3614,6 +3615,28 @@ impl Drop for CheckpointDir {
 #[test]
 fn gap_fixture_is_private_distinct_and_removed() {
     use std::os::unix::fs::PermissionsExt;
+    // Prove the preferred branch is used, rather than merely accepting fallback.
+    let shared = std::path::Path::new("/dev/shm");
+    if rustix::fs::statfs(shared).is_ok_and(|stat| stat.f_type as u64 == 0x0102_1994)
+        && let Ok(probe) = CheckpointDir::under(shared)
+    {
+        let selected = CheckpointDir::gap_fixture_at(&probe.0);
+        assert_eq!(selected.0.parent(), Some(probe.0.as_path()));
+        assert_eq!(
+            std::fs::symlink_metadata(&selected.0)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let child = selected.0.clone();
+        let parent = probe.0.clone();
+        drop(selected);
+        assert!(!child.exists());
+        drop(probe);
+        assert!(!parent.exists());
+    }
     let first = CheckpointDir::gap_fixture();
     let second = CheckpointDir::gap_fixture();
     assert_ne!(first.0, second.0);
