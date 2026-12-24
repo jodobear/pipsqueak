@@ -4,7 +4,10 @@ mod editor;
 #[path = "mouse.rs"]
 mod mouse;
 use crate::{Config, Result, output::Output};
-use applecider::store::{EventStore, Timeline};
+use applecider::{
+    event::VerifiedEvent,
+    store::{EventStore, Timeline},
+};
 use editor::Editor;
 use rustix::{
     fs::OFlags,
@@ -1419,7 +1422,10 @@ fn paint(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Pai
             if home.deadline_seen && !home.pending.is_empty() {
                 fields.push("expired".into());
             }
-            if home.pending.is_empty() && feed.ended_sources.is_empty() {
+            if home.pending.is_empty()
+                && feed.ended_sources.is_empty()
+                && !(feed.selected_author.is_some() && feed.author_ended)
+            {
                 fields.push("initial EOSE".into());
             }
             if !home.skipped.is_empty() {
@@ -1440,6 +1446,18 @@ fn paint(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Pai
         }
         if continuity.chars().count() > width {
             fields[0] = "! unresolved".into();
+            continuity = fields.join(" ");
+        }
+        if continuity.chars().count() > width && feed.selected_author.is_some() && feed.author_ended
+        {
+            fields = fields
+                .into_iter()
+                .map(|field| {
+                    field
+                        .replace("author ended", "author end")
+                        .replace("skipped ", "skip ")
+                })
+                .collect();
             continuity = fields.join(" ");
         }
         while fields.len() > 1 && continuity.chars().count() > width {
@@ -2692,19 +2710,33 @@ mod tests {
             ))
             .unwrap();
         projection.view.borrow_mut().status = "unrelated healthy primary eose".into();
+        projection
+            .view
+            .borrow_mut()
+            .home
+            .as_mut()
+            .unwrap()
+            .skipped
+            .insert("first source".into());
+        Keys::default().consume(b"ua", &mut projection.view.borrow_mut());
         projection.view.borrow_mut().open_replies(true);
-        for (cols, lines) in [(120, 28), (80, 24), (56, 24), (13, 8)] {
+        for (cols, lines) in [(120, 28), (80, 24), (56, 24), (32, 10), (13, 8)] {
             let view = projection.view.borrow();
             let text = String::from_utf8(frame(&view, cols, lines)).unwrap();
             assert!(
                 text.contains(if cols == 13 {
                     "Author ended"
+                } else if cols == 32 {
+                    "author end"
                 } else {
                     "author ended"
                 }),
                 "{text}"
             );
             assert!(text.contains("q quit"));
+            if cols == 32 {
+                assert!(text.contains("skip 1"), "{text}");
+            }
             assert!(text.contains(if cols == 13 {
                 "! unresolved"
             } else {
@@ -2823,6 +2855,118 @@ mod tests {
     async fn author_admission_and_withdrawal_compete_for_one_state() {
         crate::author::cancellation_competes_with_admission().await;
         crate::author::prior_cleanup_error_survives_replacement(notes()[0].clone()).await;
+    }
+
+    #[tokio::test]
+    async fn author_thread_cannot_reopen_an_ended_home_session() {
+        use applecider::relay::{ReadRelayFactory, RelayPool};
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+        for bound in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let (closed, closed_rx) = tokio::sync::oneshot::channel();
+            let peer = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = accept_async(socket).await.unwrap();
+                let first: serde_json::Value =
+                    serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(first[0], "REQ");
+                socket.close(None).await.unwrap();
+                while let Some(Ok(message)) = socket.next().await {
+                    if message.is_close() {
+                        break;
+                    }
+                }
+                let _ = closed.send(());
+                let next =
+                    tokio::time::timeout(Duration::from_millis(1650), listener.accept()).await;
+                let Ok(Ok((socket, _))) = next else {
+                    return false;
+                };
+                let mut socket = accept_async(socket).await.unwrap();
+                let next: serde_json::Value =
+                    serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(next[0], "REQ");
+                assert_eq!(
+                    next[2],
+                    serde_json::json!({"#e":["a".repeat(64)],"kinds":[1],"limit":50})
+                );
+                socket
+                    .send(Message::Text(
+                        serde_json::json!(["EOSE", next[1]]).to_string().into(),
+                    ))
+                    .await
+                    .unwrap();
+                while let Some(Ok(message)) = socket.next().await {
+                    if message.is_close() {
+                        break;
+                    }
+                }
+                true
+            });
+            let (pool, network) = RelayPool::new(
+                crate::author::FeedFactory::new(ReadRelayFactory::loopback(), bound),
+                crate::ReadMode::Loopback.pool_config(),
+            )
+            .unwrap();
+            let relay = pool.relay(&url).unwrap();
+            let network = tokio::spawn(network);
+            let (client, owner) = crate::WebSocketClient::open(
+                EventStore::new(),
+                Capacity::new(4).unwrap(),
+                crate::now,
+            );
+            let owner = tokio::spawn(owner);
+            let primary = client
+                .follow(
+                    &relay,
+                    Filter {
+                        authors: Some(vec![notes()[0].as_event().pubkey.clone()]),
+                        kinds: Some(vec![1]),
+                        limit: Some(50),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), closed_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            // Do not consume the primary terminal report before this new call.
+            // The bound socket, rather than a UI status check, must stop demand.
+            let request = client
+                .refresh(
+                    &relay,
+                    crate::thread::filter(&"a".repeat(64)),
+                    Duration::from_secs(2),
+                )
+                .await;
+            drop(primary);
+            client.shutdown();
+            let owner = tokio::time::timeout(Duration::from_secs(3), owner).await;
+            pool.shutdown();
+            let network = tokio::time::timeout(Duration::from_secs(3), network).await;
+            let contact = tokio::time::timeout(Duration::from_secs(3), peer)
+                .await
+                .unwrap()
+                .unwrap();
+            owner.unwrap().unwrap();
+            network.unwrap().unwrap().unwrap();
+            assert_eq!(
+                contact, !bound,
+                "home binding must prevent fresh contact; ordinary control must reconnect"
+            );
+            if bound {
+                assert!(!request.is_ok_and(|report| matches!(
+                    report.end,
+                    Some(applecider::client::FetchEnd::Eose)
+                )));
+            }
+        }
     }
 
     #[test]
