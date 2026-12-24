@@ -1,6 +1,8 @@
 //! Verified timeline projection with optional local draft export.
 #[path = "editor.rs"]
 mod editor;
+#[path = "mouse.rs"]
+mod mouse;
 use crate::{Config, Result, output::Output};
 use applecider::store::{EventStore, Timeline};
 use editor::Editor;
@@ -25,6 +27,7 @@ use tokio::{
 };
 use unicode_width::UnicodeWidthChar;
 
+const MOUSE_OFF: &[u8] = b"\x1b[?1006l\x1b[?1000l";
 const RESTORE: &[u8] = b"\x1b[0m\x1b[?25h\x1b[?7h\x1b[?1049l";
 
 /// Escape terminal controls and directional formatting without interpreting input.
@@ -716,7 +719,7 @@ impl Terminal {
         Ok(terminal)
     }
     fn restore_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::new();
+        let mut bytes = MOUSE_OFF.to_vec();
         if self.paste {
             bytes.extend_from_slice(b"\x1b[?2004l");
         }
@@ -884,6 +887,7 @@ fn note_lines(content: &str, columns: usize) -> Vec<String> {
     NoteLayout::new(content, columns.saturating_sub(3).max(1)).window(0, usize::MAX)
 }
 
+#[cfg(test)]
 fn frame(view: &View, columns: usize, rows: usize) -> Vec<u8> {
     render(view, view.active_child(), columns, rows)
 }
@@ -1045,7 +1049,23 @@ fn interrupted_warning(primary: &str, secondary: &str, width: usize) -> String {
     "coverage unresolved".into()
 }
 
+#[derive(Clone, Debug)]
+struct Hit {
+    row: usize,
+    start: usize,
+    end: usize,
+    id: String,
+}
+struct Painted {
+    bytes: Vec<u8>,
+    hits: Vec<Hit>,
+}
+#[cfg(test)]
 fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Vec<u8> {
+    paint(feed, thread, columns, rows).bytes
+}
+fn paint(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Painted {
+    let mut hits = Vec::new();
     let view = thread.unwrap_or(feed);
     let is_secondary = thread.is_some() && view.root_id.is_none();
     let sidebar = columns >= 120
@@ -1403,6 +1423,21 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
                 if chars.peek().is_some() && width >= reading_columns.saturating_sub(2) {
                     line.push('…');
                 }
+                if !editing && !line.trim().is_empty() {
+                    let left = if sidebar { 20 } else { 0 };
+                    let indent = if reply { 4 } else { 2 };
+                    let end = unicode_width::UnicodeWidthStr::width(
+                        clipped(&line, reading_columns.saturating_sub(1)).as_str(),
+                    );
+                    if end > indent {
+                        hits.push(Hit {
+                            row: lines.len(),
+                            start: left + indent,
+                            end: left + end,
+                            id: event.id.clone(),
+                        });
+                    }
+                }
                 lines.push((false, line));
             }
             if sidebar {
@@ -1426,6 +1461,7 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
         lines.truncate(2);
         lines.extend(preview.into_iter().map(|s| (false, s)));
     }
+    hits.retain(|hit| hit.row < rows.saturating_sub(footer));
     lines.truncate(rows.saturating_sub(footer));
     while lines.len() < rows.saturating_sub(footer) {
         lines.push((false, String::new()));
@@ -1530,7 +1566,10 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             clipped(&text, columns.saturating_sub(1))
         );
     }
-    out.into_bytes()
+    Painted {
+        bytes: out.into_bytes(),
+        hits,
+    }
 }
 
 #[derive(Default)]
@@ -1683,19 +1722,114 @@ impl Keys {
     }
 }
 
+struct InputFrame<'a> {
+    rendered: Option<((usize, usize), u64)>,
+    pending: bool,
+    hits: &'a [Hit],
+}
+fn consume_input(
+    bytes: &[u8],
+    keys: &mut Keys,
+    mouse: &mut mouse::Mouse,
+    view: &mut View,
+    size: (usize, usize),
+    frame: InputFrame<'_>,
+) -> bool {
+    let InputFrame {
+        rendered,
+        pending,
+        hits,
+    } = frame;
+    let mut ordinary = Vec::with_capacity(bytes.len() + 3);
+    for &byte in bytes {
+        if matches!(byte, 3 | 4) {
+            return keys.consume_sized(&[byte], view, size.0);
+        }
+        if byte == 7 {
+            if !ordinary.is_empty() {
+                if keys.consume_sized(&ordinary, view, size.0) {
+                    return true;
+                }
+                ordinary.clear();
+            }
+            mouse.cancel();
+            if keys.consume_sized(&[byte], view, size.0) {
+                return true;
+            }
+            continue;
+        }
+        if byte == 27 && mouse.idle() && !ordinary.is_empty() {
+            if keys.consume_sized(&ordinary, view, size.0) {
+                return true;
+            }
+            ordinary.clear();
+        }
+        let stamp = (!pending
+            && rendered == Some((size, view.generation))
+            && view.editor.as_ref().is_none_or(Editor::permits_mouse))
+        .then_some(mouse::Stamp {
+            size,
+            generation: view.generation,
+        });
+        match mouse.feed(byte, stamp) {
+            mouse::Input::Byte(byte) => ordinary.push(byte),
+            mouse::Input::Keys(bytes) => ordinary.extend(bytes),
+            mouse::Input::Pending => {}
+            mouse::Input::Press { column, row } => {
+                if !ordinary.is_empty() {
+                    if keys.consume_sized(&ordinary, view, size.0) {
+                        return true;
+                    }
+                    ordinary.clear();
+                }
+                if rendered != Some((size, view.generation)) {
+                    continue;
+                }
+                if let Some(hit) = hits
+                    .iter()
+                    .find(|hit| hit.row == row && (hit.start..hit.end).contains(&column))
+                {
+                    let child = view.thread.is_some() || view.secondary.is_some();
+                    let active = if let Some(child) = &mut view.thread {
+                        child.as_mut()
+                    } else if let Some(child) = &mut view.secondary {
+                        child.as_mut()
+                    } else {
+                        &mut *view
+                    };
+                    let generation = active.generation;
+                    if let Some(index) = active.page.as_ref().and_then(|page| {
+                        page.events
+                            .iter()
+                            .position(|event| event.as_event().id == hit.id)
+                    }) {
+                        active.move_by(index as isize - active.index() as isize);
+                    }
+                    if child && active.generation != generation {
+                        view.generation += 1;
+                    }
+                }
+            }
+        }
+    }
+    keys.consume_sized(&ordinary, view, size.0)
+}
+
 async fn interact(
     terminal: &impl TerminalIo,
     projection: &Projection,
     signals: &mut Signals,
 ) -> Result<()> {
     let mut keys = Keys::default();
+    let mut mouse = mouse::Mouse::default();
+    let mut hits = Vec::new();
     let mut read_last = false;
     let mut bytes = [0; 256];
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut rendered = None;
     // Tag the concrete cache frame, never infer readiness from a prior draw.
-    let mut enter = b"\x1b[?1049h\x1b[?25l\x1b[?7l".to_vec();
+    let mut enter = b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h".to_vec();
     if projection.view.borrow().editor.is_some() {
         enter.extend_from_slice(b"\x1b[?2004h");
     }
@@ -1734,7 +1868,7 @@ async fn interact(
                         let size = terminal.size()?;
                         // Confirm only after the exact review frame drained.
                         // A resize or coalesced input needs another confirmation.
-                        if bytes[..n] == [25] && pending.is_none() {
+                        if bytes[..n] == [25] && pending.is_none() && mouse.idle() {
                             let mut view = projection.view.borrow_mut();
                             if rendered == Some((size, view.generation))
                                 && let Some(mut editor) = view.editor.take()
@@ -1744,7 +1878,7 @@ async fn interact(
                                 if approved { return Ok(()); }
                             }
                         }
-                        if keys.consume_sized(&bytes[..n], &mut projection.view.borrow_mut(), size.0) {
+                        if consume_input(&bytes[..n], &mut keys, &mut mouse, &mut projection.view.borrow_mut(), size, InputFrame { rendered: rendered, pending: pending.is_some(), hits: &hits }) {
                             return Ok(());
                         }
                         read_last = true;
@@ -1763,6 +1897,11 @@ async fn interact(
                         // Let a buffered arrow continuation follow Escape before
                         // treating it as a standalone key. Resize still runs.
                         if read_first && sender.as_ref().is_none_or(|tx| tx.capacity() > 0) && ui_sender.as_ref().is_none_or(|tx| tx.capacity() > 0) {
+                            let editing = projection.view.borrow().editor.as_ref().is_some_and(Editor::active);
+                            let prefix = mouse.expire(editing);
+                            if !prefix.is_empty() && keys.consume_sized(&prefix, &mut projection.view.borrow_mut(), terminal.size()?.0) {
+                                return Ok(());
+                            }
                             keys.escape(&mut projection.view.borrow_mut());
                         }
                         if pending.is_none() { break; }
@@ -1785,10 +1924,14 @@ async fn interact(
                 if !view.cached && (view.thread.is_some() || view.secondary.is_some()) {
                     // Early input may select a thread before terminal entry completes.
                     // Paint the feed first, then redraw the selection without another key.
-                    pending = Some((render(&view, None, size.0, size.1), true));
+                    let painted = paint(&view, None, size.0, size.1);
+                    hits = painted.hits;
+                    pending = Some((painted.bytes, true));
                     rendered = None;
                 } else {
-                    pending = Some((frame(&view, size.0, size.1), !view.cached));
+                    let painted = paint(&view, view.active_child(), size.0, size.1);
+                    hits = painted.hits;
+                    pending = Some((painted.bytes, !view.cached));
                     rendered = Some((size, generation));
                 }
             }
@@ -2151,6 +2294,257 @@ mod tests {
                 .contains("FEEDS")
         );
         assert_eq!(view.selected, selected);
+    }
+
+    #[test]
+    fn mouse_body_matches_keyboard_selection_without_demand() {
+        let events = notes();
+        let page = page(&events);
+        let mut view = View::default();
+        view.timeline(&page);
+        let mut keyboard = View::default();
+        keyboard.timeline(&page);
+        Keys::default().consume(b"j", &mut keyboard);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        view.commands = Some(tx);
+        let painted = paint(&view, None, 120, 28);
+        let frame = Some(((120, 28), view.generation));
+        let mut keys = Keys::default();
+        let mut mouse = mouse::Mouse::default();
+        assert!(!consume_input(
+            b"\x1b[<0;23;9M",
+            &mut keys,
+            &mut mouse,
+            &mut view,
+            (120, 28),
+            InputFrame {
+                rendered: frame,
+                pending: false,
+                hits: &painted.hits
+            }
+        ));
+        assert_eq!(view.selected, keyboard.selected);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn mouse_rejects_metadata_padding_sidebar_and_stale_frames() {
+        for sequence in [
+            b"\x1b[<0;23;8M".as_slice(),
+            b"\x1b[<0;4;9M",
+            b"\x1b[<0;119;9M",
+            b"\x1b[<0;23;7M",
+        ] {
+            let mut view = View::default();
+            view.timeline(&page(&notes()));
+            let selected = view.selected.clone();
+            let generation = view.generation;
+            let painted = paint(&view, None, 120, 28);
+            consume_input(
+                sequence,
+                &mut Keys::default(),
+                &mut mouse::Mouse::default(),
+                &mut view,
+                (120, 28),
+                InputFrame {
+                    rendered: Some(((120, 28), generation)),
+                    pending: false,
+                    hits: &painted.hits,
+                },
+            );
+            assert_eq!(view.selected, selected);
+        }
+        for pending in [false, true] {
+            let mut view = View::default();
+            view.timeline(&page(&notes()));
+            let generation = view.generation;
+            let painted = paint(&view, None, 120, 28);
+            let mut mouse = mouse::Mouse::default();
+            let mut keys = Keys::default();
+            consume_input(
+                b"\x1b[<0;",
+                &mut keys,
+                &mut mouse,
+                &mut view,
+                (120, 28),
+                InputFrame {
+                    rendered: Some(((120, 28), generation)),
+                    pending: pending,
+                    hits: &painted.hits,
+                },
+            );
+            view.move_by(1);
+            let selected = view.selected.clone();
+            let current = view.generation;
+            consume_input(
+                b"23;4M",
+                &mut keys,
+                &mut mouse,
+                &mut view,
+                (120, 28),
+                InputFrame {
+                    rendered: Some(((120, 28), current)),
+                    pending: false,
+                    hits: &painted.hits,
+                },
+            );
+            assert_eq!(view.selected, selected);
+        }
+    }
+
+    #[test]
+    fn mouse_inside_configured_idle_paste_or_editor_is_inert() {
+        let mut view = View {
+            cached: true,
+            editor: Some(draft_editor()),
+            ..Default::default()
+        };
+        view.timeline(&page(&notes()));
+        let selected = view.selected.clone();
+        let mut keys = Keys::default();
+        let mut mouse = mouse::Mouse::default();
+        let painted = paint(&view, None, 120, 28);
+        let generation = view.generation;
+        consume_input(
+            b"\x1b[200~",
+            &mut keys,
+            &mut mouse,
+            &mut view,
+            (120, 28),
+            InputFrame {
+                rendered: Some(((120, 28), generation)),
+                pending: false,
+                hits: &painted.hits,
+            },
+        );
+        consume_input(
+            b"\x1b[<0;23;9M",
+            &mut keys,
+            &mut mouse,
+            &mut view,
+            (120, 28),
+            InputFrame {
+                rendered: Some(((120, 28), generation)),
+                pending: false,
+                hits: &painted.hits,
+            },
+        );
+        assert_eq!(view.selected, selected);
+        consume_input(
+            b"\x1b[201~c",
+            &mut keys,
+            &mut mouse,
+            &mut view,
+            (120, 28),
+            InputFrame {
+                rendered: Some(((120, 28), generation)),
+                pending: false,
+                hits: &painted.hits,
+            },
+        );
+        assert!(view.editor.as_ref().unwrap().active());
+        let generation = view.generation;
+        consume_input(
+            b"\x1b[<0;",
+            &mut keys,
+            &mut mouse,
+            &mut view,
+            (120, 28),
+            InputFrame {
+                rendered: Some(((120, 28), generation)),
+                pending: false,
+                hits: &painted.hits,
+            },
+        );
+        assert!(mouse.expire(true).is_empty());
+        consume_input(
+            b"23;9M",
+            &mut keys,
+            &mut mouse,
+            &mut view,
+            (120, 28),
+            InputFrame {
+                rendered: Some(((120, 28), generation)),
+                pending: false,
+                hits: &painted.hits,
+            },
+        );
+        assert!(view.editor.as_ref().unwrap().active());
+        let text = String::from_utf8(frame(&view, 120, 28)).unwrap();
+        assert!(!text.contains("23;9"));
+        consume_input(
+            b"\x07",
+            &mut keys,
+            &mut mouse,
+            &mut view,
+            (120, 28),
+            InputFrame {
+                rendered: None,
+                pending: false,
+                hits: &[],
+            },
+        );
+        assert!(!view.editor.as_ref().unwrap().active());
+        assert_eq!(view.selected, selected);
+    }
+
+    #[tokio::test]
+    async fn fragmented_mouse_then_standalone_approval_never_saves() {
+        let projection = Projection::default();
+        projection.view.borrow_mut().editor = Some(draft_editor());
+        projection.timeline(&page(&notes())).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (frames, mut emitted) = tokio::sync::mpsc::unbounded_channel();
+        let terminal = ScriptedTerminal {
+            frames,
+            writes: tokio::sync::Semaphore::new(0),
+            input: tokio::sync::Mutex::new(rx),
+            size: std::cell::Cell::new((120, 28)),
+        };
+        let mut signals = Signals::open().unwrap();
+        let mut ui = Box::pin(interact(&terminal, &projection, &mut signals));
+        assert!(futures::poll!(ui.as_mut()).is_pending());
+        emitted.try_recv().unwrap();
+        terminal.writes.add_permits(1);
+        assert!(futures::poll!(ui.as_mut()).is_pending());
+        emitted.try_recv().unwrap();
+        terminal.writes.add_permits(1);
+        for _ in 0..4 {
+            assert!(futures::poll!(ui.as_mut()).is_pending());
+        }
+        assert!(projection.view.borrow().cached);
+        tx.send(b"ctest\r".to_vec()).unwrap();
+        for _ in 0..4 {
+            assert!(futures::poll!(ui.as_mut()).is_pending());
+        }
+        let review = emitted.try_recv().unwrap();
+        assert!(String::from_utf8(review).unwrap().contains("Ctrl-Y save"));
+        terminal.writes.add_permits(1);
+        for _ in 0..4 {
+            assert!(futures::poll!(ui.as_mut()).is_pending());
+        }
+        tx.send(b"\x1b[<0;".to_vec()).unwrap();
+        for _ in 0..4 {
+            assert!(futures::poll!(ui.as_mut()).is_pending());
+        }
+        tx.send(vec![25]).unwrap();
+        for _ in 0..4 {
+            assert!(futures::poll!(ui.as_mut()).is_pending());
+        }
+        assert!(projection.view.borrow().editor.as_ref().unwrap().active());
+        tx.send(b"23;9M\x07q".to_vec()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), ui)
+            .await
+            .unwrap()
+            .unwrap();
+        projection
+            .view
+            .borrow_mut()
+            .editor
+            .take()
+            .unwrap()
+            .finish()
+            .unwrap();
     }
 
     fn draft_editor() -> Editor {
@@ -2616,7 +3010,10 @@ mod tests {
                 assert!(futures::poll!(ui.as_mut()).is_pending());
             }
             assert!(projection.view.borrow().cached, "input blocked cache paint");
-            assert_eq!(emitted.try_recv().unwrap(), b"\x1b[?1049h\x1b[?25l\x1b[?7l");
+            assert_eq!(
+                emitted.try_recv().unwrap(),
+                b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h"
+            );
             let cache = String::from_utf8(emitted.try_recv().unwrap()).unwrap();
             assert!(cache.contains("> "));
 
@@ -2788,7 +3185,10 @@ mod tests {
             assert!(futures::poll!(runtime.as_mut()).is_pending());
         }
         assert!(futures::poll!(ui.as_mut()).is_pending());
-        assert_eq!(emitted.try_recv().unwrap(), b"\x1b[?1049h\x1b[?25l\x1b[?7l");
+        assert_eq!(
+            emitted.try_recv().unwrap(),
+            b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h"
+        );
         if let Some(key) = early {
             input.send(vec![key]).unwrap();
             assert!(futures::poll!(ui.as_mut()).is_pending());
