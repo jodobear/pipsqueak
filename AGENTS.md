@@ -4,6 +4,19 @@ Use shared [contribution, API and review rules](https://github.com/jodobear/rust
 
 Apply shared [parallel-work safety](https://github.com/jodobear/rustic-applesauce/blob/master/AGENTS.md#parallel-development): one writer per checkout, separate Cargo targets, integrate only released commits, rerun affected checks after integration. Apply shared [recurring-failure prevention](https://github.com/jodobear/rustic-applesauce/blob/master/AGENTS.md#while-working): assign one prevention owner per recurring failure. These links import only these safety rules; use this repo's commands and local trust guidance.
 
+## Cross-project coordination
+
+Follow [shared cross-project coordination](https://github.com/jodobear/applecider/blob/master/CONTRIBUTING.md#cross-project-coordination).
+Authorized work includes necessary issue reports, technical comments, cross-links
+and scoped PRs across Applecider, Kili, Pipsqueak and Komori without repeated
+permission for each write. Coordinate through the existing project owner. Keep
+any needed issue where the fix belongs, with linked issues only for distinct actions.
+Record reproductions, revisions, fixing PRs and verification; skip routine mirrors.
+For an authorized merge, require independent review and green required CI on the
+actual head, then verify the merged tree. Keep private evidence and setup private.
+Tags, releases, public relay trials, permission changes and third-party
+repositories retain separate approval. Honor tool approval decisions.
+
 ## Executable acceptance
 
 Before features, define permanent independent [executable acceptance](https://github.com/jodobear/rustic-applesauce/blob/master/docs/TESTING.md#executable-behavior). Use local cases below. Keep unsupported behavior visible; preserve app priorities and architecture choices within observable acceptance.
