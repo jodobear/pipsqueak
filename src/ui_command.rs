@@ -6,6 +6,9 @@ pub(crate) enum Command {
         open: bool,
     },
     History,
+    Refresh {
+        request: crate::refresh::Request,
+    },
     Author {
         generation: u64,
         note: Option<applecider::event::VerifiedEvent>,

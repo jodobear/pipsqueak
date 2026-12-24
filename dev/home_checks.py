@@ -1,8 +1,8 @@
 """Independent wire, retained-order and frame checks for synthetic home peers."""
 from layout_oracle import validated_reading_offset
 from layout_oracle import FEED_HELP
-HOME_HELP = {**FEED_HELP, 120: FEED_HELP[120] + ' · u author',
-             80: FEED_HELP[80] + ' u author'}
+HOME_HELP = {**FEED_HELP, 120: FEED_HELP[120] + ' · u author · r refresh',
+             80: FEED_HELP[80] + ' u author r refresh'}
 import json
 import re
 from terminal_vt import require
@@ -46,6 +46,75 @@ def request_role(message, owner, authors, roots, *, source=None, author=None, au
     require(canonical(query) == canonical(dict(authors=authors, kinds=[1], limit=50)),
             'exact frozen home feed scope')
     return 'feed'
+
+
+def refresh_request_role(message, owner, authors, replacement_authors, roots, *,
+                         expected, enabled, both_eose):
+    scope = replacement_authors if expected == 'replacement' else authors
+    actual = request_role(message, owner, scope, roots)
+    if actual == 'list':
+        require(expected in ('list', 'refused-list', 'retry-list') and enabled,
+                'unsolicited home refresh list REQ')
+    elif actual == 'feed':
+        require(expected in ('feed', 'replacement') and enabled, 'unsolicited home feed REQ')
+        require(expected != 'replacement' or both_eose, 'replacement REQ before both list EOSE')
+    else:
+        require(actual == expected and enabled, 'unsolicited home child REQ')
+    return expected
+
+
+REFRESH_CONNECTIONS = {'list': 1, 'feed': 2, 'thread': 2, 'refused-list': 3,
+                       'retry-list': 4, 'replacement': 5}
+REFRESH_FAILURE = re.compile(rb'\brefresh (?:failed|refused|expired)\b', re.I)
+
+
+def check_refresh_connection(role, connection):
+    require(connection == REFRESH_CONNECTIONS[role.split(':', 1)[0]],
+            'wrong home refresh connection for ' + role)
+
+
+def require_refresh_total(screen, count):
+    summary = screen.row_text(screen.grid[1]).rstrip()
+    match = re.fullmatch(
+        r'(\d+) notes · \d+ new · \d+/(\d+) · selected [0-9a-f]{12}'
+        r'(?: · retained (\d+)-(\d+) / (\d+))?', summary)
+    require(match is not None, 'missing exact home refresh summary')
+    require(tuple(map(int, match.groups()[:2])) == (count, count)
+            and (match[3] is None or tuple(map(int, match.groups()[2:])) == (1, count, count)),
+            'home refresh retained total differs')
+    position = re.search(r' · (\d+)/(\d+) · selected ', summary)
+    require(position is not None and 1 <= int(position[1]) <= count,
+            'home refresh selected position differs')
+
+
+def require_refresh_progress(screen, raw, anchor, new_count, *, body_row=None, position=None):
+    completed_selection(screen, raw, anchor)
+    summary = screen.row_text(screen.grid[1]).rstrip()
+    match = re.match(r'^\d+ notes · (\d+) new · ', summary)
+    require(match is not None and int(match[1]) == new_count,
+            'refresh arrival count differs')
+    if position is not None:
+        observed = re.search(r' · (\d+)/\d+ · selected ', summary)
+        require(observed is not None and int(observed[1]) == position, 'refresh selected position differs')
+    if body_row is not None:
+        require(screen.token(anchor['content'])[0] == body_row,
+                'refresh moved the anchored selected row')
+
+
+def require_no_refresh_failure(raw, after):
+    require(not REFRESH_FAILURE.search(raw, after), 'refresh failed before held list refusal')
+
+
+def refresh_failure_row(screen, raw, after=0):
+    frame = raw.rfind(b'\x1b[H\x1b[2J')
+    if frame < after:
+        return False
+    for row in range(screen.rows - 3, screen.rows - 1):
+        text = screen.row_text(screen.grid[row]).rstrip().encode()
+        rendered = f'\x1b[{row + 1};1H'.encode() + text + b'\x1b[0m'
+        if REFRESH_FAILURE.search(text) and raw.find(rendered, frame) != -1:
+            return True
+    return False
 
 
 def check_author_connection(role, connection, primary_connection, author_connection):

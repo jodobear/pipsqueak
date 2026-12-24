@@ -2,8 +2,9 @@
 import copy
 import unittest
 from home_checks import (
-    check_author_connection, close_subscription, completed_selection, request_role,
-    ordered, selected, visible_rows,
+    check_author_connection, check_refresh_connection, close_subscription, completed_selection,
+    ordered, refresh_failure_row, refresh_request_role, request_role, require_no_refresh_failure,
+    require_refresh_progress, require_refresh_total, selected, visible_rows,
 )
 from terminal_vt import Cell, Failure, Screen
 OWNER = 'a' * 64
@@ -11,6 +12,28 @@ AUTHORS = ['b' * 64, 'c' * 64]
 ROOT = 'd' * 64
 
 class HomeChecks(unittest.TestCase):
+
+    def test_refresh_progress_requires_exact_count_selection_and_anchor_row(self):
+        screen = Screen(12, 80)
+        event = dict(id=ROOT, content='HC000')
+        def row(index, text, style=()):
+            screen.grid[index] = [Cell(ch, style) for ch in text.ljust(80)]
+        row(1, '5 notes · 6 new · 1/5 · selected ' + ROOT[:12])
+        row(2, '> by selected', (('7', True),))
+        row(3, event['content'])
+        row(11, 'q quit')
+        raw = b'\x1b[H\x1b[2J\x1b[12;1Hq quit\x1b[0m'
+        require_refresh_progress(screen, raw, event, 6, body_row=3, position=1)
+        with self.assertRaisesRegex(Failure, 'selected position'):
+            require_refresh_progress(screen, raw, event, 6, body_row=3, position=2)
+        with self.assertRaisesRegex(Failure, 'arrival count'):
+            require_refresh_progress(screen, raw, event, 5, body_row=3)
+        row(1, '5 notes · 6 new · 1/5 · selected ' + 'f' * 12)
+        with self.assertRaisesRegex(Failure, 'ID differs'):
+            require_refresh_progress(screen, raw, event, 6, body_row=3)
+        row(1, '5 notes · 6 new · 1/5 · selected ' + ROOT[:12])
+        with self.assertRaisesRegex(Failure, 'anchored selected row'):
+            require_refresh_progress(screen, raw, event, 6, body_row=4)
 
     def test_three_explicit_roles_and_no_empty_feed(self):
         for query, name in [(dict(authors=[OWNER], kinds=[3], limit=1), 'list'), (dict(authors=AUTHORS, kinds=[1], limit=50), 'feed'), ({'#e': [ROOT], 'kinds': [1], 'limit': 50}, 'thread:' + ROOT)]:
@@ -236,5 +259,81 @@ class HomeChecks(unittest.TestCase):
         row(9, 'HD_OUTSIDE')
         with self.assertRaises(Exception):
             visible_rows(screen, events)
+
+    def test_refresh_wire_rejects_wrong_order_and_early_replacement(self):
+        replacement = ['REQ', 'new', dict(authors=AUTHORS, kinds=[1], limit=50)]
+        reversed_scope = ['REQ', 'new', dict(replacement[2], authors=AUTHORS[::-1])]
+        with self.assertRaisesRegex(Failure, 'exact frozen home feed scope'):
+            refresh_request_role(reversed_scope, OWNER, AUTHORS[:1], AUTHORS, {ROOT},
+                                 expected='replacement', enabled=True, both_eose=True)
+        with self.assertRaisesRegex(Failure, 'replacement REQ before both list EOSE'):
+            refresh_request_role(replacement, OWNER, AUTHORS[:1], AUTHORS, {ROOT},
+                                 expected='replacement', enabled=True, both_eose=False)
+        self.assertEqual(refresh_request_role(replacement, OWNER, AUTHORS[:1], AUTHORS, {ROOT},
+                                             expected='replacement', enabled=True, both_eose=True),
+                         'replacement')
+
+    def test_refresh_wire_rejects_unsolicited_list_and_child_requests(self):
+        query = ['REQ', 'retry', dict(authors=[OWNER], kinds=[3], limit=1)]
+        child = ['REQ', 'child', {'#e': [ROOT], 'kinds': [1], 'limit': 50}]
+        for expected in (None, 'refused-list', 'retry-list'):
+            with self.subTest(expected=expected), self.assertRaisesRegex(Failure, 'unsolicited home refresh list REQ'):
+                refresh_request_role(query, OWNER, AUTHORS[:1], AUTHORS, {ROOT},
+                                     expected=expected, enabled=False, both_eose=False)
+        with self.assertRaisesRegex(Failure, 'unsolicited home child REQ'):
+            refresh_request_role(child, OWNER, AUTHORS[:1], AUTHORS, {ROOT},
+                                 expected='retry-list', enabled=True, both_eose=False)
+        self.assertEqual(refresh_request_role(query, OWNER, AUTHORS[:1], AUTHORS, {ROOT},
+                                             expected='retry-list', enabled=True, both_eose=False),
+                         'retry-list')
+
+
+    def test_refresh_wire_rejects_shared_resolver_and_feed_connections(self):
+        roles = ('list', 'feed', 'thread:' + ROOT, 'refused-list', 'retry-list', 'replacement')
+        for role, connection in zip(roles, (1, 2, 2, 3, 4, 5)):
+            check_refresh_connection(role, connection)
+            for wrong in ({1, 2, 3, 4, 5} - {connection}):
+                with self.subTest(role=role, wrong=wrong), self.assertRaisesRegex(
+                        Failure, 'wrong home refresh connection'):
+                    check_refresh_connection(role, wrong)
+
+    def test_refresh_total_counts_retained_rows_beyond_viewport(self):
+        screen = Screen(38, 120)
+        summary = '6 notes · 2 new · 2/6 · selected ' + ROOT[:12]
+        screen.feed(b'\x1b[2;1H' + summary.encode())
+        require_refresh_total(screen, 6)
+        screen.feed(b'\x1b[2;1H' + (summary + ' · retained 1-6 / 6').encode())
+        require_refresh_total(screen, 6)
+        screen.feed(b'\x1b[2;1H' + (summary + ' · retained 1-6 / 7').encode())
+        with self.assertRaisesRegex(Failure, 'home refresh retained total differs'):
+            require_refresh_total(screen, 6)
+        screen.feed(b'\x1b[H\x1b[2J\x1b[2;1H' + summary.replace('6 notes', '7 notes').encode())
+        with self.assertRaisesRegex(Failure, 'home refresh retained total differs'):
+            require_refresh_total(screen, 6)
+        screen.feed(b'\x1b[H\x1b[2J\x1b[2;1H' + summary.replace('2/6', '9/6').encode())
+        with self.assertRaisesRegex(Failure, 'selected position differs'):
+            require_refresh_total(screen, 6)
+
+    def test_refresh_failure_must_be_in_a_fresh_completed_status_row(self):
+        screen = Screen(38, 120)
+        redraw = b'\x1b[H\x1b[2J'
+        status = b'\x1b[37;1HStatus: Refresh failed\x1b[0m'
+        footer = b'\x1b[38;1Hq quit\x1b[0m'
+        stale = redraw + status + footer
+        screen.feed(stale)
+        self.assertFalse(refresh_failure_row(screen, stale, len(stale)))
+        with self.assertRaisesRegex(Failure, 'refresh failed before held list refusal'):
+            require_no_refresh_failure(stale + redraw + status, len(stale))
+        require_no_refresh_failure(stale + redraw + footer, len(stale))
+        for misleading in (b'\x1b[12;1HRefresh failed\x1b[0m',
+                           b'\x1b[36;1HRefresh\x1b[0m\x1b[37;1Hfailed\x1b[0m',
+                           b'\x1b[37;1HStatus: Refresh failed'):
+            frame = redraw + misleading + footer
+            screen.feed(frame)
+            self.assertFalse(refresh_failure_row(screen, stale + frame, len(stale)))
+        fresh = redraw + status + footer
+        screen.feed(fresh)
+        self.assertTrue(refresh_failure_row(screen, stale + fresh, len(stale)))
+
 if __name__ == '__main__':
     unittest.main()

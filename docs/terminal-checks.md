@@ -439,3 +439,9 @@ fragmentation across ticks, bounded malformed tails, legacy coordinates, paste
 boundaries, command capacity and separate draft confirmation. Timed Escape and
 its first following bracket have separate existing-tick boundaries. Tests keep
 both sides of that boundary and document when local paging can already occur.
+
+Home replacement has its own nonempty SDK suite, `SDK_SUITE refresh`, running
+`cargo test --locked --offline --lib refresh::tests`. It follows `home-live`;
+the headless, follows, home, offline, TUI and selected-thread suites remain.
+Run `dev/check-home` in both Python modes for the signed two-source refresh
+refusal, retained old-feed progress, explicit retry and replacement cleanup.

@@ -47,9 +47,9 @@ reconnect and history options.
 
 ## Live terminal home
 
-Add `--tui` to `--home`. The list remains frozen for that session. The original
+Add `--tui` to `--home`. The list stays unchanged unless an explicit `r` refresh succeeds. The original
 startup deadline covers the first frame, list resolution and initial note
-admissions. After admission, live note interest remains until explicit stop.
+admissions. After admission, live note interest remains until explicit stop, source failure or accepted membership replacement.
 Press q to stop, including during list resolution. An empty selected list stays
 visible without note requests. Incomplete resolution exits without a note feed.
 
@@ -134,9 +134,60 @@ uses a 100 ms idle timeout and a 250 ms WebSocket close bound. After cancellatio
 the caller watches latest lifecycle state without adding demand, waits at most
 500 ms for natural retirement, then shuts down and joins the pool. KeepingAlive
 is not an acknowledgment. A stalled transport can still lose a CLOSE; no remote
-delivery acknowledgment is claimed. Main feed settings and deadlines stay intact.
+delivery acknowledgment is claimed. Main feed mode limits and deadlines stay intact.
 
 Run `python3 -B dev/check-home --binary BINARY --out NEW_DIRECTORY` and repeat
 with `-O`. The author case verifies source-scoped connections, exact filters,
 signed note selection, nested reply and primary progress, anchored return,
 explicit newest, retired-ID probes, a second author, cleanup and restoration.
+
+## Explicit live-home refresh
+
+Press `r` from the live primary home to resolve one current list from the same
+chosen sources. Each source learns the owner again. A complete valid result is
+required. A newer timestamp wins; a lower event ID wins a timestamp tie. An older
+list is refused. A matching membership set retains its existing author order
+and makes no new note request. No refresh runs automatically.
+
+The existing home remains active while resolution or local admission is pending.
+Failure leaves its list, rows and scope intact and shows `Refresh failed`. Press
+`r` again after the attempt settles. Source failures and author status keep their
+own scope. There is no refresh in ordinary author, finite home, preview or
+offline mode, or while a child, full note, replacement or retirement is active.
+Quit remains available.
+
+A membership change stages at most one new note read per chosen source, with
+`authors` set to the accepted list, `kinds:[1]` and `limit:50`. The independent
+list resolver joins before staging starts. One absolute configured timeout
+covers that action through all local grants and transport release. Failed,
+withdrawn or late staging starts no new note transport. Accepted live interest
+lasts until quit, explicit replacement or source failure. An empty accepted list
+sends no note requests and remains available for a later explicit `r`.
+
+Replacement uses the same bounded verified store. The first committed frame
+contains only eligible authors. The selected ID survives when eligible. Existing pinned page/author anchors
+and a usable selected-row offset survive. If the selection fits the newest 50,
+a free primary stays free. Its newest window keeps ordinary arrival behavior. If the selected
+note or its canonical fallback falls beyond the newest 50, the retained window
+moves only as needed to keep that selection visible. If membership removes the selection, choose the nearest older eligible retained
+note, otherwise the nearest newer, otherwise no selection. That fallback becomes
+the new selection; re-adding a previous author cannot steal it. Missing selection
+and anchor notices remain scoped to the affected view.
+
+The active and staged note pools together use at most 16 local leases across
+eight sources, within the existing 26-read client bound. A third generation is
+not admitted. Old reads drop before their transport retires. Refresh remains
+pending until that driver joins. Connection, message, frame, close and 60-second
+mode idle limits are unchanged. Retirement alone permits a 100 ms local cleanup
+window after last-demand KeepingAlive, races terminal states, and bounds all
+peers together before explicit shutdown. Neither KeepingAlive nor initial or
+coalesced Dormant proves remote CLOSE receipt. Cleanup errors remain errors. At very narrow widths the footer uses `q quit r err`
+for a failed attempt or `q quit r ...` while pending, preserving the source outcome
+on the status row.
+
+With only two rows, the warning and quit take priority. At 20 columns an ended
+source plus refresh attempt uses `ended r err q quit` or `ended r ... q quit`.
+At 13 columns, `q quit E r!` means source ended and refresh failed;
+`q quit E r…` means source ended and refresh pending. These compact hints also
+apply while a full note is open during that attempt. Ordinary and offline
+full-note controls are unchanged.

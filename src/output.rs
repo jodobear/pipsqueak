@@ -106,6 +106,15 @@ impl Shared {
     }
 }
 pub(crate) trait Output {
+    fn refresh_accepts(&self, _generation: u64) -> bool {
+        false
+    }
+    fn home_current(&self) -> Option<crate::refresh::Current> {
+        None
+    }
+    fn refresh_update(&mut self, _update: crate::refresh::Update) -> Result<()> {
+        Ok(())
+    }
     fn profile(&mut self, _view: &applecider::store::ProfileView) -> Result<()> {
         Ok(())
     }

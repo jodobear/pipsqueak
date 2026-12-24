@@ -24,10 +24,10 @@ See [public source restrictions](#public-reads) before choosing a relay.
 | Unsigned reply review/export | Loopback only | Never signs or publishes | [Draft review](#export-an-unsigned-reply) |
 | Verified follow-list preview | Public read | Finite, explicit sources; no followed-note demand | [Follow-list preview](docs/follows.md) |
 | Finite follows-based home page | Public read | Complete valid nonempty list before bounded note demand; no profiles or live updates | [Finite home](docs/home.md) |
-| Live frozen-list home | Public read | Explicit terminal stop, no owner profiles or automatic list refresh | [Live home](docs/home.md#live-terminal-home) |
+| Live follows-based home | Public read | Explicit terminal stop, no owner profiles or automatic list refresh | [Live home](docs/home.md#live-terminal-home) |
 | Offline session browser | Trusted local fixtures | One saved author, private immutable generation; no contact, save or refresh | [Offline reader](docs/offline.md) |
 
-For a frozen feed of one person's selected follows:
+For a live feed of one person's selected follows:
 
 ```sh
 cargo run --release --locked -- --home "$READ_OWNER" --tui \
@@ -35,8 +35,9 @@ cargo run --release --locked -- --home "$READ_OWNER" --tui \
 ```
 
 Each chosen source learns your IP, owner and selected follow set. The list must
-resolve completely before note interest. It stays frozen until the session ends.
+resolve completely before note interest. It changes only after an explicit `r` refresh succeeds.
 No owner profiles, automatic list refresh or public persistence. Press `q` to stop.
+`r` keeps the active feed on failure; a successful membership change replaces its note reads.
 See [live home](docs/home.md#live-terminal-home) for source outcomes and limits.
 
 ### Next

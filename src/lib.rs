@@ -2,13 +2,14 @@
 mod author;
 mod compose;
 mod output;
+mod refresh;
 mod thread;
 mod tui;
 use applecider::{
     Filter,
     client::{FetchEnd, RelayFetch},
     event::{Event, VerifiedEvent},
-    relay::{PoolConfig, PooledRelayError, ReadRelayFactory, RelayOperationError, RelayPool},
+    relay::{PoolConfig, PooledRelayError, ReadRelayFactory, RelayOperationError},
     sdk::WebSocketClient,
     store::{EventStore, Timeline},
     streams::Capacity,
@@ -34,6 +35,8 @@ mod follows;
 mod gaps;
 mod history;
 mod home;
+#[cfg(test)]
+use applecider::relay::RelayPool;
 pub mod offline;
 mod pages;
 mod ui_command;
@@ -754,13 +757,17 @@ async fn run_inner(
             }
             result = &mut cache_ready => { result?; break; }
             () = async {
-                if let Some(deadline) = config.home_deadline { tokio::time::sleep_until(deadline).await; }
+                if let Some(deadline) = config.home_deadline.filter(|_| config.home_authors.as_ref().is_none_or(|authors| !authors.is_empty())) { tokio::time::sleep_until(deadline).await; }
                 else { std::future::pending().await }
             } => return Err("home startup deadline elapsed before the selected feed frame".into()),
             command = async { ui_commands.as_mut().unwrap().recv().await }, if ui_commands.is_some() => {
                 match command {
                     Some(crate::ui_command::Command::Secondary { generation, open }) => pending_secondary = Some((generation, open)),
                     Some(crate::ui_command::Command::History) => history_controls.key(),
+                    Some(crate::ui_command::Command::Refresh { request }) => {
+                        request.withdraw();
+                        out.refresh_update(refresh::Update::Failed(request.generation, "Refresh failed: initial feed frame is still pending".into()))?;
+                    }
                     Some(crate::ui_command::Command::Author { .. }) => {},
                     None => { ui_commands.take(); }
                 }
@@ -775,23 +782,19 @@ async fn run_inner(
             }
         }
     }
-    if config
-        .home_deadline
-        .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+    if config.home_authors.as_ref().is_none_or(|a| !a.is_empty())
+        && config
+            .home_deadline
+            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
     {
         return Err("home startup deadline elapsed before note admission".into());
     }
-    let factory = match config.mode {
-        ReadMode::Public => ReadRelayFactory::public(&config.relays)?,
-        ReadMode::Loopback => ReadRelayFactory::loopback(),
-    };
-    let factory = author::FeedFactory::new(factory, config.home_authors.is_some());
-    let (pool, network) = RelayPool::new(factory, config.mode.pool_config())?;
-    let relays = config
-        .relays
-        .iter()
-        .map(|url| pool.relay(url))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut transport = Some(refresh::Transport::new(
+        config.mode,
+        &config.relays,
+        config.home_authors.is_some(),
+    )?);
+    let mut relays = transport.as_ref().unwrap().relays.clone();
     // Each relay may hold a feed, a profile refresh and a thread refresh.
     // One history page and one explicit secondary may also use the first peer.
     let reads = Capacity::new(MAX_RELAYS * 3 + 2)?;
@@ -799,11 +802,15 @@ async fn run_inner(
     let owner = tokio::spawn(owner);
     // A home lease must be granted and observed before the original cutoff.
     // The inert pool cannot turn an unobserved late SDK grant into wire demand.
-    let (network_start, network_ready) = tokio::sync::oneshot::channel();
-    let mut network_start = Some(network_start);
-    let network = tokio::spawn(drive_network_after_start(network, network_ready));
     if config.home_deadline.is_none() {
-        let _ = network_start.take().unwrap().send(());
+        transport
+            .as_mut()
+            .unwrap()
+            .start
+            .take()
+            .unwrap()
+            .send(())
+            .map_err(|_| "note transport refused start")?;
     }
     let (thread_tx, mut thread_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut thread = thread::Session::default();
@@ -823,33 +830,41 @@ async fn run_inner(
         .as_ref()
         .filter(|_| secondary_active)
         .map(|f| client.observe(f.clone(), local_size));
+    let active_secondary_relay = secondary_filter.as_ref().map(|_| relays[0].clone());
     let mut secondary_admission = secondary_filter
         .as_ref()
         .filter(|_| secondary_active)
-        .map(|f| Box::pin(client.follow(&relays[0], f.clone())));
+        .map(|f| {
+            follow_owned(
+                client.clone(),
+                active_secondary_relay.as_ref().unwrap().clone(),
+                f.clone(),
+            )
+        });
     let mut secondary_live: Option<Live> = None;
     let mut close_pending = config.secondary.is_some();
-    let mut retries = std::collections::HashMap::<&str, usize>::new();
+    let mut retries = std::collections::HashMap::<String, usize>::new();
     let mut follows = FuturesUnordered::new();
     let mut profiles = FuturesUnordered::new();
     for (relay, url) in relays.iter().zip(&config.relays) {
         let follow_client = client.clone();
         let filter = filter.clone();
         if config.home_deadline.is_none() {
-            follows.push(admit(
-                url,
+            follows.push(admit_owned(
+                url.clone(),
                 follow_client,
-                relay,
+                relay.clone(),
                 filter,
                 Duration::ZERO,
-                None,
             ));
         }
         if config.home_authors.is_none() {
             let client = client.clone();
             let profile = config.filter(0, 1);
-            profiles
-                .push(async move { (url, client.refresh(relay, profile, config.timeout).await) });
+            let url = url.clone();
+            let relay = relay.clone();
+            let timeout = config.timeout;
+            profiles.push(async move { (url, client.refresh(&relay, profile, timeout).await) });
         }
     }
     let (history_tx, mut history_rx) = tokio::sync::mpsc::channel(1);
@@ -859,6 +874,7 @@ async fn run_inner(
     let history_relays = relays.clone();
     let history_urls = config.relays.clone();
     let history_timeout = config.timeout;
+    let history_options = config.history.take();
     let history_task = tokio::spawn(async move {
         if let Some(retry) = retry {
             retry
@@ -870,7 +886,7 @@ async fn run_inner(
                     history_start_rx,
                 )
                 .await;
-        } else if let Some(options) = config.history {
+        } else if let Some(options) = history_options {
             history::run(
                 history_client,
                 history_relays,
@@ -887,18 +903,28 @@ async fn run_inner(
     let (author_tx, mut author_rx) = tokio::sync::mpsc::channel(1);
     let mut author = author::Session::default();
     let mut ended_primary = HashSet::new();
+    let mut current_home = out.home_current();
+    let mut refresh_error = None;
+    let mut refresh_work: Option<refresh::Work> = None;
+    let mut refresh_request: Option<refresh::Request> = None;
+    let mut refresh_cancel = None;
+    let mut retiring: Option<futures::future::BoxFuture<'static, Result<()>>> = None;
+    let mut replacement_live: FuturesUnordered<refresh::Watch> = FuturesUnordered::new();
+    let mut active_relays = relays.clone();
     let mut live = FuturesUnordered::new();
     let outcome: Result<()> = async {
-        if let Some(deadline) = config.home_deadline {
+        if let Some(deadline) = config.home_deadline.filter(|_| config.home_authors.as_ref().is_some_and(|a| !a.is_empty())) {
             let admitted = tokio::select! { biased;
                 result = &mut stop => { result?; return Ok(()); }
-                result = admit_home(&config.relays, &relays, client.clone(), filter.clone(), deadline, &mut network_start) => result?,
+                result = admit_home(&config.relays, &relays, client.clone(), filter.clone(), deadline, &mut transport.as_mut().unwrap().start) => result?,
             };
+            transport.as_mut().unwrap().released = true;
             for (url, lease) in admitted {
                 emit_report(out, "live", url, &lease.report())?;
                 live.push(watch_live(url, lease));
             }
         }
+        if config.home_authors.is_some() { relays.clear(); }
         // Local watch grants no network demand. Keep unreadable current metadata visible.
         let mut profile_watch = if interactive && config.home_authors.is_none() {
             Some(tokio::select! {
@@ -915,9 +941,22 @@ async fn run_inner(
                 result = &mut stop => { result?; break; }
                 command = async { ui_commands.as_mut().unwrap().recv().await }, if ui_commands.is_some() => {
                     match command {
+                        Some(crate::ui_command::Command::Refresh { request }) => {
+                            if interactive && config.home_authors.is_some() && refresh_work.is_none() && retiring.is_none() && !author.active() && !thread.active() {
+                                if let Some(current) = &current_home {
+                                    let (cancel, cancelled) = tokio::sync::oneshot::channel();
+                                    refresh_work = Some(refresh::prepare(&config, current, &request, client.clone(), cancelled));
+                                    refresh_cancel = Some(cancel);
+                                    refresh_request = Some(request);
+                                }
+                            } else {
+                                request.withdraw();
+                                out.refresh_update(refresh::Update::Failed(request.generation, "Refresh failed: previous work is still retiring".into()))?;
+                            }
+                        }
                         Some(crate::ui_command::Command::History) => history_controls.key(),
                         Some(crate::ui_command::Command::Author { generation, note, deadline }) => {
-                            if interactive && config.home_authors.is_some() {
+                            if interactive && config.home_authors.is_some() && refresh_work.is_none() && retiring.is_none() {
                                 author.command(generation, note, deadline);
                             }
                         }
@@ -926,7 +965,7 @@ async fn run_inner(
                             secondary_admission.take();secondary_live.take();secondary_snapshots.take();
                             if open {
                                 secondary_snapshots = local_secondary.as_ref().map(|f| client.observe(f.clone(), local_size));
-                                secondary_admission = secondary_filter.as_ref().map(|f| Box::pin(client.follow(&relays[0], f.clone())));
+                                secondary_admission = secondary_filter.as_ref().map(|f| follow_owned(client.clone(), active_secondary_relay.as_ref().unwrap().clone(), f.clone()));
                             } else if secondary_filter.is_some() {
                                 emit(out, json!({"type":"secondary-closed","scope":"secondary","local_cancelled":true}))?;
                             }
@@ -938,16 +977,71 @@ async fn run_inner(
                     if let Some(command) = command {
                         match command {
                             thread::Command::AuthorOpen { generation, author_generation, root, nested } => {
-                                if config.home_authors.is_some() && !ended_primary.contains(&config.relays[0]) && author.accepts(author_generation, &root) {
-                                    thread.command(thread::Command::Open { generation, root, nested }, client.clone(), vec![relays[0].clone()], config.timeout, thread_tx.clone());
+                                if config.home_authors.is_some() && !ended_primary.contains(&config.relays[0]) && refresh_work.is_none() && retiring.is_none() && author.accepts(author_generation, &root) {
+                                    thread.command(thread::Command::Open { generation, root, nested }, client.clone(), vec![active_relays[0].clone()], config.timeout, thread_tx.clone());
                                 } else {
                                     let detail = if ended_primary.contains(&config.relays[0]) { "Author thread unavailable: original first source ended" } else { "Author request is not active" };
                                     out.thread_update(thread::Update::Status(generation, detail.into()))?;
                                 }
                             }
-                            ordinary => thread.command(ordinary, client.clone(), relays.clone(), config.timeout, thread_tx.clone()),
+                            ordinary => {
+                                if matches!(ordinary, thread::Command::Close) || (refresh_work.is_none() && retiring.is_none()) {
+                                    thread.command(ordinary, client.clone(), active_relays.clone(), config.timeout, thread_tx.clone());
+                                }
+                            }
                         }
                     } else { thread_commands.take(); }
+                }
+                result = async { refresh_work.as_mut().unwrap().await }, if refresh_work.is_some() => {
+                    refresh_work.take();
+                    refresh_cancel.take();
+                    let request = refresh_request.take().unwrap();
+                    match result {
+                        Ok(mut prepared) => {
+                            let commit = refresh::commit(out, &request, &mut prepared);
+                            match commit {
+                                Err(error) => {
+                                    request.withdraw();
+                                    let cleanup = prepared.abort().await;
+                                    out.refresh_update(refresh::Update::Failed(request.generation, format!("Refresh expired: {error}")))?;
+                                    cleanup?;
+                                }
+                                Ok(()) => {
+                                    let replaced = prepared.transport.is_some();
+                                    current_home = Some(refresh::Current::from_selection(&prepared.selected));
+                                    if replaced {
+                                        // No old callback is polled beyond this commit. Drop
+                                        // leases before retiring their transport; retain one store.
+                                        live.clear();
+                                        replacement_live.clear();
+                                        snapshots = client.observe(Filter { authors: Some(prepared.selected.authors.clone()), kinds: Some(vec![1]), limit: None, ..Default::default() }, local_size);
+                                        last_ids.clear();
+                                        ended_primary.clear();
+                                        let old = transport.replace(prepared.transport.take().unwrap()).unwrap();
+                                        active_relays = transport.as_ref().unwrap().relays.clone();
+                                        retiring = Some(Box::pin(old.finish()));
+                                    }
+                                    out.refresh_update(refresh::Update::Committed(request.generation, prepared.selected, replaced, retiring.is_some(), prepared.page.take()))?;
+                                    let leases = std::mem::take(&mut prepared.leases);
+                                    let source_leases = if leases.is_empty() { Vec::new() } else { refresh::bind_sources(&config.relays, leases)? };
+                                    for (url, lease) in source_leases {
+                                        emit_report(out, "live", &url, &lease.report())?;
+                                        replacement_live.push(refresh::watch(url, lease));
+                                    }
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            request.withdraw();
+                            if !error.is::<refresh::Refused>() { refresh_error.get_or_insert_with(|| error.to_string()); }
+                            out.refresh_update(refresh::Update::Failed(request.generation, format!("Refresh failed: {error}")))?;
+                        }
+                    }
+                }
+                result = async { retiring.as_mut().unwrap().await }, if retiring.is_some() => {
+                    retiring.take();
+                    result?;
+                    out.refresh_update(refresh::Update::Ready)?;
                 }
                 update = author.drive(config.mode, &config.relays[0], client.clone(), author_tx.clone()), if author.active() => {
                     if let Some(update) = update { out.author_update(update)?; }
@@ -968,6 +1062,31 @@ async fn run_inner(
                 result = async {
                     // Cancellation has priority; data sources retain fair polling.
                     tokio::select! {
+                        Some((url, lease, changed)) = replacement_live.next(), if !replacement_live.is_empty() => {
+                            let report = lease.report();
+                            emit_report(out, "live", &url, &report)?;
+                            if changed.is_ok() { replacement_live.push(refresh::watch(url, lease)); }
+                            else {
+                                ended_primary.insert(url.clone());
+                                let detail = live_end(&report).0;
+                                let interrupted = live_end(&report).1;
+                                drop(lease);
+                                emit(out, json!({"type":"live-ended","relay":url,"detail":detail}))?;
+                                if interrupted {
+                                    emit(out, json!({"type":"live-interrupted","relay":url,"scope":"primary-live","coverage":"unresolved"}))?;
+                                    let used = retries.entry(url.clone()).or_default();
+                                    if *used < config.reconnect_attempts {
+                                        *used += 1;
+                                        let delay = Duration::from_millis(100 * (1 << (*used - 1)));
+                                        emit(out, json!({"type":"live-retry","relay":url,"scope":"primary-live","attempt":*used,"limit":config.reconnect_attempts,"backoff_ms":delay.as_millis(),"filter":filter,"coverage":"unresolved"}))?;
+                                        let index = config.relays.iter().position(|r| r == &url).expect("configured source");
+                                        follows.push(admit_owned(url, client.clone(), active_relays[index].clone(), filter.clone(), delay));
+                                    } else {
+                                        emit(out, json!({"type":"live-exhausted","relay":url,"detail":detail,"scope":"primary-live","attempts":*used,"limit":config.reconnect_attempts,"coverage":"unresolved"}))?;
+                                    }
+                                }
+                            }
+                        }
                         update = author_rx.recv() => {
                             if let Some(update) = update { out.author_update(update)?; }
                         }
@@ -1012,8 +1131,8 @@ async fn run_inner(
                         Some((url, result)) = follows.next(), if !follows.is_empty() => {
                             match result {
                                 Ok(lease) => {
-                                    emit_report(out, "live", url, &lease.report())?;
-                                    live.push(watch_live(url, lease));
+                                    emit_report(out, "live", &url, &lease.report())?;
+                                    replacement_live.push(refresh::watch(url, lease));
                                 }
                                 Err(e) => emit(out, json!({"type":"error","operation":"follow","relay":url,"detail":e.to_string()}))?,
                             }
@@ -1024,7 +1143,7 @@ async fn run_inner(
                         }
                         Some((url, result)) = profiles.next(), if !profiles.is_empty() => {
                             match result {
-                                Ok(r) => emit_report(out, "profile", url, &r)?,
+                                Ok(r) => emit_report(out, "profile", &url, &r)?,
                                 Err(e) => emit(out, json!({"type":"profile","relay":url,"end":"failed","accepted":0,"dropped":0,"detail":e.to_string()}))?,
                             }
                         }
@@ -1038,14 +1157,14 @@ async fn run_inner(
                                 drop(lease);
                                 emit(out, json!({"type":"live-ended","relay":url,"detail":detail}))?;
                                 if interrupted {
-                                    let used = retries.entry(url).or_default();
+                                    let used = retries.entry(url.to_owned()).or_default();
                                     emit(out, json!({"type":"live-interrupted","relay":url,"scope":"primary-live","coverage":"unresolved"}))?;
                                     if *used < config.reconnect_attempts {
                                         *used += 1;
                                         let delay = Duration::from_millis(100 * (1 << (*used - 1)));
                                         emit(out, json!({"type":"live-retry","relay":url,"scope":"primary-live","attempt":*used,"limit":config.reconnect_attempts,"backoff_ms":delay.as_millis(),"filter":filter,"coverage":"unresolved"}))?;
                                         let index = config.relays.iter().position(|r| r == url).expect("configured source");
-                                        follows.push(admit(url, client.clone(), &relays[index], filter.clone(), delay, None));
+                                        follows.push(admit_owned(url.to_owned(), client.clone(), active_relays[index].clone(), filter.clone(), delay));
                                     } else {
                                         emit(out, json!({"type":"live-exhausted","relay":url,"detail":detail,"scope":"primary-live","attempts":*used,"limit":config.reconnect_attempts,"coverage":"unresolved"}))?;
                                     }
@@ -1070,6 +1189,17 @@ async fn run_inner(
     }.await;
     // Signal both owners even when output or observation fails. Refresh futures stay
     // polled through SDK shutdown so partial counts can be reported accurately.
+    if let Some(request) = &refresh_request {
+        request.withdraw();
+    }
+    if let Some(cancel) = refresh_cancel.take() {
+        let _ = cancel.send(());
+    }
+    let mut refresh_cleanup = refresh::finish_pending(refresh_work.take()).await;
+    if let Some(retiring) = retiring.take() {
+        refresh_cleanup = refresh::with_cleanup(refresh_cleanup, retiring.await);
+    }
+    replacement_live.clear();
     drop(thread);
     let author_end = author.finish().await;
     let mut author_output: Result<()> = Ok(());
@@ -1087,11 +1217,6 @@ async fn run_inner(
     drop(live);
     drop(snapshots);
     client.shutdown();
-    if network_start.is_some() {
-        // Shutdown the inert pool before allowing its driver to drain canceled work.
-        pool.shutdown();
-        network_start.take();
-    }
     let stopped = owner.await;
     // Drain bounded history output after SDK shutdown settles admitted pages.
     let mut history_cleanup = Ok(());
@@ -1108,7 +1233,7 @@ async fn run_inner(
         if outcome.is_ok() {
             match result {
                 Ok(r) => {
-                    if let Err(e) = emit_report(out, "profile", url, &r) {
+                    if let Err(e) = emit_report(out, "profile", &url, &r) {
                         cleanup = Err(e);
                     }
                 }
@@ -1123,19 +1248,38 @@ async fn run_inner(
             }
         }
     }
-    pool.shutdown();
-    let drained = network.await;
-    outcome?;
+    let drained = transport.take().unwrap().finish().await;
+    if let Some(error) = refresh_error {
+        refresh_cleanup = refresh::with_cleanup(refresh_cleanup, Err(error.into()));
+    }
+    refresh::with_cleanup(outcome, refresh_cleanup)?;
     author_output?;
     author_end?;
     let gaps = history_stopped?;
     history_cleanup?;
     let store = stopped?;
-    drained??;
+    drained?;
     cleanup?;
     Ok(Recovered { store, gaps })
 }
 
+fn follow_owned(
+    client: WebSocketClient,
+    relay: applecider::relay::PooledRelay<Socket>,
+    filter: Filter,
+) -> futures::future::BoxFuture<'static, Result<Live>> {
+    Box::pin(async move { client.follow(&relay, filter).await.map_err(Into::into) })
+}
+async fn admit_owned(
+    url: String,
+    client: WebSocketClient,
+    relay: applecider::relay::PooledRelay<Socket>,
+    filter: Filter,
+    delay: Duration,
+) -> (String, Result<Live>) {
+    let (_, result) = admit(&url, client, &relay, filter, delay, None).await;
+    (url, result)
+}
 async fn watch_live<E: Clone>(
     url: &str,
     mut lease: applecider::sdk::Live<E>,
@@ -1186,7 +1330,7 @@ async fn drive_network_after_start<E>(
 
 async fn admit_home<'a>(
     urls: &'a [String],
-    relays: &'a [applecider::relay::PooledRelay<Socket>],
+    relays: &[applecider::relay::PooledRelay<Socket>],
     client: WebSocketClient,
     filter: Filter,
     deadline: tokio::time::Instant,
@@ -1210,17 +1354,18 @@ async fn admit_home<'a>(
     if tokio::time::Instant::now() >= deadline {
         return Err("home startup deadline elapsed before starting note transport".into());
     }
-    let _ = network_start
+    network_start
         .take()
         .ok_or("home note transport already started")?
-        .send(());
+        .send(())
+        .map_err(|_| "home note transport refused start")?;
     Ok(admitted)
 }
 
 async fn admit<'a>(
     url: &'a str,
     client: WebSocketClient,
-    relay: &'a applecider::relay::PooledRelay<Socket>,
+    relay: &applecider::relay::PooledRelay<Socket>,
     filter: Filter,
     delay: Duration,
     deadline: Option<tokio::time::Instant>,

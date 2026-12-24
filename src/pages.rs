@@ -82,6 +82,37 @@ impl Pages {
             .map(|event| event.as_event().id.clone());
         Some((self.window()?, selected_id, notice))
     }
+    pub(crate) fn replace_scope(
+        &mut self,
+        page: &Timeline,
+        selected: Option<&applecider::event::VerifiedEvent>,
+    ) -> (Timeline, Option<String>, &'static str) {
+        let pinned = self.anchor.is_some();
+        let anchor = self.anchor_note();
+        let old_id = selected.map(|note| note.as_event().id.as_str());
+        let (window, _) = self.update(page, old_id);
+        let mut result = selected
+            .and_then(|note| self.restore(note, anchor.as_ref()))
+            .unwrap_or_else(|| {
+                let selected = window.events.first().map(|note| note.as_event().id.clone());
+                (window, selected, "")
+            });
+        let in_free_window = result
+            .1
+            .as_ref()
+            .and_then(|id| {
+                page.events
+                    .iter()
+                    .position(|note| &note.as_event().id == id)
+            })
+            .is_none_or(|index| index < self.span);
+        if !pinned && in_free_window {
+            self.anchor = None;
+            self.start = 0;
+            result.0 = self.window().expect("scope snapshot installed");
+        }
+        result
+    }
     pub(crate) fn pin(&mut self) {
         if self.anchor.is_none() {
             self.anchor = self
@@ -90,6 +121,12 @@ impl Pages {
                 .and_then(|p| p.events.get(self.start))
                 .map(|e| e.as_event().id.clone());
         }
+    }
+    pub(crate) fn for_authors(&self, keys: &[String]) -> Option<Timeline> {
+        let mut page = self.retained.clone()?;
+        page.events
+            .retain(|event| event.as_event().kind == 1 && keys.contains(&event.as_event().pubkey));
+        Some(page)
     }
     pub(crate) fn for_author(&self, key: &str) -> Option<Timeline> {
         let mut page = self.retained.clone()?;
