@@ -55,16 +55,6 @@ remain separate from [automated PTY checks](terminal-checks.md).
 
 ## Measurement evidence
 
-[Historical SDK adapter costs at the report's pinned revision](live-cost-replay.md) covers release, verification and slow-reader observations.
+[Benchmarks](BENCHMARKS.md) summarizes revision-bound results and links full historical reports, raw samples and arithmetic checks. Measurements are not current regression expectations.
 
-[Conditional 512-event SDK comparison and Rust-only warm-read pilot](live-timeline-evidence.md).
-Raw sample arithmetic, tracked charts and limits; external SDK adapters, separate from CLI behavior.
-
-[Output-pause recovery and work evidence](timeline-recovery.md) covers separate
-SDK adapter diagnostics and narrow historical E1 cached-page observations.
-
-[Larger SDK comparisons](scale-timeline-evidence.md),
-[terminal observations](terminal-evidence.md) and
-[CLI output observations](output-evidence.md) retain historical revisions and limits.
-
-Release policy, candidate workflow and publication setup: [Releases](RELEASING.md).
+Artifact preparation: [Releases](RELEASING.md).
