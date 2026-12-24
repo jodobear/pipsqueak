@@ -7,7 +7,7 @@ import struct
 from pathlib import Path
 from thread_acceptance import ThreadCase, load_bundle
 from terminal_vt import require
-from layout_oracle import THREAD_HELP, last_row_ready, narrow_root, verified_feed, status_ready, warning_ready
+from layout_oracle import FEED_HELP, THREAD_HELP, last_row_ready, narrow_root, verified_feed, status_ready, warning_ready
 
 
 async def identity(command, out, bundle, cache):
@@ -42,6 +42,31 @@ async def identity(command, out, bundle, cache):
         await case.wait(lambda: case.tty.screen.drawn_after_resize and status_ready(case.tty.screen, 'live eose'),
                         'complete 80x24 feed after resize')
         verified_feed(case.tty.screen, root, case.relay.url, (80, 24))
+        await case.finish()
+
+
+    # A configured but idle editor keeps the same feed layout.
+    draft_directory = out / 'draft-private'
+    draft_directory.mkdir(mode=0o700)
+    draft_path = draft_directory / 'unsigned-draft.json'
+    draft_command = command + ['--draft-author', bundle['author'], '--draft-out', str(draft_path)]
+    async with ThreadCase(draft_command, out / 'idle-draft', cache, bundle) as case:
+        await case.ready([root['content']])
+        footer = 'c reply · ' + FEED_HELP[120]
+        await case.wait(lambda: 'FEEDS' in case.tty.screen.text() and last_row_ready(case.tty.screen, footer),
+                        'idle configured draft feed pane')
+        selected_id = 'selected ' + root['id'][:12]
+        require(selected_id in case.tty.screen.text(), 'idle draft selected ID')
+        requests = len(case.relay.requests)
+        case.tty.send(b'c')
+        await case.wait(lambda: last_row_ready(case.tty.screen, 'Esc cancel · Ctrl-C quit')
+                        and 'Compose reply' in case.tty.screen.text(), 'active editor without sidebar')
+        require('FEEDS' not in case.tty.screen.text(), 'sidebar during editing')
+        case.tty.send(b'\x07')
+        await case.wait(lambda: 'FEEDS' in case.tty.screen.text() and last_row_ready(case.tty.screen, footer),
+                        'cancel returns configured feed pane')
+        require(selected_id in case.tty.screen.text(), 'cancel moved selected ID')
+        require(len(case.relay.requests) == requests and not draft_path.exists(), 'editor created demand or file')
         await case.finish()
 
 

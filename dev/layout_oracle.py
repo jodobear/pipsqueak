@@ -17,6 +17,38 @@ AUTHOR_HELP = FEED_HELP[120] + ' · a author'
 MANUAL_HELP = FEED_HELP[120] + ' · h history'
 
 
+def reading_offset(screen):
+    header = screen.row_text(screen.grid[0])
+    footer = screen.row_text(screen.grid[-1])
+    feed = any(header.startswith(prefix) for prefix in (
+        'Pipsqueak / verified feed', 'Pipsqueak / secondary author',
+        'Pipsqueak / home owner', 'Pipsqueak / offline owner'))
+    return 20 if (screen.cols >= 120 and screen.rows >= 12 and feed
+                  and not footer.startswith('Full note')
+                  and not footer.startswith('Esc')) else 0
+
+
+def validated_reading_offset(screen):
+    offset = reading_offset(screen)
+    if not offset:
+        return 0
+    secondary = screen.row_text(screen.grid[0]).startswith('Pipsqueak / secondary author')
+    home = screen.row_text(screen.grid[0]).startswith('Pipsqueak / home owner')
+    for index in range(2, screen.rows - 2):
+        cells = screen.grid[index]
+        text = screen.row_text(cells)
+        if index == screen.rows - 3 and text.startswith('coverage '):
+            continue
+        labels = {2: {'FEEDS'}, 4: {'g primary newest' if secondary else
+                                   'g home newest' if home else 'g newest'},
+                  6: {'b back'} if secondary else {'', 'a author'}}
+        require(text[:18].rstrip() in labels.get(index, {''}) and text[18:20] == '│ ',
+                'literal sidebar or gutter differs')
+        require(not any(dict(cell.style).get('7') for cell in cells[:20]),
+                'sidebar borrowed reverse style')
+    return offset
+
+
 def last_row_ready(screen, expected=None):
     return screen.row_text(screen.grid[-1]).rstrip() == (expected or FEED_HELP.get(screen.cols))
 
@@ -35,7 +67,7 @@ def warning_ready(screen, prefix):
 
 
 def feed_rows(event, relay, cols, rows):
-    return [
+    result = [
         'Pipsqueak / verified feed',
         f"1 notes  ·  0 new  ·  1/1 · selected {event['id'][:12]}",
         f"> by {event['pubkey'][:12]}  ·  unix {event['created_at']}",
@@ -45,13 +77,24 @@ def feed_rows(event, relay, cols, rows):
         f'Status: live eose {relay}',
         FEED_HELP[cols],
     ]
+    if cols >= 120 and rows >= 12:
+        # Literal pane placement, independent of renderer helpers.
+        for row in range(2, rows - 2):
+            label = {2: 'FEEDS', 4: 'g newest'}.get(row, '')
+            result[row] = (label.ljust(18) + '│ ' + result[row]).rstrip()
+    return result
 
 
 def verified_feed(screen, event, relay, size=(120, 28)):
     require((screen.cols, screen.rows) == size, f'layout requires {size}')
     actual = [screen.row_text(row).rstrip() for row in screen.grid]
     require(actual == feed_rows(event, relay, *size), 'complete visible feed rows differ')
-    require(dict(screen.grid[2][0].style).get('7'), 'selected row lacks reverse style')
+    offset = 20 if size[0] >= 120 and size[1] >= 12 else 0
+    heading = f"> by {event['pubkey'][:12]}  ·  unix {event['created_at']}"
+    require(all(dict(cell.style).get('7') for cell in screen.grid[2][offset:offset + len(heading)]),
+            'selected heading lacks reverse style')
+    require(not any(dict(cell.style).get('7') for row in screen.grid for cell in row[:offset]),
+            'sidebar borrowed selected style')
 
 
 def narrow_root(screen, event):

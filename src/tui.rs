@@ -1048,6 +1048,12 @@ fn interrupted_warning(primary: &str, secondary: &str, width: usize) -> String {
 fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Vec<u8> {
     let view = thread.unwrap_or(feed);
     let is_secondary = thread.is_some() && view.root_id.is_none();
+    let sidebar = columns >= 120
+        && rows >= 12
+        && view.root_id.is_none()
+        && !view.full_note
+        && !feed.editor.as_ref().is_some_and(Editor::active);
+    let reading_columns = if sidebar { columns - 20 } else { columns };
     let mut lines: Vec<(bool, String)> = vec![(
         false,
         if view.depths.is_some() {
@@ -1322,11 +1328,15 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
     }
     let body_rows = rows.saturating_sub(footer + 2);
     if let Some(page) = &view.page {
-        // Three rows per note, keeping the selected note anchored across updates.
+        // Keep the selected note visible. Wide feed cards add one preview row and a spacer.
         let slots = if view.full_note {
             1
         } else {
-            (body_rows / 3).max(1)
+            if sidebar {
+                ((body_rows + 3) / 5).max(1)
+            } else {
+                (body_rows / 3).max(1)
+            }
         };
         let start = view.index().saturating_sub(slots - 1);
         for (index, event) in page.events.iter().enumerate().skip(start).take(slots) {
@@ -1360,7 +1370,7 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
                 selected,
                 &event.pubkey[..12],
                 event.created_at,
-                columns.saturating_sub(1),
+                reading_columns.saturating_sub(1),
                 &role,
                 &profile,
             );
@@ -1379,21 +1389,24 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
             }
             let content = terminal_text(&event.content, 4096);
             let mut chars = content.chars().peekable();
-            for _ in 0..2 {
+            for _ in 0..if sidebar { 3 } else { 2 } {
                 let mut line = String::from(if reply { "    " } else { "  " });
                 let mut width = if reply { 4 } else { 2 };
                 while let Some(ch) = chars.peek() {
                     let next = ch.width().unwrap_or(0);
-                    if width + next > columns.saturating_sub(1) {
+                    if width + next > reading_columns.saturating_sub(1) {
                         break;
                     }
                     line.push(chars.next().expect("peeked character"));
                     width += next;
                 }
-                if chars.peek().is_some() && width >= columns.saturating_sub(2) {
+                if chars.peek().is_some() && width >= reading_columns.saturating_sub(2) {
                     line.push('…');
                 }
                 lines.push((false, line));
+            }
+            if sidebar {
+                lines.push((false, String::new()));
             }
         }
         if page.events.is_empty() {
@@ -1484,6 +1497,25 @@ fn render(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Ve
     let mut out = String::from("\x1b[H\x1b[2J");
     use std::fmt::Write;
     for (row, (selected, text)) in lines.into_iter().take(rows).enumerate() {
+        if sidebar && row >= 2 && row < rows.saturating_sub(footer) {
+            let label = match row {
+                2 => "FEEDS",
+                4 if is_secondary => "g primary newest",
+                4 if feed.home.is_some() => "g home newest",
+                4 => "g newest",
+                6 if is_secondary => "b back",
+                6 if feed.secondary_author.is_some() => "a author",
+                _ => "",
+            };
+            let _ = write!(
+                out,
+                "\x1b[{};1H{label:18}│ {}{}\x1b[0m",
+                row + 1,
+                if selected { "\x1b[7m" } else { "" },
+                clipped(&text, reading_columns.saturating_sub(1))
+            );
+            continue;
+        }
         let _ = write!(
             out,
             "\x1b[{};1H{}{}\x1b[0m",
@@ -1996,6 +2028,130 @@ mod tests {
     }
 
     const AUTHOR: &str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+
+    #[test]
+    fn social_feed_sidebar_boundary_preserves_selected_identity() {
+        let events = notes();
+        let mut view = View::default();
+        view.timeline(&page(&events));
+        let mut keys = Keys::default();
+        assert!(!keys.consume(b"j", &mut view));
+        let selected = view.selected.clone();
+        for (columns, rows, sidebar) in [
+            (119, 28, false),
+            (120, 11, false),
+            (120, 12, true),
+            (120, 28, true),
+            (63, 28, false),
+            (13, 8, false),
+        ] {
+            let output = String::from_utf8(frame(&view, columns, rows)).unwrap();
+            assert_eq!(output.contains("FEEDS"), sidebar, "{columns}x{rows}");
+            assert_eq!(view.selected, selected, "resize changed the selected ID");
+            assert!(output.contains("q"), "quit affordance missing");
+        }
+    }
+
+    #[test]
+    fn social_feed_pane_style_and_secondary_newest_scope() {
+        let primary = notes();
+        let secondary = notes();
+        let primary_page = page(&primary);
+        let newest = primary_page.events[0].as_event().id.clone();
+        let mut feed = View::default();
+        feed.timeline(&primary_page);
+        feed.profile = Some(ProfileLabel {
+            author: primary[0].as_event().pubkey.clone(),
+            name: Some("PRIMARY_PROFILE_ONLY".into()),
+            unreadable: false,
+        });
+        let mut child = View::default();
+        child.timeline(&page(&secondary));
+        feed.secondary = Some(Box::new(child));
+        let text = String::from_utf8(frame(&feed, 120, 28)).unwrap();
+        assert!(text.contains("g primary newest"));
+        assert!(text.contains("b back"));
+        assert!(!text.contains("PRIMARY_PROFILE_ONLY"));
+        let row = text
+            .split("\x1b[3;1H")
+            .nth(1)
+            .unwrap()
+            .split("\x1b[0m")
+            .next()
+            .unwrap();
+        assert!(row.starts_with("FEEDS             │ \x1b[7m> by "));
+        assert!(row.contains(&secondary[0].as_event().pubkey[..12]));
+        Keys::default().consume(b"g", &mut feed);
+        assert!(feed.secondary.is_none());
+        assert_eq!(feed.selected.as_ref(), Some(&newest));
+        assert!(
+            String::from_utf8(frame(&feed, 120, 28))
+                .unwrap()
+                .contains("PRIMARY_PROFILE_ONLY")
+        );
+        feed.full_note = true;
+        assert!(
+            !String::from_utf8(frame(&feed, 120, 28))
+                .unwrap()
+                .contains("FEEDS")
+        );
+    }
+
+    #[test]
+    fn social_feed_partial_card_preserves_metadata_and_body() {
+        let all = [notes(), notes()].concat();
+        let timeline = page(&all);
+        for (rows, index, visible) in [(12, 1, 2), (28, 4, 5), (16, 1, 2)] {
+            let mut view = View::default();
+            view.timeline(&timeline);
+            view.continuity = "coverage unresolved".into();
+            view.move_by(index);
+            let selected = view.selected.clone();
+            let text = String::from_utf8(frame(&view, 120, rows)).unwrap();
+            assert_eq!(text.matches("unix ").count(), visible, "{rows} rows");
+            let heading_row = 2 + 5 * (visible - 1);
+            let heading = text
+                .split(&format!("\x1b[{};1H", heading_row + 1))
+                .nth(1)
+                .unwrap();
+            assert!(heading.starts_with("                  │ \x1b[7m> by "));
+            let body = text
+                .split(&format!("\x1b[{};1H", heading_row + 2))
+                .nth(1)
+                .unwrap();
+            assert!(body.starts_with("                  │   Readable note "));
+            assert!(text.contains("coverage unresolved"));
+            assert_eq!(view.selected, selected);
+        }
+    }
+
+    #[test]
+    fn social_feed_idle_draft_configuration_keeps_pane_until_editing() {
+        let mut view = View {
+            cached: true,
+            editor: Some(draft_editor()),
+            ..Default::default()
+        };
+        view.timeline(&page(&notes()));
+        let selected = view.selected.clone();
+        assert!(
+            String::from_utf8(frame(&view, 120, 28))
+                .unwrap()
+                .contains("FEEDS")
+        );
+        let mut keys = Keys::default();
+        keys.consume(b"c", &mut view);
+        let editing = String::from_utf8(frame(&view, 120, 28)).unwrap();
+        assert!(editing.contains("Esc cancel · Ctrl-C quit"));
+        assert!(!editing.contains("FEEDS"));
+        keys.consume(b"\x07", &mut view);
+        assert!(
+            String::from_utf8(frame(&view, 120, 28))
+                .unwrap()
+                .contains("FEEDS")
+        );
+        assert_eq!(view.selected, selected);
+    }
 
     fn draft_editor() -> Editor {
         Editor::new(crate::compose::Options::test_only(AUTHOR))

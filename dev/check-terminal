@@ -14,6 +14,7 @@ import time
 from terminal_pty import Terminal
 from terminal_relay import Relay
 from terminal_vt import Failure, require
+from layout_oracle import FEED_HELP, reading_offset, validated_reading_offset
 
 ROOT = Path(__file__).resolve().parent
 
@@ -137,12 +138,14 @@ def timestamp_labels(event):
 def metadata_witness(screen, events):
     """Associate immediately preceding metadata rows by distinct signed timestamps."""
     if len({event['created_at'] for event in events}) != len(events): return None
+    try: pane = validated_reading_offset(screen)
+    except Failure: return None
     result = []
     for event in events:
         try: y, _ = screen.token(event['content'])
         except Failure: return None
         if y == 0: return None
-        cells = screen.grid[y - 1]
+        cells = screen.grid[y - 1][pane:]
         text = screen.row_text(cells)
         candidates = [re.search(r'(?<!\d)' + re.escape(label) + r'(?!\d)', text)
                       for label in timestamp_labels(event)]
@@ -168,11 +171,13 @@ def metadata_witness(screen, events):
 
 def body_witness(screen, events):
     """Remove known signed text, preserving decoration and all text style runs."""
+    try: pane = validated_reading_offset(screen)
+    except Failure: return None
     result = []
     for event in events:
         try: y, _ = screen.token(event['content'])
         except Failure: return None
-        cells = screen.grid[y]
+        cells = screen.grid[y][pane:]
         text = screen.row_text(cells)
         start = text.index(event['content'])
         end = start + len(event['content'])
@@ -248,6 +253,43 @@ async def navigation(command, out, bundle, arrows=False):
         case.relay.audit(bundle['author'])
 
 
+def wrapped_note_body(screen, event):
+    pane = validated_reading_offset(screen)
+    pattern = r'^[ >]*by ' + event['pubkey'][:12] + r'\s+·\s+unix ' + str(event['created_at']) + r'\s*$'
+    matches = [index for index, row in enumerate(screen.grid)
+               if re.fullmatch(pattern, screen.row_text(row[pane:]))]
+    require(len(matches) == 1, 'one exact signed metadata row')
+    row = matches[0]
+    count = 3 if pane else 2
+    require(row + count < screen.rows - 2, 'body cannot cross footer')
+    body = []
+    for cells in screen.grid[row + 1:row + count + 1]:
+        require(screen.row_text(cells[pane:pane + 2]) == '  ', 'fixed body indentation')
+        # Keep every body cell, including spaces at wrap boundaries.
+        body.append(screen.row_text(cells[pane + 2:screen.cols - 1]))
+    return row, ''.join(body)
+
+
+def hostile_repaint(screen, event, guard, attack):
+    if not reading_offset(screen):
+        header = screen.row_text(screen.grid[0]).rstrip()
+        legacy = header == '┌─ café 界 e\u0301'
+        narrow_feed = header == 'Pipsqueak / verified feed' and (screen.cols < 120 or screen.rows < 12)
+        return (legacy or narrow_feed) and all(token in screen.text() for token in
+                                               (attack['prefix'], attack['suffix'], guard['content']))
+    try:
+        require(screen.row_text(screen.grid[-1]).rstrip() == FEED_HELP[120], 'complete app feed footer')
+        require('selected ' + event['id'][:12] in screen.row_text(screen.grid[1]),
+                'signed attack selection')
+        row, text = wrapped_note_body(screen, event)
+        guard_row, guard_text = wrapped_note_body(screen, guard)
+        require(row < guard_row and guard['content'] in guard_text, 'guard on its own later note')
+        require(text.index(attack['prefix']) < text.index(attack['suffix']), 'hostile token order')
+        return True
+    except (Failure, ValueError):
+        return False
+
+
 async def hostile(command, out, bundle):
     guard = bundle['cache'][1]['content']
     for attack in bundle['malicious']:
@@ -258,11 +300,15 @@ async def hostile(command, out, bundle):
             require(text.index(attack['prefix']) < text.index(attack['suffix']) < text.index(guard),
                     'hostile text overwrote/reordered visible notes')
             require(attack['payload'].encode() not in case.tty.raw, 'raw hostile payload reached terminal')
+            signed = [json.loads(line) for line in (ROOT / ('fixtures/attack-' + attack['name'] + '.jsonl')).read_text().splitlines()]
+            event = next(row for row in signed if attack['prefix'] in row['content'])
+            guard_event = next(row for row in signed if row['content'] == guard)
             case.tty.resize(28, 121)
-            await case.wait(lambda: all(t in case.tty.screen.text() for t in (attack['prefix'], attack['suffix'], guard)),
+            await case.wait(lambda: hostile_repaint(case.tty.screen, event, guard_event, attack),
                             'hostile screen not safely repainted')
             await case.finish()
             case.relay.audit(bundle['author'])
+            require(attack['payload'].encode() not in case.tty.raw, 'raw hostile payload through shutdown')
 
 
 def require_cache_verification_error(text):

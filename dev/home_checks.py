@@ -1,4 +1,5 @@
 """Independent wire, retained-order and frame checks for synthetic home peers."""
+from layout_oracle import validated_reading_offset
 import json
 import re
 from terminal_vt import require
@@ -54,9 +55,10 @@ def ordered(rows, authors):
 
 
 def selected(screen, event, narrow=False):
+    offset = validated_reading_offset(screen)
     row, _ = screen.token(event['content'])
-    require(row > 0 and dict(screen.grid[row - 1][0].style).get('7')
-            and screen.row_text(screen.grid[row - 1]).startswith('>'),
+    require(row > 0 and dict(screen.grid[row - 1][offset].style).get('7')
+            and screen.row_text(screen.grid[row - 1])[offset:].startswith('>'),
             'selected note lost its own reverse metadata row')
     if not narrow:
         require('selected ' + event['id'][:12] in screen.row_text(screen.grid[1]),
@@ -68,14 +70,15 @@ def visible_rows(screen, rows):
     require(len({event['content'] for event in rows}) == len(rows), 'unique fixture content')
     by_content = {event['content']: event for event in rows}
     visible = []
+    offset = validated_reading_offset(screen)
     for index, cells in enumerate(screen.grid):
-        metadata = screen.row_text(cells).rstrip()
+        metadata = screen.row_text(cells)[offset:].rstrip()
         if not re.match(r'^[ >]*by ', metadata):
             continue
         match = re.fullmatch(r'[ >]*by ([0-9a-f]{12})\s+·\s+unix ([0-9]+)', metadata)
         require(match is not None, 'complete exact metadata')
         require(index + 1 < len(screen.grid), 'metadata without content')
-        content = screen.row_text(screen.grid[index + 1]).strip()
+        content = screen.row_text(screen.grid[index + 1])[offset:].strip()
         require(content in by_content, 'ungranted or unknown visible note')
         event = by_content[content]
         require(match[1] == event['pubkey'][:12], 'home row author differs')

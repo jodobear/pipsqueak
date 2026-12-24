@@ -13,7 +13,7 @@ import shutil
 import unittest
 from unittest.mock import patch
 sys.dont_write_bytecode = True
-from terminal_vt import Failure, Screen
+from terminal_vt import Cell, Failure, Screen
 from terminal_pty import Terminal
 from terminal_relay import WebSocket, Relay, validate_request, strict_object
 
@@ -395,6 +395,73 @@ class VerdictTests(unittest.TestCase):
             self.assertIsNotNone(check.metadata_witness(screen, events))
             screen.grid[0] = screen.grid[2][:]
             self.assertIsNone(check.metadata_witness(screen, events))
+
+    def wide_feed(self, events, selected=0):
+        screen = Screen(28, 121)
+        def put(row, column, text, reverse=False):
+            for char in text:
+                screen.grid[row][column] = Cell(char, (('7', True),) if reverse else ())
+                column += 1
+        put(0, 0, 'Pipsqueak / verified feed')
+        put(1, 0, 'selected ' + events[selected]['id'][:12])
+        put(27, 0, check.FEED_HELP[120])
+        for row in range(2, 26):
+            put(row, 0, {2: 'FEEDS', 4: 'g newest'}.get(row, '').ljust(18) + '│ ')
+        for index, event in enumerate(events):
+            row = 2 + 5 * index
+            marker = '> ' if index == selected else '  '
+            put(row, 20, marker + 'by ' + event['pubkey'][:12] + '  ·  unix ' + str(event['created_at']), index == selected)
+            for part in range(3):
+                put(row + part + 1, 22, event['content'][part * 98:(part + 1) * 98])
+        return screen
+
+    def test_wide_metadata_swap_rejects_sidebar_and_wrong_offset(self):
+        events = check.load_bundle()['cache']
+        before = check.metadata_witness(self.wide_feed(events), events)
+        after = check.metadata_witness(self.wide_feed(events, 1), events)
+        self.assertTrue(check.metadata_moved(before, after))
+        for column, char in [(0, 'X'), (18, ' '), (20, '>')]:
+            screen = self.wide_feed(events)
+            if column == 20:
+                screen.grid[2][0] = Cell('F', (('7', True),))
+            else:
+                screen.grid[2][column] = Cell(char)
+            self.assertIsNone(check.metadata_witness(screen, events))
+            self.assertIsNone(check.body_witness(screen, events))
+        self.assertTrue(check.metadata_moved(before, check.metadata_witness(self.wide_feed(events, 1), events)))
+
+    def test_hostile_token_wrap_stays_inside_its_signed_card(self):
+        events = [dict(event) for event in check.load_bundle()['cache']]
+        events[0]['content'] = 'BEGIN' + 'x' * 92 + 'SUFFIX'
+        attack = dict(prefix='BEGIN', suffix='SUFFIX')
+        def accepted(screen):
+            return check.hostile_repaint(screen, events[0], events[1], attack)
+        self.assertTrue(accepted(self.wide_feed(events)))
+        screen = self.wide_feed(events)
+        screen.grid[3][119] = Cell('X')
+        self.assertFalse(accepted(screen), 'missing split token cell')
+        screen = self.wide_feed(events)
+        screen.grid[3], screen.grid[4] = screen.grid[4], screen.grid[3]
+        self.assertFalse(accepted(screen), 'wrong body order')
+        screen = self.wide_feed(events)
+        screen.grid[4][22:27] = [Cell() for _ in range(5)]
+        for index, char in enumerate('SUFFIX'):
+            screen.grid[9][22 + index] = Cell(char)
+        self.assertFalse(accepted(screen), 'suffix borrowed from guard card')
+        screen = self.wide_feed(events)
+        for index, char in enumerate('SUFFIX'):
+            screen.grid[4][index] = Cell(char)
+        self.assertFalse(accepted(screen), 'body token in sidebar')
+        for kind in ('header', 'footer'):
+            screen = self.wide_feed(events)
+            for index, char in enumerate('SUFFIX'):
+                screen.grid[4][index] = Cell(char)
+            row = 0 if kind == 'header' else 27
+            screen.grid[row] = [Cell() for _ in range(121)]
+            for index, char in enumerate('Broken app header' if kind == 'header' else 'Full note'):
+                screen.grid[row][index] = Cell(char)
+            self.assertFalse(accepted(screen), 'malformed app frame borrowed sidebar token')
+        self.assertTrue(accepted(self.wide_feed(events)))
 
     def test_cache_error_wording(self):
         for text in ('pipsqueak: cache line 1: verification failed: bad signature',

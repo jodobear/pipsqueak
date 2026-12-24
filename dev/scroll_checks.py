@@ -2,11 +2,15 @@
 import copy
 import json
 from terminal_vt import Cell, Failure, Screen, require
+from layout_oracle import reading_offset
 
 
 def reverse_selected(screen):
-    rows = [row for row in screen.grid if dict(row[0].style).get('7')]
-    require(len(rows) == 1 and screen.row_text(rows[0]).startswith('>'),
+    offset = reading_offset(screen)
+    rows = [row for row in screen.grid if dict(row[offset].style).get('7')]
+    require(not any(dict(cell.style).get('7') for row in screen.grid for cell in row[:offset]),
+            'sidebar borrowed selected style')
+    require(len(rows) == 1 and screen.row_text(rows[0])[offset:].startswith('>'),
             'selected metadata lacks independent reverse marker')
 
 

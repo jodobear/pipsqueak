@@ -18,9 +18,13 @@ class LayoutTests(unittest.TestCase):
                          if cols == 80 else
                          'j/k ↑/↓ move · Enter replies · n nested · g newest · q quit · v full · [/] pages'),
         }
+        if cols >= 120 and height >= 12:
+            for row in range(2, height - 2):
+                label = {2: 'FEEDS', 4: 'g newest'}.get(row, '')
+                rows[row] = label.ljust(18) + '│ ' + rows.get(row, '')
         for row, text in rows.items():
             for column, char in enumerate(text):
-                screen.grid[row][column] = Cell(char, (('7', True),) if row == 2 else ())
+                screen.grid[row][column] = Cell(char, (('7', True),) if row == 2 and column >= (20 if cols >= 120 and height >= 12 else 0) else ())
         return screen
 
     def check(self, screen, size=(120, 28)):
@@ -43,7 +47,28 @@ class LayoutTests(unittest.TestCase):
 
     def test_missing_selection_style(self):
         screen = self.screen()
-        screen.grid[2][0] = Cell('>')
+        screen.grid[2][20] = Cell('>')
+        with self.assertRaises(Failure): self.check(screen)
+
+    def test_sidebar_cannot_borrow_selection(self):
+        screen = self.screen()
+        screen.grid[2][0] = Cell('F', (('7', True),))
+        with self.assertRaises(Failure): self.check(screen)
+
+    def test_wrong_author_timestamp_and_route(self):
+        for row, column, char in [(2, 25, 'c'), (2, 57, '9'), (4, 0, 'x')]:
+            with self.subTest(row=row, column=column):
+                screen = self.screen()
+                screen.grid[row][column] = Cell(char, screen.grid[row][column].style)
+                with self.assertRaises(Failure): self.check(screen)
+
+    def test_wrong_selected_id_and_pane_offset(self):
+        screen = self.screen()
+        screen.grid[1][screen.row_text(screen.grid[1]).index('a' * 12)] = Cell('f')
+        with self.assertRaises(Failure): self.check(screen)
+        screen = self.screen()
+        screen.grid[2][20] = Cell('>')
+        screen.grid[2][0] = Cell('F', (('7', True),))
         with self.assertRaises(Failure): self.check(screen)
 
     def test_wrong_dimensions(self):
@@ -80,8 +105,16 @@ class LayoutTests(unittest.TestCase):
     def split_frame(self, source, marker, ready, check):
         raw = b'\x1b[H\x1b[2J'
         for index, row in enumerate(source.grid):
-            style = '\x1b[7m' if index == 2 else ''
-            raw += (f'\x1b[{index + 1};1H' + style + source.row_text(row).rstrip() + '\x1b[0m').encode()
+            raw += f'\x1b[{index + 1};1H'.encode()
+            # Preserve the synthetic cell styles, including an unselected sidebar.
+            previous = False
+            for cell in row[:len(source.row_text(row).rstrip())]:
+                selected = bool(dict(cell.style).get('7'))
+                if selected != previous:
+                    raw += b'\x1b[7m' if selected else b'\x1b[0m'
+                    previous = selected
+                raw += cell.text.encode()
+            raw += b'\x1b[0m'
         split = raw.index(marker) + len(marker)
         screen = Screen(source.rows, source.cols)
         screen.feed(raw[:split])

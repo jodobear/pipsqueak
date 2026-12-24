@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unittest
 from thread_acceptance import run, request_role, i1
-from terminal_vt import Failure, Screen, require
+from terminal_vt import Cell, Failure, Screen, require
 from terminal_inert_peer import safe
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -234,6 +234,64 @@ class OfflineCase(acceptance.ThreadCase):
         require(self.mode != 'leak-termios', 'termios not restored')
         self.exited = True
         self.poll_exit()
+
+
+class SixthFeedChecks(unittest.TestCase):
+    def test_delayed_feed_redraw_cannot_be_classified_as_legacy(self):
+        event = dict(id='a' * 64, pubkey='b' * 64, created_at=1700001001, content='CACHE_NOTE')
+        screen = Screen(29, 121)
+        def put(row, column, text):
+            for char in text:
+                screen.grid[row][column] = Cell(char)
+                column += 1
+        put(0, 0, 'Pipsqueak / direct replies')
+        put(3, 22, event['content'])
+        self.assertIsNone(acceptance.initial_feed_kind(screen, event))
+        self.assertFalse(acceptance.complete_six_feed(screen))
+        screen.grid[0] = [Cell() for _ in range(121)]
+        put(0, 0, 'Pipsqueak / verified')
+        self.assertIsNone(acceptance.initial_feed_kind(screen, event))
+        screen.grid[0] = [Cell() for _ in range(121)]
+        put(0, 0, 'Pipsqueak / verified feed')
+        put(1, 0, '6 notes selected ' + event['id'][:12])
+        for row in range(2, 27):
+            put(row, 0, {2: 'FEEDS', 4: 'g newest'}.get(row, '').ljust(18) + '│ ')
+        put(2, 20, '> by ' + event['pubkey'][:12] + '  ·  unix 1700001001')
+        self.assertIsNone(acceptance.initial_feed_kind(screen, event))
+        self.assertFalse(acceptance.complete_six_feed(screen))
+        put(28, 0, acceptance.FEED_HELP[120])
+        self.assertEqual(acceptance.initial_feed_kind(screen, event), 'app')
+        self.assertTrue(acceptance.complete_six_feed(screen))
+        screen.grid[0] = [Cell() for _ in range(121)]
+        put(0, 0, 'Inert thread')
+        self.assertIsNone(acceptance.initial_feed_kind(screen, event))
+        for label in ('Inert feed', 'Inert model feed'):
+            screen.grid[0] = [Cell() for _ in range(121)]
+            put(0, 0, label)
+            self.assertEqual(acceptance.initial_feed_kind(screen, event), 'legacy')
+
+    def test_sixth_identity_and_own_style_are_required(self):
+        screen = Screen(29, 121)
+        event = dict(id='a' * 64, pubkey='b' * 64, created_at=1700001001, content='SIXTH_SIGNED_NOTE')
+        sibling = dict(content='LIVE_PROGRESS_NOTE')
+        def put(row, column, text, style=()):
+            for char in text:
+                screen.grid[row][column] = Cell(char, style)
+                column += 1
+        put(0, 0, 'Pipsqueak / verified feed')
+        put(1, 0, '6 notes selected ' + event['id'][:12])
+        for row in range(2, 27):
+            put(row, 0, {2: 'FEEDS', 4: 'g newest'}.get(row, '').ljust(18) + '│ ')
+        put(22, 20, '> by ' + event['pubkey'][:12] + '  ·  unix 1700001001', (('7', True),))
+        put(23, 22, event['content'])
+        put(13, 22, sibling['content'])
+        put(28, 0, acceptance.FEED_HELP[120])
+        self.assertTrue(acceptance.sixth_feed_visible(screen, event, sibling))
+        self.assertFalse(acceptance.sixth_feed_visible(screen, dict(event, id='c' * 64), sibling))
+        screen.grid[22][20] = Cell('>')
+        self.assertFalse(acceptance.sixth_feed_visible(screen, event, sibling))
+        screen.grid[22][20] = Cell('>', (('7', True),))
+        self.assertTrue(acceptance.sixth_feed_visible(screen, event, sibling))
 
 
 class OfflineChecks(unittest.TestCase):

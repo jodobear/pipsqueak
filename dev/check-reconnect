@@ -6,6 +6,7 @@ import json
 import struct
 import time
 from pathlib import Path
+from layout_oracle import reading_offset
 from thread_acceptance import ThreadCase, load_bundle, thread, STALE
 from terminal_vt import require
 
@@ -77,7 +78,10 @@ async def reconnect(command, out, bundle, attempts, policy=False):
                 text = case.tty.screen.text()
                 lines = text.splitlines()
                 root_line = next(i for i, line in enumerate(lines) if bundle['root']['content'] in line)
-                require(root_line > 0 and lines[root_line - 1].startswith('> '), 'selection moved across reconnect')
+                require(root_line > 0 and lines[root_line - 1][reading_offset(case.tty.screen):].startswith('> ')
+                        and dict(case.tty.screen.grid[root_line - 1][reading_offset(case.tty.screen)].style).get('7')
+                        and 'selected ' + bundle['root']['id'][:12] in lines[1],
+                        'selection moved across reconnect')
                 require(text.count(bundle['unrelated']['content']) == 1, 'replayed duplicate rendered twice')
                 await case.relay.deliver('feed', 'EOSE')
                 await case.relay.by_role('feed')[0].frame(struct.pack('!H', 1012), opcode=8)
