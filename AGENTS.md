@@ -49,3 +49,8 @@ Run `python3 -IB dev/shared/pin.py`, `python3 -B dev/test-passed-pr.py` and
 `python3 -O -B dev/test-passed-pr.py` offline before adopting a new tool revision.
 Keep project job names and policy expectations local. Workflow or policy edits
 always run full checks, including the first adoption.
+
+Native CI verifies the three named `tui::thread_tests` from the existing library
+test section once. Missing, duplicate, ignored, renamed or incomplete results
+fail verification; the Cargo pipeline also propagates failures. Manual SDK
+replay retains its separate selected-thread suite.
