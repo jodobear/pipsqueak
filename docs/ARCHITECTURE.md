@@ -26,6 +26,23 @@ synchronous writer that drains promptly. The latter adds one close-secondary
 signal. Interactive decisions still live in terminal state. Unix file and
 terminal dependencies still compile into the library.
 
+For an author session, call `Config::parse`, `load_cache(&config)`, then the
+entry point with that config and store. `load_cache` owns checkpoint startup
+validation; independently injected checkpoint stores are unsupported. See
+[restart preflight and save failures](restart.md).
+
+| Entry point | Host contract |
+|---|---|
+| `run` | Synchronous JSONL writer; newest-50 author snapshots and immediate configured secondary demand, even if parsed options include `--tui`. Supply a promptly draining writer and stop future. |
+| `run_with_commands` | Same writer contract, plus one `oneshot::Receiver<()>` to close the secondary. `send(())` requests close; sender drop alone neither closes it nor stops the session. |
+| `run_stdout` | Linux CLI output adapter with [bounded pipe behavior](resilience.md#bounded-pipe-output). |
+| `run_tui` | Terminal stdin/stdout required. Cached configured secondary waits for `a`, with its profile watch active, even when config omits `--tui`. Manual history needs this entry point. |
+
+Closing a secondary does not stop primary work. The stop future retires the
+whole session. A blocking synchronous write cannot be interrupted by that future.
+The [TUI integration example](../examples/library-tui.rs) demonstrates the
+routing distinction; it is not a platform-independent core.
+
 | Path | Contract to preserve |
 |---|---|
 | [Author](resilience.md) | Verified cache first where allowed. Preserve bounded output, interruption, unresolved gaps and [restart rules](restart.md). |

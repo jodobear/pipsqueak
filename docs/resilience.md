@@ -1,7 +1,7 @@
 # Secondary view and live reconnect
 
-E2c extends E1/E2a/E2b. Same cache-first output, one verified SDK store, ordered
-newest-50 headless primary projection. Terminal retained pages do not change
+Author reads share one verified SDK store and a cache-first, ordered newest-50
+headless primary projection. Terminal retained pages do not change
 the headless output contract. SDK pin is `5113dc914dfa5c5e1181ebd6e5bb910323332387`.
 
 ## CLI
@@ -71,7 +71,7 @@ emits error and ends that attempt; no admission retry loop.
 
 ## JSONL contract
 
-Public discriminator is `type`. [Schema](output.schema.json) covers E1/E2a/E2b
+Public discriminator is `type`. [Schema](output.schema.json) covers author-feed
 records. Additional fields allowed; consumers should ignore unknown fields.
 Existing primary `snapshot`, `live`, `live-ended`, `profile`, `error`, history
 records and final `stopped` remain. Debug `detail` strings are diagnostic only.
@@ -112,6 +112,8 @@ store-wide deduplicated; accepted counts can include replay duplicates.
 
 ## E2a record details
 
+History gap record shape:
+
 `history-gap` fields live under `work`, not record root:
 
 ```json
@@ -127,22 +129,13 @@ request budget, unless overall deadline has elapsed. A clean last page can end
 
 ## Evidence and limits
 
-Loopback tests exercise separate authors, shared-socket CLOSE after EOSE, stale
-EVENT/CLOSED, verified replay duplicates plus unseen tie, sibling-source progress,
-terminal CLOSED/policy close, lifetime cap, default-disabled retries, stop/EOF
-in backoff and close before admission. No real relays, production keys, TUI,
-persistence updates, performance or coverage claims.
+SDK reports and snapshots may coalesce intermediate states. Stale-ID regression
+cases do not establish arbitrary OS scheduling behavior. No complete-history,
+public-relay or performance guarantee follows from loopback tests.
 
-SDK can coalesce intermediate reports and snapshots. Tests inject stale operation IDs over current socket; they do not
-establish arbitrary OS scheduling behavior. No SDK change or workaround used.
-
-Existing library `run` remains available. `run_with_commands` accepts
-`tokio::sync::oneshot::Receiver<()>` for one close-secondary signal. Callers use
-`tokio::sync::oneshot::channel()` and consume sender with `send(())`. Stop future
-retains whole-client shutdown. Dropping sender alone does not close secondary or
-stop runtime. Receiver disables polling after send or sender drop; absent view
-never polls close signal.
-
+Rust host entry points and the close-secondary signal are documented in
+[architecture](ARCHITECTURE.md#current-implementation). The JSONL records above
+remain the machine-output contract.
 
 ## Bounded pipe output
 
