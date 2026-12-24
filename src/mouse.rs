@@ -140,6 +140,9 @@ impl Mouse {
                 self.report_start = true;
                 return Input::Pending;
             }
+            // This cannot be a mouse report. Return ownership to the existing
+            // keyboard/paste decoder before its parameters consume our bound.
+            return self.keyboard_sequence();
         }
         if (0x40..=0x7e).contains(&byte) {
             return self.keyboard_sequence();

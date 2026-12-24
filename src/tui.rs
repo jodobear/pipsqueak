@@ -1800,6 +1800,14 @@ fn consume_input(
             }
             continue;
         }
+        if byte == 27
+            && let Some(editor) = &mut view.editor
+            && !editor.active()
+        {
+            // A fresh Escape supersedes an old keyboard prefix. Actual pasted
+            // bytes took the raw path above and must never be reset here.
+            editor.mouse_report();
+        }
         let stamp = (!pending
             && rendered == Some((size, view.generation))
             && view.editor.as_ref().is_none_or(Editor::permits_mouse))
