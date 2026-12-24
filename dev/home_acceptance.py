@@ -1,29 +1,46 @@
 """Home PTY acceptance."""
-import asyncio, json, sys, time, termios, hashlib
+import asyncio, json, sys, time, termios, hashlib, re
+from functools import partial
 from pathlib import Path
 P = Path(__file__).resolve().parent
 import thread_acceptance as ta
 from terminal_pty import Terminal
 from terminal_vt import require
 from history_checks import close_peers
-from home_checks import request_role, ordered, selected, visible_rows
+from home_checks import completed_selection, request_role, ordered, selected, visible_rows
 from layout_oracle import FEED_HELP, THREAD_HELP
 F = json.loads((P / 'fixtures/home.json').read_text())
-ta.request_role = lambda msg, bundle: request_role(msg, F['owner'], F['authors'], {F['root']['id']})
+ta.request_role = lambda msg, bundle: bundle['home_role'](msg)
 HELP = {120: FEED_HELP[120], 80: FEED_HELP[80], 63: 'q quit j/k move [/] pages t replies n nested g newest v full', 56: 'q quit j/k move [/] pages t replies n nested g newest', 13: FEED_HELP[13]}
 
 class HomeCase(ta.i1.Case):
 
-    def __init__(self, binary, out):
+    def __init__(self, binary, out, *, author_detour=False):
         super().__init__([binary], out, None, dict(author=F['owner']))
-        self.relay = ta.ThreadRelay(self.bundle)
-        self.other = ta.ThreadRelay(self.bundle)
+        self.home_roots = set() if author_detour else {F['root']['id']}
+        self.author_key = None
+        self.author_thread_root = None
+        self.relay, self.other = [
+            ta.ThreadRelay(dict(self.bundle, home_role=partial(self.wire_role, source)))
+            for source in range(2)
+        ]
         self.sentinel = ta.HintSentinel(F['hint'])
         self.peers = [self.relay, self.other]
         self.visited = []
         self.expected_contacts = 2
         self.server_closed = {}
-        self.expected_roles = ['list', 'feed', 'thread:' + F['root']['id'], 'thread:' + F['root']['id']]
+        self.expected_roles = {
+            peer: ['list', 'feed', 'thread:' + F['root']['id'], 'thread:' + F['root']['id']]
+            for peer in self.peers
+        }
+
+    def wire_role(self, source, message):
+        return request_role(message, F['owner'], F['authors'], self.home_roots, source=source,
+                            author=self.author_key, author_root=self.author_thread_root)
+
+    @staticmethod
+    def role_inventory(peer):
+        return [peer.roles[msg[1]] for _, msg in peer.requests]
 
     async def __aenter__(self):
         self.directory.mkdir(parents=True, exist_ok=False)
@@ -120,7 +137,7 @@ class HomeCase(ta.i1.Case):
             require(not peer.errors, 'home peer late error')
             require(set(peer.closes) == {msg[1] for _, msg in peer.requests} - self.server_closed.get(peer, set()), 'home request missing CLOSE')
             require(peer.contacts == self.expected_contacts, 'home final contact count')
-            require([peer.roles[msg[1]] for _, msg in peer.requests] == self.expected_roles, 'home final ordered role inventory')
+            require(self.role_inventory(peer) == self.expected_roles[peer], 'home final ordered role inventory')
         require(self.sentinel.contacts == 0, 'denied contact at finish')
         (self.directory / 'visited.json').write_text(json.dumps(self.visited) + '\n')
 
@@ -208,7 +225,7 @@ async def trial(binary, out, reverse):
 async def refusal(binary, out, mode):
     async with HomeCase(binary, out) as case:
         case.expected_contacts = 1
-        case.expected_roles = ['list']
+        case.expected_roles = {peer: ['list'] for peer in case.peers}
         await case.wait(lambda: case.tty.screen.row_text(case.tty.screen.grid[-1]).rstrip() == 'g newest · q quit · [/] pages' and 'list pending' in case.tty.screen.text(), 'refusal bootstrap')
         for peer in case.peers:
             peer.gate.set()
@@ -233,12 +250,159 @@ async def refusal(binary, out, mode):
             require(raw.rfind(b'home list resolution failed') > raw.rfind(b'\x1b[?1049l'), 'diagnostic before terminal restoration')
         require(all((not peer.by_role('feed') for peer in case.peers)), 'failed or canceled list created note demand')
 
+async def author_detour(binary, out):
+    async with HomeCase(binary, out, author_detour=True) as case:
+        first, second = case.peers
+        root, reply = F['root'], F['reply']
+        by_text = {row['content']: row for row in F['notes']}
+        home_note, retired_note = by_text['HB034'], by_text['HB035']
+        next_author = F['during']
+        require(ordered([home_note, retired_note, root], [root['pubkey']]) == [root, home_note, retired_note]
+                and home_note['created_at'] == root['created_at'], 'author fixture tie order changed')
+        require(next_author['pubkey'] == F['authors'][1] != root['pubkey'],
+                'second author fixture scope changed')
+        thread_role = 'author-thread:' + root['id']
+        case.expected_roles = {first: ['list', 'feed', 'author', thread_role, 'author'],
+                               second: ['list', 'feed']}
+        await case.lists()
+        case.tty.resize(24, 80)
+        screen = case.tty.screen
+
+        def frame(event, heading, *, back=False):
+            header = screen.row_text(screen.grid[0]).rstrip()
+            footer = screen.row_text(screen.grid[-1]).rstrip()
+            if (not header.startswith(heading) or not re.search(r'\bq quit\b', footer)
+                    or (back and not re.search(r'\bb(?:/Esc)? back\b', footer))):
+                return False
+            try:
+                completed_selection(screen, case.tty.raw, event)
+            except ta.Failure:
+                return False
+            return True
+
+        def author_frame(event):
+            header = screen.row_text(screen.grid[0]).rstrip()
+            return (header.startswith('Pipsqueak / ')
+                    and re.search(r'\bauthor ' + event['pubkey'][:12] + r'\b', header)
+                    and frame(event, header, back=True))
+
+        def press(key):
+            case.tty.send(key.encode())
+            first.events.append(('observation', ['key', key]))
+
+        await second.deliver('feed', 'EVENT', home_note)
+        for peer in case.peers:
+            await peer.deliver('feed', 'EOSE')
+        home_heading = 'Pipsqueak / home owner ' + F['owner'][:12]
+        await case.wait(lambda: frame(home_note, home_heading), 'selected verified primary before author')
+        case.ui()
+        require(all(case.role_inventory(peer) == ['list', 'feed'] for peer in case.peers),
+                'author or thread demand before explicit action')
+        primary = {peer: peer.by_role('feed') for peer in case.peers}
+
+        def primary_open():
+            require(all(peer.by_role('feed') == (ws, ident) and ident not in peer.closes
+                        for peer, (ws, ident) in primary.items()), 'original home feed retired during author detour')
+
+        async def open_author(event, label):
+            previous = first.by_role('author')
+            press('u')
+            case.author_key = event['pubkey']
+            await case.wait(lambda: first.by_role('author') is not None
+                            and first.by_role('author') != previous, label)
+            socket, ident = first.by_role('author')
+            require(socket is primary[first][0], 'author did not reuse first home feed connection')
+            return socket, ident
+
+        author_socket, author_id = await open_author(home_note, 'explicit author request on first source')
+        await first.deliver('author', 'EVENT', home_note)
+        await case.wait(lambda: author_frame(home_note), 'author opens at selected verified note')
+        require(root['content'] not in screen.text(), 'author root appeared before its signed delivery')
+        await first.deliver('author', 'EVENT', root)
+        await first.deliver('author', 'EOSE')
+        await case.wait(lambda: author_frame(home_note) and root['content'] in screen.text(),
+                        'earlier tie-break arrival leaves author selection unchanged')
+        press('k')
+        await case.wait(lambda: author_frame(root), 'newer author note selected before thread')
+        case.capture('author')
+        primary_open()
+        require(author_id not in first.closes, 'author follow closed before thread action')
+        require(case.role_inventory(first) == ['list', 'feed', 'author'], 'thread demand before explicit action')
+
+        press('n')
+        case.author_thread_root = root['id']
+        await case.wait(lambda: first.by_role(thread_role), 'explicit finite author thread on first source')
+        thread_socket, thread_id = first.by_role(thread_role)
+        require(thread_socket is author_socket, 'author thread did not reuse first home feed connection')
+        await first.deliver(thread_role, 'EVENT', reply)
+        thread_heading = 'Pipsqueak / nested replies · root ' + root['id'][:12]
+        await case.wait(lambda: frame(root, thread_heading, back=True) and reply['content'] in screen.text(),
+                        'selected author thread root and signed cross-author reply')
+        press('j')
+        await case.wait(lambda: frame(reply, thread_heading, back=True)
+                        and ta.primary_new(screen.text()) is not None, 'selected reply before primary arrival')
+        initial_new = ta.primary_new(screen.text())
+        await second.deliver('feed', 'EVENT', next_author)
+        await case.wait(lambda: frame(reply, thread_heading, back=True)
+                        and ta.primary_progress(screen.text(), initial_new + 1),
+                        'primary progresses with reply still selected')
+        case.capture('author-thread')
+        require(thread_id not in first.closes and author_id not in first.closes,
+                'scoped demand closed before thread EOSE')
+        await first.deliver(thread_role, 'EOSE')
+        await case.wait(lambda: thread_id in first.closes and frame(reply, thread_heading, back=True),
+                        'finite author thread closes at EOSE with reply retained')
+        case.author_thread_root = None
+
+        press('b')
+        await case.wait(lambda: author_frame(root), 'first back restores selected author root')
+        require(author_id not in first.closes, 'first back retired author follow')
+        primary_open()
+        case.capture('author-return')
+        await first.deliver(thread_role, 'EVENT', F['stale'])
+
+        press('b')
+        case.author_key = None
+        await case.wait(lambda: author_id in first.closes and frame(home_note, home_heading)
+                        and next_author['content'] in screen.text(),
+                        'second back retires author and restores original home selection')
+        primary_open()
+        case.capture('home-return')
+
+        press('g')
+        await case.wait(lambda: frame(next_author, home_heading), 'second author note selected in home')
+        # The live event follows the retired author event on the same connection.
+        await first.deliver('author', 'EVENT', retired_note)
+        await first.deliver('feed', 'EVENT', F['after'])
+        await case.wait(lambda: frame(next_author, home_heading) and F['after']['content'] in screen.text(),
+                        'original home continues after retired author callback')
+        require(retired_note['content'].encode() not in case.tty.raw, 'retired author note rendered')
+        require(case.role_inventory(first) == ['list', 'feed', 'author', thread_role],
+                'author demand before second explicit action')
+        _, next_author_id = await open_author(next_author, 'second selected author request on first source')
+        await first.deliver('author', 'EVENT', next_author)
+        await first.deliver('author', 'EOSE')
+        await case.wait(lambda: author_frame(next_author), 'second author opens at its selected verified note')
+        require(next_author_id not in first.closes, 'second author closed before back')
+        case.capture('second-author')
+
+        press('b')
+        case.author_key = None
+        await case.wait(lambda: next_author_id in first.closes and frame(next_author, home_heading),
+                        'second author closes and preserves second home selection')
+        primary_open()
+        await case.finish()
+        require(F['stale']['content'].encode() not in case.tty.raw, 'retired author thread note rendered')
+        require(retired_note['content'].encode() not in case.tty.raw, 'retired author note rendered')
+
+
 async def run(binary, out):
     out = Path(out)
     out.mkdir()
     (out / 'binding.json').write_text(json.dumps(dict(binary=binary, sha256=hashlib.sha256(Path(binary).read_bytes()).hexdigest(), fixture=hashlib.sha256((P / 'fixtures/home.json').read_bytes()).hexdigest())) + '\n')
     cases = [('forward', lambda: trial(binary, out / 'forward', False)), ('reverse', lambda: trial(binary, out / 'reverse', True))]
     cases.extend(((mode, lambda mode=mode: refusal(binary, out / mode, mode)) for mode in ['cancel', 'unreadable', 'closed']))
+    cases.append(('author-detour', lambda: author_detour(binary, out / 'author-detour')))
     results = []
     for name, case in cases:
         try:

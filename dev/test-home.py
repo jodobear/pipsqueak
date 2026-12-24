@@ -1,8 +1,8 @@
 """Portable altered-wire and independent retained-order controls."""
 import copy
 import unittest
-from home_checks import request_role, ordered, selected, visible_rows
-from terminal_vt import Cell, Screen
+from home_checks import completed_selection, request_role, ordered, selected, visible_rows
+from terminal_vt import Cell, Failure, Screen
 OWNER = 'a' * 64
 AUTHORS = ['b' * 64, 'c' * 64]
 ROOT = 'd' * 64
@@ -35,6 +35,48 @@ class HomeChecks(unittest.TestCase):
             with self.subTest(query=query), self.assertRaises(Exception):
                 request_role(['REQ', 'id', query], OWNER, AUTHORS, {ROOT})
 
+    def test_author_roles_require_separate_explicit_actions(self):
+        author = ['REQ', 'a1', dict(authors=[AUTHORS[0]], kinds=[1], limit=50)]
+        thread = ['REQ', 't1', {'#e': [ROOT], 'kinds': [1], 'limit': 50}]
+        with self.assertRaisesRegex(Failure, 'exact frozen home feed scope'):
+            request_role(author, OWNER, AUTHORS, set(), source=0)
+        with self.assertRaisesRegex(Failure, 'selected verified home root'):
+            request_role(thread, OWNER, AUTHORS, set(), source=0, author=AUTHORS[0])
+        with self.assertRaisesRegex(Failure, 'selected verified home root'):
+            request_role(thread, OWNER, AUTHORS, set(), source=0, author_root=ROOT)
+        self.assertEqual(request_role(author, OWNER, AUTHORS, set(), source=0, author=AUTHORS[0]),
+                         'author')
+        self.assertEqual(request_role(thread, OWNER, AUTHORS, set(), source=0,
+                                      author=AUTHORS[0], author_root=ROOT),
+                         'author-thread:' + ROOT)
+
+    def test_author_follow_rejects_wrong_scope_after_action(self):
+        for edits in [dict(authors=[AUTHORS[1]]), dict(authors=[AUTHORS[0], OWNER]),
+                      dict(limit=51), dict(kinds=[0]), dict(since=0)]:
+            query = dict(authors=[AUTHORS[0]], kinds=[1], limit=50)
+            query.update(edits)
+            with self.subTest(query=query), self.assertRaises(Failure):
+                request_role(['REQ', 'a1', query], OWNER, AUTHORS, set(), source=0,
+                             author=AUTHORS[0])
+
+    def test_author_thread_rejects_wrong_scope_after_action(self):
+        for edits in [{'#e': ['e' * 64]}, {'#e': [ROOT, 'e' * 64]}, {'limit': 51},
+                      {'kinds': [0]}, {'authors': [AUTHORS[0]]}]:
+            query = {'#e': [ROOT], 'kinds': [1], 'limit': 50}
+            query.update(edits)
+            with self.subTest(query=query), self.assertRaises(Failure):
+                request_role(['REQ', 't1', query], OWNER, AUTHORS, set(), source=0,
+                             author=AUTHORS[0], author_root=ROOT)
+
+    def test_author_and_thread_interest_reject_second_source(self):
+        for query, reason in [
+            (dict(authors=[AUTHORS[0]], kinds=[1], limit=50), 'author follow only on first home source'),
+            ({'#e': [ROOT], 'kinds': [1], 'limit': 50}, 'author thread only on first home source'),
+        ]:
+            with self.subTest(query=query), self.assertRaisesRegex(Failure, reason):
+                request_role(['REQ', 'id', query], OWNER, AUTHORS, set(), source=1,
+                             author=AUTHORS[0], author_root=ROOT)
+
     def test_order_scope_and_duplicate_ids_are_independent_of_offer_order(self):
         rows = [dict(id=f'{i:064x}', pubkey=AUTHORS[i % 2], kind=1, created_at=100 + i // 2, content=f'H{i}') for i in range(66)]
         wanted = sorted(rows, key=lambda event: (-event['created_at'], event['id']))
@@ -48,6 +90,23 @@ class HomeChecks(unittest.TestCase):
             ordered(rows + [dict(rows[0], content='altered same ID')], AUTHORS)
         with self.assertRaises(Exception):
             ordered([dict(rows[0], created_at=True)], AUTHORS)
+
+    def test_completed_frame_must_match_its_selected_id(self):
+        screen = Screen(8, 80)
+        event = dict(id=ROOT, content='HC000')
+        frame = ('\x1b[H\x1b[2J\x1b[2;1Hselected ' + ROOT[:12]
+                 + '\x1b[3;1H\x1b[7m> by selected\x1b[0m\x1b[4;1HHC000\x1b[8;1Hq quit').encode()
+        reset = b'\x1b[0m'
+        screen.feed(frame)
+        with self.assertRaisesRegex(Failure, 'selected note frame is incomplete'):
+            completed_selection(screen, frame, event)
+        screen.feed(reset)
+        completed_selection(screen, frame + reset, event)
+
+        wrong_id = frame.replace(ROOT[:12].encode(), AUTHORS[0][:12].encode()) + reset
+        screen.feed(wrong_id)
+        with self.assertRaisesRegex(Failure, 'selected home ID differs'):
+            completed_selection(screen, wrong_id, event)
 
     def test_narrow_selection_requires_the_note_own_reverse_metadata(self):
         screen = Screen(8, 13)
