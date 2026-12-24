@@ -250,7 +250,7 @@ mod tests {
     }
     #[test]
     fn held_bracket_preserves_next_key_and_fresh_escape() {
-        for next in [b'q', b']', b'j'] {
+        for next in *b"q]j" {
             let mut mouse = Mouse::default();
             assert_eq!(send(&mut mouse, b"[", stamp(1)), vec![Input::Byte(b'[')]);
             send(&mut mouse, b"\x1b", stamp(1));
