@@ -3,6 +3,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import copy
+import json
 from pathlib import Path
 import runpy
 import unittest
@@ -10,7 +11,7 @@ from unittest.mock import patch
 
 from shared.passed_pr import decide, inventory
 from shared.scope import check_guidance, guidance, git
-from shared.test_passed_pr import BASE, COMPARE, HEAD, JOBS, MERGE, PULLS, RUNS, PassedPr, receipt
+from shared.test_passed_pr import BASE, COMPARE, HEAD, JOBS, MERGE, PULLS, RUNS, TESTED, TREE, PassedPr, receipt
 from shared import test_scope
 
 DEV = Path(__file__).resolve().parent
@@ -89,7 +90,7 @@ class Pipsqueak(unittest.TestCase):
         checks = (DEV.parent / ".github/workflows/native.yml").read_text()
         jobs = [line[2:-1] for line in checks.split("jobs:\n", 1)[1].splitlines()
                 if line.startswith("  ") and not line.startswith("   ") and line.endswith(":")]
-        self.assertCountEqual(jobs, ["guidance", "native", "terminal-harness"])
+        self.assertCountEqual(jobs, ["guidance", "native", "terminal-normal", "terminal-optimized"])
         expected = ("checks / native", "checks / Terminal harness controls (normal)",
                     "checks / Terminal harness controls (optimized)")
         self.assertEqual(CHECKS, expected)
@@ -99,7 +100,7 @@ class Pipsqueak(unittest.TestCase):
         self.assertIn("needs.plan.outputs.scope == 'guidance'", ci)
         self.assertIn('git checkout --detach "$BEFORE"', ci)
         self.assertIn('test "$CHECK_RESULT" = success', ci)
-        self.assertEqual(checks.count("!inputs.guidance"), 2)
+        self.assertEqual(checks.count("!inputs.guidance"), 3)
         for command in ("dev/check-terminal", "dev/check-thread", "dev/check-reconnect",
                         "dev/check-restart", "dev/check-hierarchy", "dev/check-mouse",
                         "dev/check-home", "cargo test --locked", "cargo build --locked --bin pipsqueak",
@@ -149,6 +150,24 @@ class PipsqueakGuidance(test_scope.Guidance):
         changed = guidance(base, merge, head, POLICY["GUIDES"])
         self.assertEqual(set(changed), {"AGENTS.md"})
         check_guidance(merge, changed, POLICY["GUIDES"], POLICY["LINKS"])
+        # Bind the reuse receipt to the very same committed guidance decision.
+        tree = git("rev-parse", f"{head}^{{tree}}").strip()
+        text = json.dumps(receipt(POLICY["WORKFLOW"], CHECKS, prose=True))
+        for old, new in ((BASE, base), (HEAD, head), (MERGE, merge), (TESTED, merge), (TREE, tree)):
+            text = text.replace(old, new)
+        data = json.loads(text)
+        comparison = f"repos/o/r/compare/{base}...{merge}"
+        patch = git("diff", base, merge, "--", "AGENTS.md")
+        patch = patch[patch.index("@@"):].rstrip("\n")
+        data[comparison]["files"] = [{"filename": "AGENTS.md", "status": "modified",
+                                       "changes": sum(line.startswith(("+", "-")) for line in patch.splitlines()),
+                                       "patch": patch}]
+        self.assertTrue(decide(data.__getitem__, "o/r", merge, base,
+                               POLICY["WORKFLOW"], CHECKS, guides=changed)[0])
+        jobs = next(value for key, value in data.items() if key.endswith("/jobs?per_page=100"))
+        next(job for job in jobs["jobs"] if job["name"] == "checks / Guidance")["conclusion"] = "skipped"
+        self.assertFalse(decide(data.__getitem__, "o/r", merge, base,
+                                POLICY["WORKFLOW"], CHECKS, guides=changed)[0])
         with self.assertRaisesRegex(ValueError, "unreviewed external link"):
             check_guidance(merge, changed, POLICY["GUIDES"], set())
 

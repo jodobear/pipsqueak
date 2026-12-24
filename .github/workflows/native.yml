@@ -34,25 +34,29 @@ jobs:
 
   # Python only. Each mode gets its own machine because the thread suite needs
   # a fixed port and the terminal suite has short deadlines.
-  terminal-harness:
+  terminal-normal:
+    name: Terminal harness controls (normal)
     if: github.event_name != 'pull_request' || !inputs.guidance
-    name: Terminal harness controls (${{ matrix.mode }})
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - mode: normal
-            python: python3 -B
-          - mode: optimized
-            python: python3 -O -B
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - run: ${{ matrix.python }} dev/test-terminal.py
-      - run: ${{ matrix.python }} dev/test-thread.py
+      - run: python3 -B dev/test-terminal.py
+      - run: python3 -B dev/test-thread.py
+
+  terminal-optimized:
+    name: Terminal harness controls (optimized)
+    if: github.event_name != 'pull_request' || !inputs.guidance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: python3 -O -B dev/test-terminal.py
+      - run: python3 -O -B dev/test-thread.py
 
   native:
     if: github.event_name != 'pull_request' || !inputs.guidance
