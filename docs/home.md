@@ -95,23 +95,31 @@ secondary in ordinary author mode keeps its existing rules.
 
 The author starts at the chosen note when retained. Its selection and retained
 pages are independent. Primary arrivals continue in the same store. Back preserves
-the home selection, retained anchor and arrival count. New notes above a pinned
+the home selection, retained page anchor, usable selected-row offset and arrival
+count. The selected ID and ordering key remain the departure basis while hidden,
+including if that ID temporarily disappears and returns. Inserting a note between
+the page anchor and selection adjusts the display start instead of moving the
+selected row. A changed grid uses the nearest available row. New notes above a pinned
 anchor stay reachable with `g`, which returns home newest and clears that count.
-If the home selection or anchor is evicted, the view discloses the loss and uses
+If the home selection or anchor is absent in the current retained snapshot,
+the affected view discloses the loss and uses
 the closest older retained note in timestamp-descending, ID-ascending order. It
 uses the closest newer note only when no older note remains. An empty store has
 no selected note. Local pages cannot establish complete history.
 
 Within the author, Enter/`t` and `n` use the existing finite direct/nested window
 on the original first-source connection only, with
-`{"#e":[SELECTED_NOTE_ID],"kinds":[1],"limit":50}`. Replies may have other authors.
+`{"#e":[SELECTED_NOTE_ID],"kinds":[1],"limit":50}`. Replies may have other authors. If the original first session ends, an author
+thread is refused rather than opening a replacement socket or using another
+source. Ordinary `--author` reconnect rules are unchanged.
 Back first leaves the thread, then closes the author. `g` closes both and returns
 home newest. A stale or missing selection cannot authorize a request. Closed
 views ignore callbacks, even after reopening the same author.
 
 Each explicit `u` has the configured duration from that action through local SDK
 admission. The dedicated transport stays inert until a timely grant is accepted.
-Failed or withdrawn staging starts no socket. An accepted author remains active
+Admission and withdrawal compete for one state. A withdrawn stage cannot rearm;
+failed or withdrawn staging starts no socket. An accepted author remains active
 until close or source failure. It never silently retries. Another author waits
 for the old driver to join. Source outcomes remain scoped to the author.
 

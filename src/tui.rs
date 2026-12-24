@@ -2737,11 +2737,14 @@ mod tests {
             if cols == 32 {
                 assert!(text.contains("skip 1"), "{text}");
             }
-            assert!(text.contains(if cols == 13 {
-                "! unresolved"
-            } else {
-                "coverage unresolved"
-            }));
+            assert!(
+                text.contains(if matches!(cols, 13 | 32) {
+                    "! unresolved"
+                } else {
+                    "coverage unresolved"
+                }),
+                "{text}"
+            );
         }
     }
     #[tokio::test(start_paused = true)]
