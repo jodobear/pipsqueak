@@ -479,18 +479,50 @@ fn home_refresh_healthy_tiny_and_two_row_failure_keeps_quit_and_attempt() {
                 "Refresh failed: refused"
             }
             .into();
-            for (columns, lines) in [(80, 2), (32, 2), (20, 2), (13, 2), (13, 8)] {
-                let text = String::from_utf8(frame(&view, columns, lines)).unwrap();
-                assert!(text.contains("q quit"), "{columns}x{lines}: {text}");
-                assert!(
-                    text.contains(if pending { "pending" } else { "failed" })
-                        || text.contains(if pending { "r ..." } else { "r err" }),
-                    "{columns}x{lines}: {text}"
-                );
-                if ended && lines == 8 {
-                    assert!(text.contains("Source ended"));
+            for full_note in [false, true] {
+                view.full_note = full_note;
+                for (columns, lines) in [(80, 2), (32, 2), (20, 2), (13, 2), (13, 8)] {
+                    let text = String::from_utf8(frame(&view, columns, lines)).unwrap();
+                    assert!(
+                        text.contains("q quit"),
+                        "{columns}x{lines} full={full_note}: {text}"
+                    );
+                    if ended && columns == 13 && lines == 2 {
+                        assert!(
+                            text.contains(if pending {
+                                "q quit E r…"
+                            } else {
+                                "q quit E r!"
+                            }),
+                            "{text}"
+                        );
+                    } else if ended && columns == 20 && lines == 2 {
+                        assert!(
+                            text.contains(if pending {
+                                "ended r ... q quit"
+                            } else {
+                                "ended r err q quit"
+                            }),
+                            "{text}"
+                        );
+                    } else {
+                        assert!(
+                            text.contains(if pending { "pending" } else { "failed" })
+                                || text.contains(if pending { "r ..." } else { "r err" }),
+                            "{columns}x{lines}: {text}"
+                        );
+                    }
+                    if ended && lines == 8 {
+                        assert!(text.contains("Source ended"));
+                    }
                 }
             }
         }
     }
+    view.home = None;
+    view.refresh_pending = false;
+    view.refresh_failure.clear();
+    view.ended_sources.clear();
+    assert!(shortcuts(&view, &view, 79).contains("Full note"));
+    assert!(!shortcuts(&view, &view, 79).contains("r err"));
 }

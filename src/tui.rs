@@ -1276,6 +1276,19 @@ fn shortcuts(feed: &View, view: &View, width: usize) -> String {
     if feed.editor.as_ref().is_some_and(Editor::active) {
         return first_fit(&["Esc cancel · Ctrl-C quit", "Esc cancel", "Esc"]);
     }
+    if feed.thread.is_none()
+        && feed.secondary.is_none()
+        && feed.home.is_some()
+        && width < 32
+        && (!feed.refresh_failure.is_empty() || feed.refresh_pending)
+    {
+        let failed = !feed.refresh_pending;
+        return first_fit(if failed {
+            &["q quit · r failed", "q quit r err", "q quit", "q"]
+        } else {
+            &["q quit · r pending", "q quit r ...", "q quit", "q"]
+        });
+    }
     if view.full_note {
         return first_fit(&[
             "Full note · J/K scroll · v/b/Esc back · q quit",
@@ -1300,18 +1313,6 @@ fn shortcuts(feed: &View, view: &View, width: usize) -> String {
     }
     let thread = feed.thread.is_some();
     let back = thread || feed.secondary.is_some();
-    if !back
-        && feed.home.is_some()
-        && width < 32
-        && (!feed.refresh_failure.is_empty() || feed.refresh_pending)
-    {
-        let failed = !feed.refresh_pending;
-        return first_fit(if failed {
-            &["q quit · r failed", "q quit r err", "q quit", "q"]
-        } else {
-            &["q quit · r pending", "q quit r ...", "q quit", "q"]
-        });
-    }
     let author = feed.secondary_author.is_some() && feed.secondary.is_none();
     let history = feed.manual_history && !feed.history_ended && feed.history != "pending";
     let selected = view
@@ -1479,8 +1480,20 @@ fn refresh_status(feed: &View, columns: usize, compact_quit: bool) -> String {
         if compact_quit {
             choices.extend([
                 format!("Source ended · {full} · q quit"),
-                format!("ended {short} q quit"),
-                packed.into(),
+                format!(
+                    "ended {} q quit",
+                    if feed.refresh_pending {
+                        "r ..."
+                    } else {
+                        "r err"
+                    }
+                ),
+                if feed.refresh_pending {
+                    "q quit E r…"
+                } else {
+                    "q quit E r!"
+                }
+                .into(),
             ]);
         } else {
             choices.extend([format!("Source ended · {full}"), "Source ended".into()]);

@@ -184,3 +184,10 @@ peers together before explicit shutdown. Neither KeepingAlive nor initial or
 coalesced Dormant proves remote CLOSE receipt. Cleanup errors remain errors. At very narrow widths the footer uses `q quit r err`
 for a failed attempt or `q quit r ...` while pending, preserving the source outcome
 on the status row.
+
+With only two rows, the warning and quit take priority. At 20 columns an ended
+source plus refresh attempt uses `ended r err q quit` or `ended r ... q quit`.
+At 13 columns, `q quit E r!` means source ended and refresh failed;
+`q quit E r…` means source ended and refresh pending. These compact hints also
+apply while a full note is open during that attempt. Ordinary and offline
+full-note controls are unchanged.
