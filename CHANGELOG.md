@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- Give wide feeds a separate reading pane at 120 columns and 12 rows or larger.
+  Keep existing selection, keyboard commands, source warnings and narrow layouts.
+  A final partial card includes metadata and at least one body line.
+
 - Add `--offline DIR --tui` for a trusted private immutable single-author fixture.
   Verify the opened checkpoint generation and strict metadata before presentation.
   Local pages, full notes and quit do not grant network or save permission.
