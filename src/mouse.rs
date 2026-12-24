@@ -163,6 +163,13 @@ mod tests {
         assert!(send(&mut mouse, b"23;9M", stamp(1)).is_empty());
     }
     #[test]
+    fn an_intervening_invalid_frame_cannot_become_valid_again() {
+        let mut mouse = Mouse::default();
+        send(&mut mouse, b"\x1b[<0;", stamp(1));
+        send(&mut mouse, b"23;", None);
+        assert!(send(&mut mouse, b"9M", stamp(1)).is_empty());
+    }
+    #[test]
     fn invalid_button_release_coordinates_and_tails_are_inert() {
         for bytes in [
             b"\x1b[<0;0;1M".as_slice(),

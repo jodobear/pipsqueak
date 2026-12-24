@@ -1878,7 +1878,7 @@ async fn interact(
                                 if approved { return Ok(()); }
                             }
                         }
-                        if consume_input(&bytes[..n], &mut keys, &mut mouse, &mut projection.view.borrow_mut(), size, InputFrame { rendered: rendered, pending: pending.is_some(), hits: &hits }) {
+                        if consume_input(&bytes[..n], &mut keys, &mut mouse, &mut projection.view.borrow_mut(), size, InputFrame { rendered, pending: pending.is_some(), hits: &hits }) {
                             return Ok(());
                         }
                         read_last = true;
@@ -2369,7 +2369,7 @@ mod tests {
                 (120, 28),
                 InputFrame {
                     rendered: Some(((120, 28), generation)),
-                    pending: pending,
+                    pending,
                     hits: &painted.hits,
                 },
             );
@@ -2488,9 +2488,9 @@ mod tests {
         assert_eq!(view.selected, selected);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn fragmented_mouse_then_standalone_approval_never_saves() {
-        let projection = Projection::default();
+        let mut projection = Projection::default();
         projection.view.borrow_mut().editor = Some(draft_editor());
         projection.timeline(&page(&notes())).unwrap();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2514,11 +2514,18 @@ mod tests {
         }
         assert!(projection.view.borrow().cached);
         tx.send(b"ctest\r".to_vec()).unwrap();
-        for _ in 0..4 {
-            assert!(futures::poll!(ui.as_mut()).is_pending());
+        let review = async {
+            while let Some(bytes) = emitted.recv().await {
+                if String::from_utf8(bytes).unwrap().contains("Ctrl-Y save") {
+                    return;
+                }
+            }
+            panic!("frame observer closed");
+        };
+        tokio::select! {
+            result=&mut ui=>panic!("premature UI exit {result:?}"),
+            result=tokio::time::timeout(Duration::from_secs(1),review)=>result.expect("review frame never started"),
         }
-        let review = emitted.try_recv().unwrap();
-        assert!(String::from_utf8(review).unwrap().contains("Ctrl-Y save"));
         terminal.writes.add_permits(1);
         for _ in 0..4 {
             assert!(futures::poll!(ui.as_mut()).is_pending());
@@ -2545,6 +2552,160 @@ mod tests {
             .unwrap()
             .finish()
             .unwrap();
+    }
+
+    #[test]
+    fn mouse_cannot_splice_a_paste_terminator_or_open_from_legacy_coordinates() {
+        for chunks in [false, true] {
+            for tail in [b"t".as_slice(), b"ctest\r"] {
+                let mut view = View {
+                    cached: true,
+                    editor: Some(draft_editor()),
+                    ..Default::default()
+                };
+                view.timeline(&page(&notes()));
+                let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+                view.commands = Some(tx);
+                let selected = view.selected.clone();
+                let mut keys = Keys::default();
+                let mut mouse = mouse::Mouse::default();
+                let generation = view.generation;
+                let painted = paint(&view, None, 120, 28);
+                let mut bytes = b"\x1b[200~\x1b[20\x1b[<0;23;9M1~".to_vec();
+                bytes.extend_from_slice(tail);
+                let size = if chunks { 1 } else { bytes.len() };
+                for part in bytes.chunks(size) {
+                    assert!(!consume_input(
+                        part,
+                        &mut keys,
+                        &mut mouse,
+                        &mut view,
+                        (120, 28),
+                        InputFrame {
+                            rendered: Some(((120, 28), generation)),
+                            pending: false,
+                            hits: &painted.hits
+                        }
+                    ));
+                }
+                assert!(
+                    rx.try_recv().is_err(),
+                    "mouse report spliced pasted thread command"
+                );
+                assert!(
+                    !view.editor.as_ref().unwrap().active(),
+                    "pasted text opened editor before real terminator"
+                );
+                assert_eq!(view.selected, selected);
+                consume_input(
+                    b"\x1b[201~c",
+                    &mut keys,
+                    &mut mouse,
+                    &mut view,
+                    (120, 28),
+                    InputFrame {
+                        rendered: None,
+                        pending: false,
+                        hits: &[],
+                    },
+                );
+                assert!(
+                    view.editor.as_ref().unwrap().active(),
+                    "independent c after real paste end"
+                );
+            }
+        }
+        for sequence in [b"\x1b[M t$".as_slice(), b"\x1b[M q$", b"\x1b[M c$"] {
+            let mut view = View::default();
+            view.timeline(&page(&notes()));
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+            view.commands = Some(tx);
+            let mut keys = Keys::default();
+            let mut mouse = mouse::Mouse::default();
+            for byte in sequence {
+                assert!(!consume_input(
+                    &[*byte],
+                    &mut keys,
+                    &mut mouse,
+                    &mut view,
+                    (120, 28),
+                    InputFrame {
+                        rendered: None,
+                        pending: false,
+                        hits: &[]
+                    }
+                ));
+            }
+            assert!(rx.try_recv().is_err(), "legacy coordinate activated thread");
+        }
+    }
+
+    #[test]
+    fn mouse_keeps_only_one_deferred_escape_with_a_saturated_queue() {
+        let mut view = View::default();
+        view.timeline(&page(&notes()));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+        view.commands = Some(tx.clone());
+        let mut keys = Keys::default();
+        let mut mouse = mouse::Mouse::default();
+        let mut first = vec![b'b'; 254];
+        first.push(27);
+        consume_input(
+            &first,
+            &mut keys,
+            &mut mouse,
+            &mut view,
+            (120, 28),
+            InputFrame {
+                rendered: None,
+                pending: false,
+                hits: &[],
+            },
+        );
+        assert_eq!(tx.capacity(), 2);
+        consume_input(
+            &[27],
+            &mut keys,
+            &mut mouse,
+            &mut view,
+            (120, 28),
+            InputFrame {
+                rendered: None,
+                pending: false,
+                hits: &[],
+            },
+        );
+        assert_eq!(
+            tx.capacity(),
+            1,
+            "prior Escape must resolve before deferring another"
+        );
+        let prefix = mouse.expire(false);
+        keys.consume_sized(&prefix, &mut view, 120);
+        keys.escape(&mut view);
+        assert_eq!(tx.capacity(), 0);
+        for _ in 0..256 {
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                crate::thread::Command::Close
+            ));
+        }
+        assert!(!consume_input(
+            b"t",
+            &mut keys,
+            &mut mouse,
+            &mut view,
+            (120, 28),
+            InputFrame {
+                rendered: None,
+                pending: false,
+                hits: &[]
+            }
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            crate::thread::Command::Open { .. }
+        ));
     }
 
     fn draft_editor() -> Editor {
