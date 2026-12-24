@@ -76,11 +76,8 @@ exhaustion end traversal without another key. Explicit repair remains inside the
 same request budget and deadline. Without this flag, startup traversal stays
 automatic. Local `[`/`]` navigation never grants a history request. Headless
 writers reject manual mode; library callers must use `run_tui` for that mode.
-The public runtime entry point determines writer behavior. `run` and
-`run_with_commands` keep newest-50 JSONL snapshots and immediate configured
-secondary demand even if their parsed config includes the CLI's `--tui` flag.
-`run_tui` keeps cached secondary rows and waits for `a`, with its profile watch
-active, even when its config omits that routing flag. See the [library example](../examples/library-tui.rs).
+Rust hosts select output behavior through the
+[library entry point](ARCHITECTURE.md#current-implementation), not the CLI routing flag.
 
 First configured relay is primary. Live admissions finish before history starts;
 live/profile reads keep running while history waits. The same SDK store feeds

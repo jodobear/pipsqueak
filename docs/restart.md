@@ -143,11 +143,16 @@ Any future attempt needs a new grant.
 
 ## Executable acceptance
 
-Headless `checkpoint_` tests exercise live save and second-process restore,
-exact relay sightings, fresh current demand, invalid input before contact,
-no-clobber failure without `stopped`, bounded load and hidden profile-rank
-continuity. `python3 -B dev/check-restart --out NEW_PRIVATE_DIR -- BINARY`
-independently exercises two actual TUI processes, signed post-EOSE arrival,
-restored frame before relay handshake/event release, fresh requests, socket retirement and terminal
-restoration. Native CI and committed SDK replay run it alongside existing
-secondary/thread/reconnect, stalled-output and stop controls.
+Run from the repository root with the pinned toolchain. Use synthetic local
+state and owned loopback peers; no public relay or real keys are needed.
+
+```sh
+cargo test --locked --test headless checkpoint_
+python3 -B dev/check-restart --out NEW_PRIVATE_DIR -- BINARY
+```
+
+Build and select `BINARY` using [Cargo JSON](terminal-checks.md). The output
+directory must be new. A failed check exits nonzero; inspect its diagnostics
+before removing owned scratch. Native CI and committed SDK replay include
+these checks. Keep live save/restore observations separate from proof of durable
+storage after abrupt termination; the failure limits above still apply.
