@@ -123,6 +123,9 @@ Each chosen home source learns the owner and selected follow set. Finite home
 ignores stdin, including EOF and stop. Ctrl-C cancels. Its home-end must be final;
 a missing terminal means incomplete. Add --tui for a frozen-list live feed until q.
 No owner profiles, discovery, automatic list refresh or home persistence.
+In live home, u explicitly opens the selected verified note's author on a new
+connection to the first configured source only. That source learns the author.
+No profile, history or reconnect. b/Escape returns; g returns home newest.
 In --author mode, live feed runs until stop or EOF on stdin.
 With --author --tui press q to quit.
 --offline DIR --tui reads one trusted private immutable local fixture generation.

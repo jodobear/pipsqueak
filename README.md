@@ -129,6 +129,9 @@ cancel a preview. Ctrl-C cancels. See [bounds, parts and incomplete results](doc
 With `--author`, add `--tui` to either source mode. Requires terminal stdin/stdout. Both use
 the same verified ingestion and canonical ordering.
 Initially shows up to 50 newest retained notes.
+Live home also accepts explicit `u` to view the selected note's author on a new
+connection to the first configured source. That source learns the author. No
+profile, history or reconnect request is added. See [home mode](docs/home.md#explicit-author-view).
 For loopback `--author` reads, cache verification precedes terminal setup. Cached note text reaches terminal
 before first network contact. Headless invocation and JSONL stay available
 without `--tui`.

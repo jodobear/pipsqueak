@@ -1,15 +1,18 @@
 //! Explicit live-home author detours. One staged source, shared active store.
-use crate::{Filter, Live, ReadMode, Result, STORE_EVENTS};
+use crate::{Filter, Live, ReadMode, Result, STORE_EVENTS, Socket};
 use applecider::{
     event::VerifiedEvent,
-    relay::{ReadRelayFactory, RelayPool},
+    relay::{
+        PoolConfig, ReadRelayError, ReadRelayFactory, Relay, RelayFactory, RelayIdentity, RelayPool,
+    },
     sdk::WebSocketClient,
     store::Timeline,
-    streams::Capacity,
+    streams::{Capacity, Driver},
+    transport::{ConnectionConfig, ConnectionState, WebSocketConfig},
 };
-use futures::StreamExt;
+use futures::{StreamExt, stream::BoxStream};
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use tokio::{
@@ -18,9 +21,56 @@ use tokio::{
     time::Instant,
 };
 
+const IDLE_RETIRE: std::time::Duration = std::time::Duration::from_millis(100);
+const RETIRE_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
+type States = BoxStream<'static, ConnectionState>;
+struct ObservedFactory {
+    inner: ReadRelayFactory,
+    states: Arc<Mutex<Option<States>>>,
+}
+impl RelayFactory for ObservedFactory {
+    type Socket = Socket;
+    type Error = ReadRelayError;
+    fn create(
+        &self,
+        identity: &RelayIdentity,
+        config: &PoolConfig,
+    ) -> std::result::Result<(Relay<Socket>, Driver), Self::Error> {
+        let (relay, driver) = self.inner.create(identity, config)?;
+        // This watches latest state only. It owns no socket demand, frame
+        // subscription or send path. The original read-only codec is unchanged.
+        let states = relay.socket().inner().state();
+        let mut slot = self.states.lock().expect("author state observer poisoned");
+        if slot.is_some() {
+            return Err(ReadRelayError::Denied);
+        }
+        *slot = Some(states);
+        Ok((relay, driver))
+    }
+}
+async fn retire(states: &mut States) -> Result<()> {
+    tokio::time::timeout(RETIRE_LIMIT, async {
+        while let Some(state) = states.next().await {
+            match state {
+                ConnectionState::Dormant
+                | ConnectionState::BackingOff { .. }
+                | ConnectionState::ShuttingDown
+                | ConnectionState::Stopped => return Ok(()),
+                ConnectionState::Open
+                | ConnectionState::KeepingAlive { .. }
+                | ConnectionState::Connecting { .. } => {}
+            }
+        }
+        Err("author state observer ended before retirement".into())
+    })
+    .await
+    .map_err(|_| "author demand retirement timed out after 500 ms")?
+}
+
 pub(crate) enum Update {
     Page(u64, String, Timeline),
     Status(u64, String),
+    Ended(u64, String),
 }
 struct Request {
     generation: u64,
@@ -84,7 +134,7 @@ impl Session {
                 Err(e) => Some(e.to_string()),
             };
             if let Some(error) = error {
-                return Some(Update::Status(
+                return Some(Update::Ended(
                     self.job_generation,
                     format!("Author source failed: {error}"),
                 ));
@@ -154,8 +204,28 @@ async fn run(
         ReadMode::Public => ReadRelayFactory::public(std::slice::from_ref(&url))?,
         ReadMode::Loopback => ReadRelayFactory::loopback(),
     };
-    let (pool, network) = RelayPool::new(factory, mode.pool_config())?;
+    let states = Arc::new(Mutex::new(None));
+    let factory = ObservedFactory {
+        inner: factory,
+        states: states.clone(),
+    };
+    let config = mode.pool_config().with_connection_config(ConnectionConfig {
+        idle_timeout: IDLE_RETIRE,
+        websocket: WebSocketConfig {
+            max_message_size: 65_536,
+            max_frame_size: 65_536,
+            close_timeout: std::time::Duration::from_millis(250),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let (pool, network) = RelayPool::new(factory, config)?;
     let relay = pool.relay(&url)?;
+    let mut states = states
+        .lock()
+        .expect("author state observer poisoned")
+        .take()
+        .ok_or("missing author state observer")?;
     let filter = Filter {
         authors: Some(vec![key.clone()]),
         kinds: Some(vec![1]),
@@ -220,14 +290,13 @@ async fn run(
                     let record = crate::report("author-live", &url, &report);
                     let label = record["end"].as_str().unwrap_or("pending");
                     let detail = record["detail"].as_str().unwrap_or("");
-                    if !send(
-                        &tx,
-                        Update::Status(generation, format!("Author source {label} {detail}")),
-                        &mut stopped,
-                    )
-                    .await
-                        || changed.is_err()
-                    {
+                    let text = format!("Author source {label} {detail}");
+                    let update = if changed.is_err() {
+                        Update::Ended(generation, text)
+                    } else {
+                        Update::Status(generation, text)
+                    };
+                    if !send(&tx, update, &mut stopped).await || changed.is_err() {
                         break;
                     }
                 }
@@ -251,8 +320,16 @@ async fn run(
     admitted.store(false, Ordering::SeqCst);
     drop(pages);
     drop(lease);
+    // KeepingAlive is not an acknowledgment. Let this dedicated socket retire
+    // naturally after its final demand drops, then stop and join the whole pool.
+    let retired = retire(&mut states).await;
     pool.shutdown();
     let drained = network.await;
+    let outcome = match (outcome, retired) {
+        (Err(body), Err(retirement)) => Err(format!("{body}; {retirement}").into()),
+        (Ok(()), Err(retirement)) => Err(retirement),
+        (result, Ok(())) => result,
+    };
     match (outcome, drained) {
         (Err(body), Err(cleanup)) => Err(format!("{body}; author cleanup: {cleanup}").into()),
         (Err(body), Ok(Err(cleanup))) => Err(format!("{body}; author cleanup: {cleanup}").into()),
@@ -305,4 +382,22 @@ pub(crate) async fn admission_trial(
         tx,
     )
     .await
+}
+
+#[cfg(test)]
+pub(crate) async fn retirement_trial(mut states: States) -> Result<()> {
+    retire(&mut states).await
+}
+#[cfg(test)]
+pub(crate) async fn blocked_send_trial() {
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    tx.send(Update::Status(1, "queued".into())).await.unwrap();
+    let (stop, mut stopped) = oneshot::channel();
+    let mut pending = Box::pin(send(&tx, Update::Status(1, "blocked".into()), &mut stopped));
+    assert!(futures::poll!(&mut pending).is_pending());
+    stop.send(()).unwrap();
+    assert!(
+        !pending.await,
+        "blocked author output prevented cancellation"
+    );
 }

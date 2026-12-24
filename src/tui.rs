@@ -76,6 +76,7 @@ struct View {
     pages: crate::pages::Pages,
     secondary_author: Option<String>,
     selected_author: Option<String>,
+    author_ended: bool,
     navigation_notice: String,
     author_timeout: Duration,
     secondary_cache: Option<Timeline>,
@@ -171,6 +172,7 @@ impl View {
         self.pages.pin();
         self.secondary_generation += 1;
         self.selected_author = Some(note.as_event().pubkey.clone());
+        self.author_ended = false;
         let mut child = View {
             selected: Some(note.as_event().id.clone()),
             status: "Author attempt pending on first configured source".into(),
@@ -599,7 +601,9 @@ impl Output for Projection {
     fn author_update(&mut self, update: crate::author::Update) -> Result<()> {
         let mut view = self.view.borrow_mut();
         let generation = match &update {
-            crate::author::Update::Page(g, _, _) | crate::author::Update::Status(g, _) => *g,
+            crate::author::Update::Page(g, _, _)
+            | crate::author::Update::Status(g, _)
+            | crate::author::Update::Ended(g, _) => *g,
         };
         if generation != view.secondary_generation
             || view.selected_author.is_none()
@@ -622,6 +626,10 @@ impl Output for Projection {
                 view.secondary.as_mut().unwrap().retained_timeline(&page);
             }
             crate::author::Update::Status(_, status) => {
+                view.secondary.as_mut().unwrap().status = terminal_text(&status, 256);
+            }
+            crate::author::Update::Ended(_, status) => {
+                view.author_ended = true;
                 view.secondary.as_mut().unwrap().status = terminal_text(&status, 256);
             }
         }
@@ -1211,6 +1219,20 @@ fn paint(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Pai
                 view.root_id.as_deref().map_or("unknown", |id| &id[..12]),
                 feed.updates
             )
+        } else if is_secondary && feed.selected_author.is_some() {
+            let key = &feed.selected_author.as_ref().unwrap()[..12];
+            [
+                format!(
+                    "Pipsqueak / secondary author {key} · Feed: {} new",
+                    feed.updates
+                ),
+                format!("Author {key} · Feed: {} new", feed.updates),
+                format!("Author {key}"),
+                "Author".into(),
+            ]
+            .into_iter()
+            .find(|label| whole_field_fits(label, columns))
+            .unwrap_or_default()
         } else if is_secondary {
             format!(
                 "Pipsqueak / secondary author {} · Feed: {} new",
@@ -1347,6 +1369,9 @@ fn paint(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Pai
     }
     if let Some(home) = &feed.home {
         let mut fields = vec!["coverage unresolved".to_owned()];
+        if feed.selected_author.is_some() && feed.author_ended {
+            fields.push("author ended".into());
+        }
         if home.list_id.is_none() {
             fields.push("list pending".into());
         } else if home.authors == 0 {
@@ -1654,6 +1679,8 @@ fn paint(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Pai
                 "Retry limit"
             } else if !source_view.ended_sources.is_empty() {
                 "Source ended"
+            } else if feed.selected_author.is_some() && feed.author_ended {
+                "Author ended"
             } else if let Some(home) = &feed.home {
                 if home.list_id.is_none() {
                     "List pending"
@@ -2607,6 +2634,77 @@ mod tests {
         view.close_secondary();
         let wide = String::from_utf8(frame(&view, 120, 28)).unwrap();
         assert!(wide.contains("retained 3-52 / 67"), "{wide}");
+    }
+
+    #[test]
+    fn author_source_outcome_survives_primary_updates_and_nested_view() {
+        let rows = notes();
+        let mut projection = Projection::default();
+        *projection.view.borrow_mut() = home_for_author(&rows);
+        projection.view.borrow_mut().open_author();
+        let generation = projection.view.borrow().secondary_generation;
+        projection
+            .author_update(crate::author::Update::Ended(
+                generation,
+                "Author source closed".into(),
+            ))
+            .unwrap();
+        projection.view.borrow_mut().status = "unrelated healthy primary eose".into();
+        projection.view.borrow_mut().open_replies(true);
+        for (cols, lines) in [(120, 28), (80, 24), (56, 24), (13, 8)] {
+            let view = projection.view.borrow();
+            let text = String::from_utf8(frame(&view, cols, lines)).unwrap();
+            assert!(
+                text.contains(if cols == 13 {
+                    "Author ended"
+                } else {
+                    "author ended"
+                }),
+                "{text}"
+            );
+            assert!(text.contains("q quit"));
+            assert!(text.contains(if cols == 13 {
+                "! unresolved"
+            } else {
+                "coverage unresolved"
+            }));
+        }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn author_retirement_waits_past_keepalive_and_bounds_stalls() {
+        use applecider::transport::ConnectionState;
+        use futures::StreamExt;
+        let states = futures::stream::iter([
+            ConnectionState::Open,
+            ConnectionState::KeepingAlive {
+                until: Instant::now(),
+            },
+            ConnectionState::Open,
+            ConnectionState::Dormant,
+        ]);
+        crate::author::retirement_trial(states.boxed())
+            .await
+            .unwrap();
+        let stalled = futures::stream::iter([ConnectionState::KeepingAlive {
+            until: Instant::now(),
+        }])
+        .chain(futures::stream::pending());
+        let error = crate::author::retirement_trial(stalled.boxed())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "author demand retirement timed out after 500 ms"
+        );
+        crate::author::retirement_trial(futures::stream::iter([ConnectionState::Stopped]).boxed())
+            .await
+            .unwrap();
+    }
+    #[tokio::test]
+    async fn author_blocked_delivery_is_cancellable() {
+        tokio::time::timeout(Duration::from_secs(1), crate::author::blocked_send_trial())
+            .await
+            .unwrap();
     }
 
     #[test]
