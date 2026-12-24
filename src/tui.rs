@@ -2871,6 +2871,320 @@ mod tests {
         assert_eq!(view.selected.as_ref(), Some(&expected));
     }
 
+    #[test]
+    fn mouse_truncated_legacy_then_paste_never_dispatches_payload() {
+        for prefix in [b"\x1b[M".as_slice(), b"\x1b[M ", b"\x1b[M t"] {
+            let mut view = View {
+                cached: true,
+                editor: Some(draft_editor()),
+                ..Default::default()
+            };
+            view.timeline(&page(&notes()));
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+            view.commands = Some(tx);
+            let mut keys = Keys::default();
+            let mut mouse = mouse::Mouse::default();
+            consume_input(
+                prefix,
+                &mut keys,
+                &mut mouse,
+                &mut view,
+                (120, 28),
+                InputFrame {
+                    rendered: None,
+                    pending: false,
+                    hits: &[],
+                },
+            );
+            consume_input(
+                b"\x1b[200~t\x1b[201~",
+                &mut keys,
+                &mut mouse,
+                &mut view,
+                (120, 28),
+                InputFrame {
+                    rendered: None,
+                    pending: false,
+                    hits: &[],
+                },
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "truncated legacy report ate paste opener"
+            );
+            consume_input(
+                b"t",
+                &mut keys,
+                &mut mouse,
+                &mut view,
+                (120, 28),
+                InputFrame {
+                    rendered: None,
+                    pending: false,
+                    hits: &[],
+                },
+            );
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                crate::thread::Command::Open { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn mouse_potential_csi_survives_tick_before_legacy_payload() {
+        let mut view = View::default();
+        view.timeline(&page(&notes()));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        view.commands = Some(tx);
+        let mut keys = Keys::default();
+        let mut mouse = mouse::Mouse::default();
+        consume_input(
+            b"\x1b[",
+            &mut keys,
+            &mut mouse,
+            &mut view,
+            (120, 28),
+            InputFrame {
+                rendered: None,
+                pending: false,
+                hits: &[],
+            },
+        );
+        let prefix = mouse.expire(false);
+        keys.consume_sized(&prefix, &mut view, 120);
+        keys.escape(&mut view);
+        consume_input(
+            b"M t$",
+            &mut keys,
+            &mut mouse,
+            &mut view,
+            (120, 28),
+            InputFrame {
+                rendered: None,
+                pending: false,
+                hits: &[],
+            },
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "timed CSI dispatched legacy coordinate"
+        );
+    }
+
+    #[test]
+    fn mouse_fresh_legacy_after_timed_editor_escape_stays_inert() {
+        let mut view = View {
+            cached: true,
+            editor: Some(draft_editor()),
+            ..Default::default()
+        };
+        view.timeline(&page(&notes()));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        view.commands = Some(tx);
+        let mut keys = Keys::default();
+        let mut mouse = mouse::Mouse::default();
+        consume_input(
+            &[27],
+            &mut keys,
+            &mut mouse,
+            &mut view,
+            (120, 28),
+            InputFrame {
+                rendered: None,
+                pending: false,
+                hits: &[],
+            },
+        );
+        let prefix = mouse.expire(false);
+        keys.consume_sized(&prefix, &mut view, 120);
+        keys.escape(&mut view);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            crate::thread::Command::Close
+        ));
+        consume_input(
+            b"\x1b[M t$",
+            &mut keys,
+            &mut mouse,
+            &mut view,
+            (120, 28),
+            InputFrame {
+                rendered: None,
+                pending: false,
+                hits: &[],
+            },
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "editor prefix routed fresh legacy report as keys"
+        );
+    }
+
+    #[test]
+    fn mouse_double_escape_matches_keyboard_from_secondary_thread() {
+        let rows = page(&notes());
+        let make = || {
+            let mut view = View {
+                cached: true,
+                editor: Some(draft_editor()),
+                ..Default::default()
+            };
+            view.timeline(&rows);
+            let mut child = View::default();
+            child.timeline(&rows);
+            view.secondary = Some(Box::new(child));
+            let mut thread = View::default();
+            thread.timeline(&rows);
+            thread.root_id = Some(rows.events[0].as_event().id.clone());
+            view.thread = Some(Box::new(thread));
+            view
+        };
+        let mut keyboard = make();
+        Keys::default().consume(b"\x1b\x1bj", &mut keyboard);
+        for split in [false, true] {
+            let mut view = make();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+            view.commands = Some(tx);
+            let (ui, mut ui_rx) = tokio::sync::mpsc::channel(16);
+            view.ui_sender = Some(ui);
+            let mut keys = Keys::default();
+            let mut mouse = mouse::Mouse::default();
+            for part in b"\x1b\x1bj".chunks(if split { 1 } else { 3 }) {
+                consume_input(
+                    part,
+                    &mut keys,
+                    &mut mouse,
+                    &mut view,
+                    (120, 28),
+                    InputFrame {
+                        rendered: None,
+                        pending: false,
+                        hits: &[],
+                    },
+                );
+            }
+            assert!(
+                view.thread.is_none() && view.secondary.is_none(),
+                "second Escape lost"
+            );
+            assert_eq!(view.selected, keyboard.selected);
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                crate::thread::Command::Close
+            ));
+            assert!(rx.try_recv().is_err());
+            assert!(matches!(
+                ui_rx.try_recv().unwrap(),
+                crate::ui_command::Command::Secondary { open: false, .. }
+            ));
+            assert!(ui_rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn mouse_delayed_command_tails_remain_inert_until_end_or_escape() {
+        let mut view = View::default();
+        view.timeline(&page(&notes()));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        view.commands = Some(tx);
+        let mut keys = Keys::default();
+        let mut mouse = mouse::Mouse::default();
+        consume_input(
+            b"\x1b[<0;",
+            &mut keys,
+            &mut mouse,
+            &mut view,
+            (120, 28),
+            InputFrame {
+                rendered: None,
+                pending: false,
+                hits: &[],
+            },
+        );
+        for byte in b"qturc\x19" {
+            let prefix = mouse.expire(false);
+            keys.consume_sized(&prefix, &mut view, 120);
+            keys.escape(&mut view);
+            assert!(!consume_input(
+                &[*byte],
+                &mut keys,
+                &mut mouse,
+                &mut view,
+                (120, 28),
+                InputFrame {
+                    rendered: None,
+                    pending: false,
+                    hits: &[]
+                }
+            ));
+        }
+        consume_input(
+            b"M",
+            &mut keys,
+            &mut mouse,
+            &mut view,
+            (120, 28),
+            InputFrame {
+                rendered: None,
+                pending: false,
+                hits: &[],
+            },
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(consume_input(
+            b"q",
+            &mut keys,
+            &mut mouse,
+            &mut view,
+            (120, 28),
+            InputFrame {
+                rendered: None,
+                pending: false,
+                hits: &[]
+            }
+        ));
+        consume_input(
+            b"\x1b[<0;",
+            &mut keys,
+            &mut mouse,
+            &mut view,
+            (120, 28),
+            InputFrame {
+                rendered: None,
+                pending: false,
+                hits: &[],
+            },
+        );
+        consume_input(
+            &[27],
+            &mut keys,
+            &mut mouse,
+            &mut view,
+            (120, 28),
+            InputFrame {
+                rendered: None,
+                pending: false,
+                hits: &[],
+            },
+        );
+        let prefix = mouse.expire(false);
+        keys.consume_sized(&prefix, &mut view, 120);
+        keys.escape(&mut view);
+        assert!(consume_input(
+            b"q",
+            &mut keys,
+            &mut mouse,
+            &mut view,
+            (120, 28),
+            InputFrame {
+                rendered: None,
+                pending: false,
+                hits: &[]
+            }
+        ));
+    }
+
     fn draft_editor() -> Editor {
         Editor::new(crate::compose::Options::test_only(AUTHOR))
     }
