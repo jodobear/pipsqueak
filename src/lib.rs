@@ -1021,9 +1021,10 @@ async fn run_inner(
                                         active_relays = transport.as_ref().unwrap().relays.clone();
                                         retiring = Some(Box::pin(old.finish()));
                                     }
-                                    out.refresh_update(refresh::Update::Committed(request.generation, prepared.selected, replaced, retiring.is_some()))?;
-                                    for (index, lease) in prepared.leases.drain(..) {
-                                        let url = config.relays[index].clone();
+                                    out.refresh_update(refresh::Update::Committed(request.generation, prepared.selected, replaced, retiring.is_some(), prepared.page.take()))?;
+                                    let leases = std::mem::take(&mut prepared.leases);
+                                    let source_leases = if leases.is_empty() { Vec::new() } else { refresh::bind_sources(&config.relays, leases)? };
+                                    for (url, lease) in source_leases {
                                         emit_report(out, "live", &url, &lease.report())?;
                                         replacement_live.push(refresh::watch(url, lease));
                                     }
@@ -1202,10 +1203,10 @@ async fn run_inner(
             Err(error) => refresh_cleanup = Err(error),
         }
     }
-    if let Some(retiring) = retiring.take() {
-        if let Err(error) = retiring.await {
-            refresh_cleanup = Err(error);
-        }
+    if let Some(retiring) = retiring.take()
+        && let Err(error) = retiring.await
+    {
+        refresh_cleanup = Err(error);
     }
     replacement_live.clear();
     drop(thread);

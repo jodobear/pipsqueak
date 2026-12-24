@@ -82,6 +82,28 @@ impl Pages {
             .map(|event| event.as_event().id.clone());
         Some((self.window()?, selected_id, notice))
     }
+    pub(crate) fn replace_scope(
+        &mut self,
+        page: &Timeline,
+        selected: Option<&applecider::event::VerifiedEvent>,
+    ) -> (Timeline, Option<String>, &'static str) {
+        let pinned = self.anchor.is_some();
+        let anchor = self.anchor_note();
+        let old_id = selected.map(|note| note.as_event().id.as_str());
+        let (window, _) = self.update(page, old_id);
+        let mut result = selected
+            .and_then(|note| self.restore(note, anchor.as_ref()))
+            .unwrap_or_else(|| {
+                let selected = window.events.first().map(|note| note.as_event().id.clone());
+                (window, selected, "")
+            });
+        if !pinned {
+            self.anchor = None;
+            self.start = 0;
+            result.0 = self.window().expect("scope snapshot installed");
+        }
+        result
+    }
     pub(crate) fn pin(&mut self) {
         if self.anchor.is_none() {
             self.anchor = self

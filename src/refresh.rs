@@ -230,29 +230,32 @@ pub(crate) struct Prepared {
     pub selected: follows::Selection,
     pub transport: Option<Transport>,
     pub leases: Vec<(usize, Live)>,
+    pub page: Option<applecider::store::Timeline>,
     token: Arc<AtomicU8>,
 }
 impl Prepared {
     pub(crate) fn commit(&mut self) -> Result<()> {
-        if let Some(transport) = &self.transport {
-            if !self.selected.authors.is_empty()
-                && (self.leases.len() != transport.relays.len()
-                    || self
-                        .leases
-                        .iter()
-                        .any(|(index, _)| *index >= transport.relays.len())
-                    || self
-                        .leases
-                        .iter()
-                        .map(|(index, _)| *index)
-                        .collect::<std::collections::HashSet<_>>()
-                        .len()
-                        != self.leases.len())
-            {
-                return Err(refused(
-                    "Refresh requires exactly one lease per configured source",
-                ));
-            }
+        if self.transport.is_some() && self.page.is_none() {
+            return Err(refused("Refresh has no eligible local snapshot"));
+        }
+        if let Some(transport) = &self.transport
+            && !self.selected.authors.is_empty()
+            && (self.leases.len() != transport.relays.len()
+                || self
+                    .leases
+                    .iter()
+                    .any(|(index, _)| *index >= transport.relays.len())
+                || self
+                    .leases
+                    .iter()
+                    .map(|(index, _)| *index)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    != self.leases.len())
+        {
+            return Err(refused(
+                "Refresh requires exactly one lease per configured source",
+            ));
         }
         if let Some(transport) = self.transport.as_mut().filter(|_| !self.leases.is_empty()) {
             transport.release(&self.token, self.selected.deadline)?;
@@ -363,6 +366,7 @@ pub(crate) fn prepare(
             return Ok(Prepared {
                 selected,
                 transport: None,
+                page: None,
                 leases: vec![],
                 token,
             });
@@ -371,10 +375,18 @@ pub(crate) fn prepare(
         let mut stage = Prepared {
             selected,
             transport: Some(transport),
+            page: None,
             leases: vec![],
             token,
         };
         if stage.selected.authors.is_empty() {
+            if let Err(error) = first_page(&mut stage, &client, &mut cancelled).await {
+                let cleanup = stage.abort().await;
+                return match cleanup {
+                    Ok(()) => Err(error),
+                    Err(cleanup) => Err(format!("{error}; staged cleanup: {cleanup}").into()),
+                };
+            }
             return Ok(stage);
         }
         let filter = Filter {
@@ -416,13 +428,57 @@ pub(crate) fn prepare(
                 Err(cleanup) => Err(format!("{error}; staged cleanup: {cleanup}").into()),
             };
         }
+        if let Err(error) = first_page(&mut stage, &client, &mut cancelled).await {
+            let cleanup = stage.abort().await;
+            return match cleanup {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(format!("{error}; staged cleanup: {cleanup}").into()),
+            };
+        }
         Ok(stage)
     })
 }
 
+async fn first_page(
+    stage: &mut Prepared,
+    client: &WebSocketClient,
+    cancelled: &mut oneshot::Receiver<()>,
+) -> Result<()> {
+    let filter = Filter {
+        authors: Some(stage.selected.authors.clone()),
+        kinds: Some(vec![1]),
+        limit: None,
+        ..Default::default()
+    };
+    let mut pages = client.observe(
+        filter,
+        applecider::streams::Capacity::new(crate::STORE_EVENTS)?,
+    );
+    let deadline = stage.selected.deadline;
+    if Instant::now() >= deadline || stage.token.load(Ordering::SeqCst) != PENDING {
+        return Err(refused("Refresh expired before local projection"));
+    }
+    let page = tokio::select! { biased;
+        _ = cancelled => return Err(refused("Refresh withdrawn before local projection")),
+        _ = tokio::time::sleep_until(deadline) => return Err(refused("Refresh expired before local projection")),
+        page = pages.next() => page.ok_or("home local observation ended during staging")??,
+    };
+    if Instant::now() >= deadline || stage.token.load(Ordering::SeqCst) != PENDING {
+        return Err(refused("Refresh expired after local projection"));
+    }
+    stage.page = Some(page);
+    Ok(())
+}
+
 pub(crate) enum Update {
     Failed(u64, String),
-    Committed(u64, follows::Selection, bool, bool),
+    Committed(
+        u64,
+        follows::Selection,
+        bool,
+        bool,
+        Option<applecider::store::Timeline>,
+    ),
     Ready,
 }
 pub(crate) type Watch = BoxFuture<
@@ -440,9 +496,38 @@ pub(crate) fn watch(url: String, mut lease: Live) -> Watch {
     })
 }
 
+pub(crate) fn bind_sources<T>(
+    urls: &[String],
+    leases: Vec<(usize, T)>,
+) -> Result<Vec<(String, T)>> {
+    if leases.len() != urls.len()
+        || leases.iter().any(|(index, _)| *index >= urls.len())
+        || leases
+            .iter()
+            .map(|(index, _)| *index)
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            != leases.len()
+    {
+        return Err(refused(
+            "Refresh source attribution is incomplete or duplicated",
+        ));
+    }
+    Ok(leases
+        .into_iter()
+        .map(|(index, lease)| (urls[index].clone(), lease))
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn empty_page() -> applecider::store::Timeline {
+        applecider::store::EventStore::new().timeline(
+            &Filter::default(),
+            applecider::streams::Capacity::new(crate::STORE_EVENTS).unwrap(),
+        )
+    }
     fn selected(
         authors: Vec<String>,
         time: u64,
@@ -489,6 +574,7 @@ mod tests {
             let mut prepared = Prepared {
                 selected: selected(vec![], 1, "aa", deadline),
                 transport: None,
+                page: None,
                 leases: vec![],
                 token: request.token.clone(),
             };
@@ -515,6 +601,7 @@ mod tests {
             let mut stage = Prepared {
                 selected: selected(authors, 1, "aa", request.deadline),
                 transport: Some(transport),
+                page: Some(empty_page()),
                 leases: vec![],
                 token: request.token.clone(),
             };
@@ -573,5 +660,245 @@ mod tests {
                 format!("{:?}", mode.pool_config().connection_config())
             );
         }
+    }
+    #[test]
+    fn refresh_reverse_grants_keep_exact_source_outcomes() {
+        let urls = vec!["first".to_owned(), "second".to_owned()];
+        let grants = vec![(1, ("eose", 2)), (0, ("closed", 7))];
+        assert_eq!(
+            bind_sources(&urls, grants).unwrap(),
+            [
+                ("second".into(), ("eose", 2)),
+                ("first".into(), ("closed", 7))
+            ]
+        );
+        assert!(bind_sources(&urls, vec![(0, 1), (0, 2)]).is_err());
+        assert!(bind_sources(&urls, vec![(1, 1)]).is_err());
+    }
+    #[tokio::test(start_paused = true)]
+    async fn refresh_late_or_withdrawn_queued_grants_make_zero_contact() {
+        use futures::Future;
+        for withdrawn in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let urls = vec![format!("ws://{}", listener.local_addr().unwrap())];
+            let transport = Transport::new(ReadMode::Loopback, &urls, true).unwrap();
+            let (client, owner) = WebSocketClient::open(
+                applecider::store::EventStore::new(),
+                applecider::streams::Capacity::new(26).unwrap(),
+                crate::now,
+            );
+            let request = Request::new(1, Instant::now() + Duration::from_secs(1));
+            let filter = Filter {
+                authors: Some(vec![
+                    "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".into(),
+                ]),
+                kinds: Some(vec![1]),
+                limit: Some(50),
+                ..Default::default()
+            };
+            let (lease, owner) = {
+                let admission = client.follow(&transport.relays[0], filter);
+                tokio::pin!(admission);
+                let pending = futures::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(admission.as_mut().poll(cx).is_pending())
+                })
+                .await;
+                assert!(pending, "held owner unexpectedly granted a lease");
+                if withdrawn {
+                    request.withdraw();
+                } else {
+                    tokio::time::advance(Duration::from_secs(1)).await;
+                }
+                let owner = tokio::spawn(owner);
+                (admission.await.unwrap(), owner)
+            };
+            let mut prepared = Prepared {
+                selected: selected(vec!["author".into()], 1, "aa", request.deadline),
+                transport: Some(transport),
+                page: Some(empty_page()),
+                leases: vec![(0, lease)],
+                token: request.token.clone(),
+            };
+            let accepted = prepared.commit().is_ok();
+            prepared.abort().await.unwrap();
+            client.shutdown();
+            owner.await.unwrap();
+            assert!(
+                !accepted,
+                "late or withdrawn local grant released transport"
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(1), listener.accept())
+                    .await
+                    .is_err()
+            );
+        }
+    }
+    #[tokio::test]
+    async fn refresh_healthy_close_and_closed_source_keep_original_thread_session() {
+        use futures::SinkExt;
+        use serde_json::{Value, json};
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+        let mut listeners = Vec::new();
+        for _ in 0..2 {
+            listeners.push(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+        }
+        let urls = listeners
+            .iter()
+            .map(|listener| format!("ws://{}", listener.local_addr().unwrap()))
+            .collect::<Vec<_>>();
+        let transport = Transport::new(ReadMode::Loopback, &urls, true).unwrap();
+        let (client, owner) = WebSocketClient::open(
+            applecider::store::EventStore::new(),
+            applecider::streams::Capacity::new(26).unwrap(),
+            crate::now,
+        );
+        let owner = tokio::spawn(owner);
+        let key = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        let filter = Filter {
+            authors: Some(vec![key.into()]),
+            kinds: Some(vec![1]),
+            limit: Some(50),
+            ..Default::default()
+        };
+        let request = Request::new(1, Instant::now() + Duration::from_secs(5));
+        let mut leases = Vec::new();
+        for index in [1, 0] {
+            leases.push((
+                index,
+                client
+                    .follow(&transport.relays[index], filter.clone())
+                    .await
+                    .unwrap(),
+            ));
+        }
+        let mut prepared = Prepared {
+            selected: selected(vec![key.into()], 1, "aa", request.deadline),
+            transport: Some(transport),
+            page: Some(empty_page()),
+            leases,
+            token: request.token.clone(),
+        };
+        let mut peers = Vec::new();
+        for (index, listener) in listeners.into_iter().enumerate() {
+            let key = key.to_owned();
+            peers.push(tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws = accept_async(tcp).await.unwrap();
+                let mut requests = Vec::<Value>::new();
+                let mut closes = Vec::<String>::new();
+                while let Some(message) = ws.next().await {
+                    match message.unwrap() {
+                        Message::Text(text) => {
+                            let row: Value = serde_json::from_str(&text).unwrap();
+                            if row[0] == "REQ" {
+                                requests.push(row.clone());
+                                if index == 0 && requests.len() == 1 {
+                                    ws.send(Message::Text(
+                                        json!(["CLOSED", row[1], "test source closed"])
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await
+                                    .unwrap();
+                                } else {
+                                    ws.send(Message::Text(
+                                        json!(["EOSE", row[1]]).to_string().into(),
+                                    ))
+                                    .await
+                                    .unwrap();
+                                }
+                            } else if row[0] == "CLOSE" {
+                                closes.push(row[1].as_str().unwrap().to_owned());
+                            } else {
+                                panic!("unexpected request: {row}");
+                            }
+                        }
+                        Message::Close(_) => {
+                            let _ = ws.flush().await;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(
+                    requests[0][2],
+                    json!({"authors":[key],"kinds":[1],"limit":50})
+                );
+                assert_eq!(closes.len(), 1);
+                if index == 0 {
+                    assert_eq!(requests.len(), 2);
+                    assert_eq!(
+                        requests[1][2],
+                        json!({"#e":["aa".repeat(32)],"kinds":[1],"limit":50})
+                    );
+                    assert_eq!(closes[0], requests[1][1]);
+                } else {
+                    assert_eq!(requests.len(), 1);
+                    assert_eq!(closes[0], requests[0][1]);
+                }
+                // No second TCP session may have been created by the thread.
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(10), listener.accept())
+                        .await
+                        .is_err()
+                );
+            }));
+        }
+        prepared.commit().unwrap();
+        for (index, lease) in &mut prepared.leases {
+            while lease.report().end.is_none() {
+                if tokio::time::timeout(Duration::from_secs(2), lease.changed())
+                    .await
+                    .unwrap()
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            if *index == 0 {
+                assert!(matches!(
+                    lease.report().end,
+                    Some(applecider::client::FetchEnd::Closed { .. })
+                ));
+            } else {
+                assert!(matches!(
+                    lease.report().end,
+                    Some(applecider::client::FetchEnd::Eose)
+                ));
+            }
+        }
+        // A CLOSED subscription on an otherwise open primary must retain the
+        // original 60-second idle session. This exceeds the rejected 100ms policy.
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        let thread_filter = Filter {
+            tags: [("#e".into(), vec!["aa".repeat(32)])].into(),
+            kinds: Some(vec![1]),
+            limit: Some(50),
+            ..Default::default()
+        };
+        let result = client
+            .refresh(
+                &prepared.transport.as_ref().unwrap().relays[0],
+                thread_filter,
+                Duration::from_secs(1),
+            )
+            .await;
+        let thread_eose = result
+            .is_ok_and(|report| matches!(report.end, Some(applecider::client::FetchEnd::Eose)));
+        prepared.leases.clear();
+        prepared.transport.take().unwrap().finish().await.unwrap();
+        client.shutdown();
+        owner.await.unwrap();
+        for peer in peers {
+            tokio::time::timeout(Duration::from_secs(2), peer)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert!(
+            thread_eose,
+            "CLOSED source lost its still-open original thread session"
+        );
     }
 }

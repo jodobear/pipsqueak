@@ -308,6 +308,9 @@ class HomeChecks(unittest.TestCase):
         screen.feed(b'\x1b[H\x1b[2J\x1b[2;1H' + summary.replace('6 notes', '7 notes').encode())
         with self.assertRaisesRegex(Failure, 'home refresh retained total differs'):
             require_refresh_total(screen, 6)
+        screen.feed(b'\x1b[H\x1b[2J\x1b[2;1H' + summary.replace('2/6', '9/6').encode())
+        with self.assertRaisesRegex(Failure, 'selected position differs'):
+            require_refresh_total(screen, 6)
 
     def test_refresh_failure_must_be_in_a_fresh_completed_status_row(self):
         screen = Screen(38, 120)

@@ -82,6 +82,9 @@ def require_refresh_total(screen, count):
     require(tuple(map(int, match.groups()[:2])) == (count, count)
             and (match[3] is None or tuple(map(int, match.groups()[2:])) == (1, count, count)),
             'home refresh retained total differs')
+    position = re.search(r' · (\d+)/(\d+) · selected ', summary)
+    require(position is not None and 1 <= int(position[1]) <= count,
+            'home refresh selected position differs')
 
 
 def require_refresh_progress(screen, raw, anchor, new_count, *, body_row=None):

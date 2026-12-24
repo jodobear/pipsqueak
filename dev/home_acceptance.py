@@ -792,9 +792,9 @@ async def refresh_trial(binary, out):
         await second.deliver('replacement', 'EVENT', F['unrelated'])
         await second.deliver('replacement', 'EVENT', dict(fresh, content=invalid))
         await second.deliver('replacement', 'EVENT', fresh)
-        # The new note is above the pinned departure anchor. Observe its
-        # arrival count before explicitly returning to newest.
-        await case.wait_frame(root, newer, old_rows, new_count=6, body_row=3)
+        # Refresh does not pin a previously free home. Preserve selection as
+        # a newer eligible arrival appears above it, then explicitly go newest.
+        await case.wait_frame(root, newer, ordered([*old_rows, fresh], F['authors']), new_count=6, body_row=8)
         case.capture('refresh-anchored-fresh')
         case.tty.send(b'g')
         await case.wait_frame(fresh, newer, ordered([*old_rows, fresh], F['authors']), new_count=0)

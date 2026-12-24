@@ -47,9 +47,9 @@ reconnect and history options.
 
 ## Live terminal home
 
-Add `--tui` to `--home`. The list remains frozen for that session. The original
+Add `--tui` to `--home`. The list stays unchanged unless an explicit `r` refresh succeeds. The original
 startup deadline covers the first frame, list resolution and initial note
-admissions. After admission, live note interest remains until explicit stop.
+admissions. After admission, live note interest remains until explicit stop, source failure or accepted membership replacement.
 Press q to stop, including during list resolution. An empty selected list stays
 visible without note requests. Incomplete resolution exits without a note feed.
 
@@ -165,8 +165,9 @@ lasts until quit, explicit replacement or source failure. An empty accepted list
 sends no note requests and remains available for a later explicit `r`.
 
 Replacement uses the same bounded verified store. The first committed frame
-contains only eligible authors. Selection and a usable row offset survive when
-the note remains eligible. Otherwise the canonical older-first fallback becomes
+contains only eligible authors. The selected ID survives when eligible. Existing pinned page/author anchors
+and a usable selected-row offset survive; refresh never pins a previously free
+primary. Its newest window keeps ordinary arrival behavior. Otherwise the canonical older-first fallback becomes
 the new selection; re-adding a previous author cannot steal it. Missing selection
 and anchor notices remain scoped to the affected view.
 
@@ -177,4 +178,6 @@ pending until that driver joins. Connection, message, frame, close and 60-second
 mode idle limits are unchanged. Retirement alone permits a 100 ms local cleanup
 window after last-demand KeepingAlive, races terminal states, and bounds all
 peers together before explicit shutdown. Neither KeepingAlive nor initial or
-coalesced Dormant proves remote CLOSE receipt. Cleanup errors remain errors.
+coalesced Dormant proves remote CLOSE receipt. Cleanup errors remain errors. At very narrow widths the footer uses `q quit r err`
+for a failed attempt or `q quit r ...` while pending, preserving the source outcome
+on the status row.

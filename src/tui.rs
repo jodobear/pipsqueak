@@ -219,7 +219,6 @@ impl View {
         {
             return;
         }
-        self.rebase_selection();
         self.refresh_generation += 1;
         self.refresh_pending = true;
         self.refresh_failure.clear();
@@ -666,15 +665,44 @@ impl Output for Projection {
                 view.refresh_pending = false;
                 view.refresh_failure = terminal_text(&error, 256);
             }
-            crate::refresh::Update::Committed(generation, selected, replaced, retiring) => {
+            crate::refresh::Update::Committed(generation, selected, replaced, retiring, page) => {
                 if generation != view.refresh_generation {
                     return Err("stale home refresh commit".into());
                 }
                 if replaced {
-                    if let Some(page) = view.pages.for_authors(&selected.authors) {
-                        view.retained_timeline(&page);
+                    let chosen = view
+                        .page
+                        .as_ref()
+                        .and_then(|page| {
+                            view.selected.as_ref().and_then(|id| {
+                                page.events.iter().find(|note| &note.as_event().id == id)
+                            })
+                        })
+                        .cloned();
+                    let page = page
+                        .or_else(|| view.pages.for_authors(&selected.authors))
+                        .ok_or("missing eligible home snapshot")?;
+                    if page.events.iter().any(|note| {
+                        note.as_event().kind != 1
+                            || !selected.authors.contains(&note.as_event().pubkey)
+                    }) {
+                        return Err("home replacement snapshot scope mismatch".into());
                     }
-                    view.rebase_selection();
+                    let (window, chosen_id, notice) =
+                        view.pages.replace_scope(&page, chosen.as_ref());
+                    if view.selected != chosen_id {
+                        view.note_offset = 0;
+                        view.pending_scroll.clear();
+                        view.note_layout.get_mut().take();
+                    }
+                    view.selected = chosen_id;
+                    view.navigation_notice = notice.into();
+                    view.set_page(&window, false);
+                    // Existing pinned author/page context may persist. A free
+                    // primary stays free; refresh itself never invents an anchor.
+                    if view.selection_intent.is_some() {
+                        view.rebase_selection();
+                    }
                     view.recheck_editor();
                 }
                 let home = view.home.as_mut().ok_or("home refresh without context")?;
@@ -1265,6 +1293,18 @@ fn shortcuts(feed: &View, view: &View, width: usize) -> String {
     }
     let thread = feed.thread.is_some();
     let back = thread || feed.secondary.is_some();
+    if !back
+        && feed.home.is_some()
+        && !feed.ended_sources.is_empty()
+        && (!feed.refresh_failure.is_empty() || feed.refresh_pending)
+    {
+        let failed = !feed.refresh_pending;
+        return first_fit(if failed {
+            &["q quit · r failed", "q quit r err", "q quit", "q"]
+        } else {
+            &["q quit · r pending", "q quit r ...", "q quit", "q"]
+        });
+    }
     let author = feed.secondary_author.is_some() && feed.secondary.is_none();
     let history = feed.manual_history && !feed.history_ended && feed.history != "pending";
     let selected = view
@@ -1992,7 +2032,7 @@ fn paint(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Pai
         } else if feed.home.is_some()
             && !is_secondary
             && feed.thread.is_none()
-            && (columns >= 35 || feed.ended_sources.is_empty())
+            && (columns >= 32 || feed.ended_sources.is_empty())
             && (!feed.refresh_failure.is_empty() || feed.refresh_pending)
         {
             let text = if feed.refresh_pending {
@@ -2000,16 +2040,21 @@ fn paint(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Pai
             } else {
                 "Refresh failed"
             };
-            let choices = [
-                format!("{text} · q quit"),
-                text.into(),
-                "q quit".into(),
-                "q".into(),
-            ];
-            choices
-                .into_iter()
-                .find(|s| whole_field_fits(s, columns))
-                .unwrap_or_default()
+            let combined = format!("Source ended · {text}");
+            if !feed.ended_sources.is_empty() && whole_field_fits(&combined, columns) {
+                combined
+            } else {
+                let choices = [
+                    format!("{text} · q quit"),
+                    text.into(),
+                    "q quit".into(),
+                    "q".into(),
+                ];
+                choices
+                    .into_iter()
+                    .find(|s| whole_field_fits(s, columns))
+                    .unwrap_or_default()
+            }
         } else if is_secondary && feed.selected_author.is_some() {
             author_status(feed, view, columns, rows < footer)
         } else if columns < 35 || rows < 7 {
@@ -2897,6 +2942,7 @@ mod tests {
         assert_eq!(view.selected, selected);
     }
 
+    include!("home_refresh_tests.rs");
     fn refresh_selection(notes: &[VerifiedEvent], deadline: Instant) -> crate::follows::Selection {
         crate::follows::Selection {
             authors: notes
@@ -2956,6 +3002,7 @@ mod tests {
                 refresh_selection(&b, Instant::now() + Duration::from_secs(1)),
                 true,
                 true,
+                None,
             ))
             .unwrap();
         {
@@ -2985,6 +3032,7 @@ mod tests {
                 ),
                 true,
                 false,
+                None,
             ))
             .unwrap();
         projection
@@ -3001,6 +3049,7 @@ mod tests {
                 refresh_selection(&[], Instant::now() + Duration::from_secs(1)),
                 true,
                 true,
+                None,
             ))
             .unwrap();
         assert!(projection.view.borrow().selected.is_none());
