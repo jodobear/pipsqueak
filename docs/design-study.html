@@ -1,0 +1,413 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pipsqueak · Terminal design study</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; background:#101213; color:#e5ebe9; font:15px/1.5 system-ui,sans-serif }
+main { max-width:1260px; margin:24px auto; padding:0 18px }
+nav { display:flex; flex-wrap:wrap; gap:5px; margin-bottom:12px }
+button { font:inherit; background:none; color:inherit; border:0; padding:0; cursor:pointer }
+nav button { color:#b6bfbc; font-size:14px; padding:5px 10px; border:1px solid #36403c }
+nav button[aria-pressed=true], nav button:hover { background:#d1f9e5; color:#08120e }
+button:focus-visible, #terminal:focus-visible { outline:2px solid #89ecc3; outline-offset:2px }
+p { margin:10px 0; color:#bcc5c1 }
+#caption { color:#ebf2ee; font-weight:500 }
+#terminal { container-type:inline-size; margin:auto; max-width:100%; color:#edf1ef; background:#030404;
+  --mint:#87eac1; --dim:#a0aca7; --line:#222a27; --warn:#f1bc75; --wash:#0c1c16;
+  font:15px/1.5 'DejaVu Sans Mono',monospace }
+#terminal.narrow { width:524px }
+.shell { position:relative; display:grid; grid-template-rows:auto 1fr auto; height:700px }
+header, .bar, .head, .keys, .status { display:flex; flex-wrap:wrap; gap:10px; align-items:center }
+header, .status, .keys { padding:0 20px }
+header { min-height:56px; border-bottom:1px solid var(--line); gap:16px }
+.logo { display:flex; align-items:center; gap:10px; font-weight:bold; letter-spacing:-.4px }
+.logo svg { width:26px; color:var(--mint) }
+small, .meta, aside, .status, .keys, .stats, .hint { font-size:13px; color:var(--dim) }
+em, kbd { color:var(--mint); font:inherit }
+.right, time { margin-left:auto }
+time { color:var(--dim); font-size:13px }
+.warn { color:var(--warn) }
+.grid { min-height:0; display:grid; grid-template-columns:200px minmax(0,1fr) 232px }
+aside { padding:10px 15px; line-height:1.7; overflow:auto; border-right:1px solid var(--line) }
+aside:last-child { border:0; border-left:1px solid var(--line); padding-inline:20px }
+.label { color:var(--dim); font-size:12px; letter-spacing:1.6px; text-transform:uppercase; margin:22px 0 10px }
+aside b { color:#edf1ef }
+aside button { display:flex; gap:12px; width:100%; padding:7px 8px; align-items:center; text-align:left }
+aside button kbd { min-width:2ch }
+aside button:hover, .keys button:hover, .menu button:hover { color:var(--mint); text-decoration:underline }
+.current { padding:7px 8px; background:var(--wash); color:var(--mint); font-size:14px }
+.focus { box-shadow:inset 0 2px var(--mint) }
+.focus .label:first-child { color:var(--mint) }
+.mark { color:var(--mint); background:#112a21 }
+.reader { overflow:auto; scrollbar-width:thin; scrollbar-color:#40504a transparent; min-height:0 }
+.bar { padding:17px 22px; border-bottom:1px solid var(--line); font-size:17px }
+.bar em { font-size:13px }
+article { border-bottom:1px solid var(--line); border-left:3px solid transparent; padding:17px 22px }
+article.chosen { background:var(--wash); border-left-color:var(--mint) }
+.chosen .head::before { content:'›'; color:var(--mint); font-weight:bold; width:0; transform:translateX(-16px); margin-right:-10px }
+.head { font-size:14px }
+.initials { background:#19241f; color:#c0ddce; padding:2px 5px; font-size:12px; font-weight:normal }
+.copy { margin-top:9px; overflow-wrap:anywhere; max-width:76ch }
+[data-row] { cursor:pointer }
+.stats { display:flex; flex-wrap:wrap; gap:18px; margin-top:10px }
+.stats { color:#b9d6c8 }
+.prose { margin:1.2em 0; max-width:74ch }
+.end { padding:32px; text-align:center }
+.art { display:block; width:100%; height:auto; margin:13px 0 4px }
+footer { border-top:1px solid #34413a; background:#080b0a }
+.status { padding-block:10px; border-bottom:1px solid var(--line) }
+.keys { min-height:42px; gap:7px 21px; padding-block:8px }
+.keys button { white-space:nowrap }
+.single { grid-template-columns:minmax(0,1fr) }
+.single .reader { padding:0 max(0px, (100% - 90ch)/2) }
+.depth1,.depth2 { margin-left:3ch; border-left-color:#39574a }
+.depth2 { margin-left:6ch }
+.detail { padding:18px 22px; overflow-wrap:anywhere }
+.detail .copy { margin:20px 0; line-height:1.8 }
+.detail .label { margin-top:10px }
+.veil { position:absolute; inset:0; display:grid; place-items:center; background:#000a; padding:12px }
+.menu { width:min(100%, 510px); border:1px solid var(--mint); background:#080e0c; padding:18px 22px; max-height:100%; overflow:auto }
+.menu button { display:block; padding:5px 0; width:100%; text-align:left }
+.menu kbd { display:inline-block; width:9ch }
+.menu .label { margin:12px 0 4px }
+@container (width < 1080px) {
+  .grid:not(.single) { grid-template-columns:188px minmax(0,1fr) }
+  aside:last-child { display:none }
+}
+@container (width < 720px) {
+  .grid:not(.single) { grid-template-columns:minmax(0,1fr) }
+  aside, .trail { display:none }
+  .shell { font-size:14px; height:650px }
+  header, article, .bar, .status, .keys, .detail { padding-inline:14px }
+  .keys { gap:4px 14px }
+  .status { gap:4px 10px }
+  .head { gap:7px }
+  .chosen .head::before { transform:translateX(-11px); margin-right:-7px }
+  .depth1 { margin-left:1ch }
+  .depth2 { margin-left:2ch }
+}
+@container (width < 420px) {
+  .head .meta, .optional { display:none }
+  .menu { padding:10px; font-size:13px }
+  .status .right { margin-left:0 }
+  .keys, .status { font-size:12px }
+}
+</style>
+<main>
+<nav aria-label="Study scenes"></nav>
+<div id="terminal" role="region" tabindex="0" aria-label="Pipsqueak keyboard study"></div>
+<p id="caption" aria-live="polite"></p>
+<p>Design study · All data and actions simulated. Select a scene, then use arrows or click a footer hint. Space opens commands outside review. No network, storage or export.</p>
+</main>
+
+<template id="lake">
+<svg class="art" viewBox="0 0 720 186" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Moon over a mountain lake. A cabin glows among the pines.">
+<defs>
+  <linearGradient id="sky" x2="0" y2="1">
+    <stop stop-color="#14233e"/><stop offset=".7" stop-color="#608a97"/><stop offset="1" stop-color="#eac093"/>
+  </linearGradient>
+  <linearGradient id="water" x2="0" y2="1">
+    <stop stop-color="#73989a"/><stop offset="1" stop-color="#153445"/>
+  </linearGradient>
+  <path id="pine" d="M0 0l-5 16 3-1-7 14 5-2-8 14h24L4 27l5 2-7-14 3 1Z"/>
+  <g id="grove"><use href="#pine"/><use href="#pine" transform="translate(14 11) scale(.75)"/>
+    <use href="#pine" transform="translate(25 5) scale(.93)"/><use href="#pine" transform="translate(37 17) scale(.62)"/></g>
+</defs>
+<path fill="url(#sky)" d="M0 0h720v126H0z"/>
+<path stroke="#c3e4ef" stroke-width="1.7" stroke-linecap="round" d="M40 24h.1M89 38h.1M145 13h.1M243 21h.1M299 11h.1M351 52h.1M379 18h.1M472 24h.1M512 45h.1M605 11h.1M657 31h.1"/>
+<circle cx="428" cy="49" r="23" fill="#fff3cb"/>
+<path fill="#475f76" d="M0 74l93-52 58 33 21-6 35 22 56-30 61 42 43 9 30 13 75-42 15 5 66-41 58 39 49-15 60 40v36H0Z"/>
+<path fill="#aabdc7" d="M58 42l35-20 46 26-36-12 5 8-19-13-16 11 2-6ZM228 60l35-19 33 23-33-14-9 9 2-7ZM511 53l42-26 43 29-32-13 5 8-18-16-19 17 3-8Z"/>
+<path fill="#284559" d="M0 44l76 33 47-10 86 29 37-16 65 17 78 23 81-24 67-24 44 4 93-48 46 19v84H0Z"/>
+<path fill="#163641" d="M0 72l122 30 49-7 156 29 165-11 116-28 112-9v57H0Z"/>
+<path fill="url(#water)" d="M0 124h720v62H0z"/>
+<path fill="#235063" d="M66 124l121 21 120-21zm423 0 61 16 127-16Z"/>
+<path stroke="#ffe6ab" stroke-width="2" d="M410 128h36m-27 4h16m-29 4h35m-11 5h22m-34 5h20m-35 6h19m4 4h10m-20 9h17"/>
+<path stroke="#9cc9bd" d="M244 134h38m30-5h42m-82 13h62m-127 6h78m-50 9h24m94 1h30m85-14h55m-26-9h68m-51 17h25m-215 22h80m34 4h47"/>
+<g fill="#0a232b"><use href="#grove" x="12" y="75"/><use href="#grove" x="56" y="78"/><use href="#grove" x="135" y="82"/>
+  <use href="#grove" transform="translate(172 95) scale(.67)"/><use href="#grove" x="597" y="84"/><use href="#grove" x="635" y="78"/>
+  <use href="#grove" transform="translate(686 54) scale(1.7)"/>
+  <path d="M0 102l210 20 36 6H0Zm720 11-150 12-32 5h182Z"/>
+  <path d="M89 120v-17l19-14h23l16 16h-6v15z"/></g>
+<path fill="#ffd389" d="M99 106h5v7h-5zm8 0h5v7h-5zm15 1h11v6h-11z"/>
+<path stroke="#f5b86a" stroke-width="2" d="M96 131h21m-15 4h8m10-4h17m-20 8h12m-33 4h10m-2 5h10"/>
+<g fill="#07171f"><path d="M0 141l105 33 94 12H0zm720 7-85 20-140 18h225Z"/>
+<use href="#grove" transform="translate(5 47) scale(2.6)"/><use href="#grove" transform="translate(672 91) scale(1.7)"/></g>
+</svg>
+</template>
+<script>
+const terminal = document.querySelector('#terminal')
+const nav = document.querySelector('nav')
+const lake = document.querySelector('#lake').innerHTML
+const scenes = {
+  Following: 'Move down, open an author with Space then a, then press Enter for replies. Esc twice returns to your note.',
+  Author: 'An author has a separate selection. Home keeps receiving notes. Esc restores your place.',
+  Thread: 'Indentation follows parents. Explicit depth labels still work when narrow. Use f to expand the selected reply.',
+  'Full note': 'Scroll the note with ↑ and ↓. Esc returns to the same summary.',
+  Compact: 'Drop side panes before shortening text. A failed refresh leaves the old feed readable.',
+  Offline: 'Time and gap count travel with the saved view. No live actions appear.',
+  Review: 'Unsigned reply review, loopback only. Sample is read-only. No approval or file action here.',
+  Commands: 'Space opens a temporary keymap. Numbers focus panes. Only explicit actions would start reads.',
+  Social: 'Future concept. Optional image, profile labels and observed reactions. Press f on the lake note to enlarge.',
+}
+const people = [
+  ['Jun Mori','4cb0ac8d'], ['Mara Ellis','1ac6c775'], ['Ivo Cruz','c5192ed6'], ['Nia Park','dbffe541'],
+]
+const home = [
+  {by:1, age:'3m', id:'5ad40e10d7ac', text:'The night train is back. I booked the last seat by the window.'},
+  {by:0, age:'9m', id:'862fa006271c', text:'Caught the last light on the walk home. The lake was still enough to see the moon twice.', image:true},
+  {by:2, age:'18m', id:'5cd8e5a84316', text:'What are you making this weekend? I’m rebuilding a pocket radio with my daughter.'},
+  {by:3, age:'26m', id:'dbc34e456248', text:'The seed library is open again. Plenty of basil and sweet peas left. 🌱'},
+  {by:0, age:'41m', id:'a8bf53aed318', text:'One roll of film, twelve exposures. It took me a week to finish the last frame.'},
+]
+const lakeStory = [
+  'The path starts behind the station. For the first mile you can still hear the crossing bell, then the trees close in and all you hear is water.',
+  'I nearly turned back at the footbridge. The light was going and the last train was due in twenty minutes. Someone switched on a lamp across the lake.',
+  'I put the camera on the railing and waited. The first two frames were a blur. On the third, the wind dropped.',
+  'There’s a tiny yellow streak just below the cabin. That was the last window to light up. I remember thinking how far away it looked.',
+  'On the way back I found the old ferry steps under the reeds. You can still make out the blue paint on the lowest one.',
+  'I missed the train. The station café was closing, but the owner let me sit by the window until the bus came.',
+]
+const older = [
+  'Found a pair of herons by the footbridge this morning.',
+  'I finally put the timetable in my notebook. No more running for the last train.',
+  'Soldering the antenna fixed the static. We can hear the weather station again.',
+  'Saved the first handful of seeds for next year.',
+]
+const commands = {a:'View author', t:'Direct replies', n:'Nested replies', r:'Refresh list', f:'Full note', Escape:'Back'}
+const logo = '<svg viewBox="0 0 16 14" fill="currentColor" aria-hidden="true"><path d="M0 3h2v2h3v1h2V3h2V1h4v2h1v1h2v1h-2v3h-2v2H9v2h2v1H6v-1h1v-2H4V9H2V7H1V5H0Z"/><path fill="#030404" d="M11 3h1.5v1.5H11z"/></svg>'
+let scene, stack, pane, action, menu, arrivals, failed, stopped
+const current = () => stack.at(-1)
+const selected = () => current().rows[current().index]
+const layer = (name, rows, index=0) => ({name, rows, index, scroll:0})
+function openAuthor() {
+  const note = selected()
+  const rows = home.filter(row => row.by === note.by)
+  rows.push({by:note.by, age:'2h', id:'aa9432b64d0' + note.by, text:older[note.by]})
+  stack.push(layer('Author', rows, rows.indexOf(note)))
+  arrivals++
+}
+function openThread(nested) {
+  const root = selected()
+  const lakeNote = root.image
+  const rows = [
+    root,
+    {by:(root.by+1)%4, id:'dadc26ff0bcd', age:'4m', depth:1, text: lakeNote ? 'Was that from the old footbridge?' : 'I’d love to hear more about this.'},
+    {by:root.by, id:'e3994417ce3f', age:'2m', depth:2, text: lakeNote ? 'Yes! The little cabin is just past the bend.' : 'I’ll write a longer note tomorrow.'},
+    {by:(root.by+2)%4, id:'21299fd16428', age:'1m', depth:1, text: lakeNote ? 'We used to swim there after school. I still remember the cold.' : 'That made my day.'},
+  ]
+  stack.push(layer(nested ? 'Nested replies' : 'Direct replies', rows.filter(row => nested || row.depth !== 2)))
+}
+function preset(name) {
+  scene = name
+  stopped = false
+  stack = [layer('Following',home,1)]
+  arrivals = 4
+  pane = 2
+  action = 0
+  menu = name === 'Commands'
+  failed = name === 'Compact'
+  terminal.classList.toggle('narrow',failed)
+  if (name === 'Author') openAuthor()
+  if (name === 'Thread') { openThread(true); current().index = 1 }
+  if (name === 'Full note') stack.push(layer('Full note',[selected()]))
+  if (name === 'Offline') stack = [layer('Offline',home.filter(row => row.by === 0))]
+  if (name === 'Review') stack = [layer('Unsigned reply',[home[1]])]
+  for (const button of nav.children) button.setAttribute('aria-pressed',button.textContent === name)
+  document.querySelector('#caption').textContent = scenes[name]
+  render()
+}
+function actions() {
+  switch (current().name) {
+    case 'Following': return ['a','t','n','r','f']
+    case 'Author': return ['t','n','f','Escape']
+    case 'Offline': return ['f']
+    case 'Unsigned reply': return []
+    case 'Full note': return ['Escape']
+    default: return ['Escape','f']
+  }
+}
+function panes() {
+  if (!['Following','Author','Offline'].includes(current().name)) return [2]
+  return [1,2,3].filter(p => p === 2 || (p === 1 ? terminal.clientWidth >= 720 : terminal.clientWidth >= 1080))
+}
+const pretty = key => ({Escape:'Esc',' ':'Space',Enter:'Enter',ArrowDown:'↓',ArrowUp:'↑'}[key] || key)
+function hint(key, label, cls='') {
+  return '<button tabindex="-1" class="'+cls+'" data-key="'+key+'"><kbd>'+pretty(key)+'</kbd> '+label+'</button>'
+}
+function noteHTML(note,i) {
+  const [name,key] = people[note.by]
+  const social = scene === 'Social'
+  const thread = current().name.endsWith('replies')
+  const full = current().name === 'Full note'
+  const depth = note.depth || 0
+  const label = social ? name : key + '…'
+  const initials = social ? name.split(' ').map(s => s[0]).join('') : key.slice(0,2)
+  const reactions = ['↩ 3 replies　↻ 1 repost　♡ 12 likes','↩ 2 replies　↻ 3 reposts　♡ 28 likes','↩ 7 replies　↻ ? reposts　♡ 9 likes']
+  return `<article class="depth${full ? 0 : depth} ${i === current().index ? 'chosen' : ''}">
+    <div class="head"><span class="initials">${initials}</span><b>${label}</b>
+    <span class="meta">${social ? key+'…' : note.id}</span>
+    ${thread ? '<small>'+(depth ? 'depth '+depth : 'root')+'</small>' : ''}<time>${note.age}</time></div>
+    <div class="copy">${full ? note.text : '<span data-row="'+i+'">'+note.text+'</span>'}</div>
+    ${social && note.image ? lake : ''}
+    ${social && !thread && !full ? '<div class="stats">'+(reactions[home.indexOf(note)] || '↩ ?　↻ ?　♡ ?')+'</div>' : ''}
+    ${full && note.image ? lakeStory.map(line => '<div class="prose">'+line+'</div>').join('') : ''}
+  </article>`
+}
+function review() {
+  const author = '4cb0ac8d'.repeat(8)
+  const event = '862fa006271c201a'.repeat(4)
+  return `<div class="detail"><div class="label">Kind 1 · unix 1783018900</div>
+    Author　${'1ac6c775'.repeat(8)}<br><br>
+    Root　　${event}<br>By　　　${author}<br><br>
+    Parent　${event}<br>By　　　${author}
+    <div class="label">Reply text</div>Was that from the old footbridge?
+    <div class="label">Escaped</div>"Was that from the old footbridge?"
+    <div class="copy warn">Read-only example · Save disabled</div></div>`
+}
+const titles = ['','Actions','Notes','Details']
+function render() {
+  if (stopped) {
+    terminal.innerHTML = '<div class="end">Preview closed. Pick a scene above to restart.</div>'
+    return
+  }
+  const view = current()
+  const note = selected()
+  const offline = scene === 'Offline'
+  const draft = scene === 'Review'
+  const full = view.name === 'Full note'
+  const list = actions()
+  const available = panes()
+  if (!available.includes(pane)) pane = 2
+  const multi = available.length > 1
+  const focus = n => pane === n ? 'focus' : ''
+  const author = people[note.by]
+  const identity = scene === 'Social' ? author[0] : author[1]+'…'
+  const disclosure = list.includes('a') ? '<div class="label">Author read</div>First source learns the selected key.' : ''
+  const choices = list.map((key,i) =>
+    (key === 'Escape' ? '<div class="label">Return</div>' : '') +
+    hint(key,commands[key],pane === 1 && action === i ? 'mark' : '')).join('')
+  const heading = (multi ? '<small>2 / </small>' : '') + (view.name === 'Author' ? 'Author · '+identity : view.name)
+  const path = stack.length > 1 ? stack.map(v => v.name).join(' / ') : 'Reader'
+  const scope = offline ? 'Offline · saved 12 Jun' : draft ? 'Loopback · private' :
+    stack.some(v => v.name === 'Author') ? 'Author · first source' : 'Home · 2 sources'
+  const status = offline ? '! Stale · 2 unresolved gaps' : draft ? 'Unsigned · no publishing' :
+    failed ? '! Refresh failed · previous home list active' : 'Coverage unknown'
+  const moves = pane === 1 ? hint('ArrowUp','prev') + hint('ArrowDown','next') + hint('Enter','choose') :
+    pane === 3 ? hint('ArrowLeft','notes') :
+    full ? hint('ArrowUp','up')+hint('ArrowDown','down') :
+    hint('ArrowUp','prev') + hint('ArrowDown','next') +
+    (list.includes('t') ? hint('Enter','replies') : '') + hint('f','full')
+  const back = pane !== 2 || stack.length > 1 ? hint('Escape','back') : ''
+  const hints = draft ? 'Review only · no commands' : moves + back + hint(' ','commands') + hint('q','quit')
+  const arrive = offline || draft ? '' : '<em class="right">'+(stack.length>1?'Home · ':'')+arrivals+' new</em>'
+  const side = `<aside class="${focus(1)}"><div class="label">1 / Actions</div>
+    <div class="current">› ${view.name}</div><div class="label">Space then letter</div>${choices}${disclosure}</aside>`
+  const info = `<aside class="${focus(3)}"><div class="label">3 / Details</div>
+    <b>${identity}</b><br>${scene === 'Social' ? author[1]+'…' : 'Author key'}<div class="label">Event</div>${note.id}…<br>${note.age} ago
+    ${pane === 3 ? '<div class="label">Event ID</div><div style="overflow-wrap:anywhere">'+(note.id+'201a').repeat(4)+'</div>' : ''}
+    <div class="label">Source</div>${scope}<br>${offline ? 'No contact' : 'Live · history unknown'}
+    ${scene === 'Social' ? '<div class="label">Activity</div>Observed counts<br>? unknown' : ''}</aside>`
+  const sheet = `<div class="veil"><section class="menu" aria-label="Commands">
+    <b>Commands</b><div class="label">Focus</div>
+    ${available.map(n => hint(String(n), titles[n])).join('')}
+    <div class="label">${view.name}</div>${list.filter(key => key !== 'Escape').map(key => hint(key,commands[key])).join('')}
+    ${disclosure}<div class="label">Study</div>${hint('Escape','Close menu')}</section></div>`
+  terminal.innerHTML = `<div class="shell">
+    <header><span class="logo">${logo}pipsqueak</span><small class="trail">/　${path}</small>
+      <small class="right">${draft ? 'Review' : offline ? 'Local only' : scene === 'Social' ? 'Future · social' : 'Live home'}</small></header>
+    <div class="grid ${multi ? '' : 'single'}">
+      ${multi ? side : ''}
+      <section class="reader ${focus(2)}"><div class="bar"><b>${heading}</b>${arrive}</div>
+        ${draft ? review() : view.rows.map(noteHTML).join('')}</section>
+      ${multi ? info : ''}
+    </div>
+    <footer><div class="status"><span>${scope}</span><span class="right ${failed || offline ? 'warn' : ''}">${status}</span></div>
+      <div class="keys">${hints}</div></footer>
+    ${menu ? sheet : ''}</div>`
+  const reader = terminal.querySelector('.reader')
+  reader.scrollTop = view.scroll
+  const row = reader.querySelector('.chosen')
+  if (row && !full && !menu && pane === 2) {
+    const top = row.getBoundingClientRect().top - reader.getBoundingClientRect().top
+    if (top < 0) reader.scrollTop += top
+    else if (top + row.offsetHeight > reader.clientHeight)
+      reader.scrollTop += Math.min(top, top + row.offsetHeight - reader.clientHeight)
+  }
+}
+function dispatch(key) {
+  if (scene === 'Review' || stopped) return
+  const view = current()
+  const reader = terminal.querySelector('.reader')
+  view.scroll = reader.scrollTop
+  const available = panes()
+  const list = actions()
+  if (key === 'q') stopped = true
+  else if (menu) {
+    menu = false
+    if (available.includes(Number(key))) { pane = Number(key); action = 0 }
+    else if (key !== 'Escape' && list.includes(key)) run(key)
+  } else if (key === ' ' || key === '?') menu = true
+  else if (key === 'Escape' && pane !== 2) pane = 2
+  else if (key === 'ArrowLeft' || key === 'ArrowRight') {
+    const target = pane + (key === 'ArrowLeft' ? -1 : 1)
+    if (available.includes(target)) { pane = target; action = 0 }
+  } else if (key === 'ArrowUp' || key === 'ArrowDown') {
+    const step = key === 'ArrowDown' ? 1 : -1
+    if (pane === 1) action = Math.max(0,Math.min(list.length-1,action+step))
+    else if (pane === 2 && view.name === 'Full note') view.scroll += step * 24
+    else if (pane === 2) view.index = Math.max(0,Math.min(view.rows.length-1,view.index+step))
+  } else if (key === 'Enter') {
+    if (pane === 1) run(list[action])
+    else if (pane === 2 && list.includes('t')) run('t')
+  } else if (['f','Escape'].includes(key) && list.includes(key)) run(key)
+  render()
+}
+function run(key) {
+  if (key === 'Escape' && stack.length > 1) stack.pop()
+  if (key === 'a') openAuthor()
+  if (key === 't' || key === 'n') openThread(key === 'n')
+  if (key === 'r') failed = true
+  if (key === 'f') stack.push(layer('Full note',[selected()]))
+  pane = 2
+  action = 0
+}
+terminal.onkeydown = event => {
+  if (stopped || event.ctrlKey || event.altKey || event.metaKey || scene === 'Review') return
+  if (!['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Enter','Escape',' ','?','1','2','3','q','a','t','n','r','f'].includes(event.key)) return
+  event.preventDefault()
+  if (!event.repeat || event.key.startsWith('Arrow')) dispatch(event.key)
+}
+terminal.onclick = event => {
+  terminal.focus({preventScroll:true})
+  const button = event.target.closest('button')
+  if (menu && !button?.closest('.menu')) return
+  const row = event.target.closest('[data-row]')
+  if (button && button.closest('aside')) {
+    current().scroll = terminal.querySelector('.reader').scrollTop
+    run(button.dataset.key)
+    render()
+  } else if (button) dispatch(button.dataset.key)
+  else if (row && !menu) {
+    current().scroll = terminal.querySelector('.reader').scrollTop
+    current().index = Number(row.dataset.row)
+    pane = 2
+    render()
+  }
+}
+for (const name of Object.keys(scenes)) {
+  const button = document.createElement('button')
+  button.textContent = name
+  button.onclick = () => { preset(name); terminal.focus({preventScroll:true}) }
+  nav.append(button)
+}
+new ResizeObserver(() => {
+  if (stopped) return
+  current().scroll = terminal.querySelector('.reader').scrollTop
+  render()
+}).observe(terminal)
+preset('Following')
+</script>
+</html>

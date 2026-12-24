@@ -31,7 +31,7 @@ Broader end-to-end workflows include composing and publishing posts; persistent 
 
 Trending over the last 24 hours is a discovery candidate. Define source, time window, ranking and incomplete-data behavior before delivery. Third-party ranking services remain explicit dependencies rather than implicit protocol behavior.
 
-Richer media, animated GIFs and video are later capability-dependent work. Keep text, alt text, links and external playback fallbacks useful. Intended TUI styling starts near-black with restrained accents and clear typography; configurable theming comes later. Basic mouse selection works alongside keyboard navigation. Broader pointer actions remain future work. Detailed UX remains under research.
+Richer media, animated GIFs and video are later capability-dependent work. Keep text, alt text, links and external playback fallbacks useful. Intended TUI styling starts near-black with restrained accents and clear typography; configurable theming comes later. Basic mouse selection works alongside keyboard navigation. Broader pointer actions remain future work. See the [terminal design study](VISUAL_DESIGN.md) for proposed layouts and controls.
 
 Account/signing integration, DM privacy, media sources, moderation, search and notifications need scoped implementation decisions and acceptance. Public composing/publishing is an intended workflow, not permission for live sends or expanded grants. Reading permission never implies signing, delivery or persistence permission.
 
@@ -60,4 +60,4 @@ SDK examples must run independently of Pipsqueak's private modules, use public S
 
 Deliver one useful workflow at a time. Preserve independent behavior acceptance through extraction. Add abstraction only where concrete callers or platform dependencies require it. Generic plugins, universal UI frameworks and simultaneous platform launches are outside current scope.
 
-See [architecture](ARCHITECTURE.md), [runtime/output contract](resilience.md) and [restart contract](restart.md). Detailed TUI UX remains separate design work.
+See [architecture](ARCHITECTURE.md), [runtime/output contract](resilience.md) and [restart contract](restart.md).
