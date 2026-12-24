@@ -2555,7 +2555,7 @@ mod tests {
     }
 
     #[test]
-    fn mouse_cannot_splice_a_paste_terminator_or_open_from_legacy_coordinates() {
+    fn mouse_cannot_splice_a_paste_terminator() {
         for chunks in [false, true] {
             for tail in [b"t".as_slice(), b"ctest\r"] {
                 let mut view = View {
@@ -2597,8 +2597,19 @@ mod tests {
                     "pasted text opened editor before real terminator"
                 );
                 assert_eq!(view.selected, selected);
+                assert!(
+                    !String::from_utf8(paint(&view, None, 120, 28).bytes)
+                        .unwrap()
+                        .contains("Ctrl-Y save")
+                );
+                let mut editor = view.editor.take().unwrap();
+                assert!(
+                    !editor.approve(&view, (120, 28)),
+                    "confirmation before real paste end"
+                );
+                view.editor = Some(editor);
                 consume_input(
-                    b"\x1b[201~c",
+                    b"\x1b[201~cconfirm\r",
                     &mut keys,
                     &mut mouse,
                     &mut view,
@@ -2613,8 +2624,23 @@ mod tests {
                     view.editor.as_ref().unwrap().active(),
                     "independent c after real paste end"
                 );
+                assert!(
+                    String::from_utf8(paint(&view, None, 120, 28).bytes)
+                        .unwrap()
+                        .contains("Ctrl-Y save")
+                );
+                let mut editor = view.editor.take().unwrap();
+                assert!(
+                    editor.approve(&view, (120, 28)),
+                    "genuine separate confirmation"
+                );
+                view.editor = Some(editor);
             }
         }
+    }
+
+    #[test]
+    fn legacy_mouse_coordinates_never_become_commands() {
         for sequence in [b"\x1b[M t$".as_slice(), b"\x1b[M q$", b"\x1b[M c$"] {
             let mut view = View::default();
             view.timeline(&page(&notes()));
