@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- In live home, press `r` for one explicit follow-list refresh. Resolve and stage
+  a bounded replacement before committing eligible membership. Keep the active
+  feed on failure, report scoped refresh outcomes, and retire old work before
+  admitting another generation. Finite home and preview remain finite.
+
 - In live home, press `u` on a selected verified note to open its author on the
   first configured source. This creates one separate bounded connection. Back
   restores the home selection and visible position when retained and space permits.
@@ -22,7 +27,7 @@
   Local pages, full notes and quit do not grant network or save permission.
   Preserve unknown versus unresolved coverage and exact saved gap counts.
 
-- Add opt-in `--home --tui` for a frozen verified follow list. Keep local pages,
+- Add opt-in `--home --tui` for an initially verified follow list. Keep local pages,
   note authors, nested conversations and source interruption warnings. Initial
   note transport requires timely local leases. No owner profiles, automatic list
   refresh or home persistence.
