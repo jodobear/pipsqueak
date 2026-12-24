@@ -178,6 +178,8 @@ fn authors(event: &VerifiedEvent, now: u64) -> std::result::Result<Vec<String>, 
 pub(crate) struct Selection {
     pub authors: Vec<String>,
     pub event_id: String,
+    pub created_at: u64,
+    pub source_indices: Vec<usize>,
     pub deadline: Instant,
 }
 
@@ -331,17 +333,18 @@ async fn resolve_at(
         .into_iter()
         .next();
     let mut status = if complete { "ready" } else { "partial" };
-    let mut keys = Vec::new();
-    let mut source_indices = Vec::new();
-    if let Some(event) = &selected {
-        match authors(event, now) {
-            Ok(found) => keys = found,
+    let selection = if let Some(event) = selected {
+        let keys = match authors(&event, now) {
+            Ok(found) => found,
             Err(reason) => {
                 status = reason;
                 complete = false;
+                Vec::new()
             }
-        }
-        if let Some(seen) = store.seen_on(&event.as_event().id) {
+        };
+        let event = event.as_event();
+        let mut source_indices = Vec::new();
+        if let Some(seen) = store.seen_on(&event.id) {
             source_indices = sources
                 .iter()
                 .enumerate()
@@ -352,14 +355,30 @@ async fn resolve_at(
         if complete && keys.is_empty() {
             status = "empty";
         }
+        Some(Selection {
+            authors: keys,
+            event_id: event.id.clone(),
+            created_at: event.created_at,
+            source_indices,
+            deadline,
+        })
     } else {
         status = if complete { "missing" } else { "partial" };
         complete = false;
-    }
+        None
+    };
     for (index, source) in sources.iter().enumerate() {
         crate::emit(out, source.record(index))?;
     }
-    let id = selected.as_ref().map(|event| &event.as_event().id);
+    let (id, created_at, keys, source_indices) = match &selection {
+        Some(selected) => (
+            Some(&selected.event_id),
+            Some(selected.created_at),
+            selected.authors.as_slice(),
+            selected.source_indices.as_slice(),
+        ),
+        None => (None, None, &[] as &[String], &[] as &[usize]),
+    };
     for (part, authors) in keys.chunks(PART_AUTHORS).enumerate() {
         crate::emit(
             out,
@@ -370,22 +389,14 @@ async fn resolve_at(
     crate::emit(
         out,
         json!({"type":"follows-end","owner":config.author,"event_id":id,
-        "created_at":selected.as_ref().map(|e|e.as_event().created_at),"status":status,
+        "created_at":created_at,"status":status,
         "parts":keys.len().div_ceil(PART_AUTHORS),"authors":keys.len(),"sources":source_indices,
         "complete":complete,"at":now}),
     )?;
     if !complete {
         return Err(IncompleteList.into());
     }
-    Ok(Selection {
-        authors: keys,
-        event_id: selected
-            .ok_or("missing selected list")?
-            .as_event()
-            .id
-            .clone(),
-        deadline,
-    })
+    selection.ok_or_else(|| "missing selected list".into())
 }
 
 #[cfg(test)]
@@ -409,6 +420,97 @@ mod tests {
             serde_json::from_value(serde_json::to_value(event).unwrap()).unwrap();
         VerifiedEvent::try_from(raw).unwrap()
     }
+    #[tokio::test]
+    async fn resolver_returns_exact_winner_timestamp_and_source_indices() {
+        use futures::SinkExt;
+        use std::time::Duration;
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+        let owner = key(1).public_key().to_hex();
+        let [(first, first_author), (second, second_author), (older, _)] =
+            [(100, 2), (100, 3), (99, 4)].map(|(time, n)| {
+                let author = key(n).public_key().to_hex();
+                (list(time, vec![vec!["p".into(), author.clone()]]), author)
+            });
+        let (winner, loser, winner_author) = if first.as_event().id < second.as_event().id {
+            (first, second, first_author)
+        } else {
+            (second, first, second_author)
+        };
+
+        let mut args = vec![
+            "--follows-preview".into(),
+            owner.clone(),
+            "--timeout-ms".into(),
+            "2000".into(),
+        ];
+        let mut peers = Vec::new();
+        for event in [&loser, &winner, &older, &winner] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            args.extend([
+                "--relay".into(),
+                format!("ws://{}", listener.local_addr().unwrap()),
+            ]);
+            let expected_filter = json!({"authors":[owner],"kinds":[3],"limit":1});
+            peers.push(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = accept_async(stream).await.unwrap();
+                let req: Value =
+                    serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(req, json!(["REQ", req[1], expected_filter]));
+                ws.send(Message::Text(
+                    json!(["EVENT", req[1], event.as_event()])
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(json!(["EOSE", req[1]]).to_string().into()))
+                    .await
+                    .unwrap();
+                let mut closes = 0;
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    assert_eq!(
+                        serde_json::from_str::<Value>(&text).unwrap(),
+                        json!(["CLOSE", req[1]])
+                    );
+                    closes += 1;
+                }
+                assert_eq!(closes, 1);
+            });
+        }
+
+        let config = Config::parse(args).unwrap();
+        let deadline = Instant::now() + config.timeout;
+        let mut rows = Vec::new();
+        let selected = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut output = crate::output::Sync(&mut rows);
+            let (resolved, _) = tokio::join!(
+                resolve_at(&config, &mut output, std::future::pending(), 100, deadline),
+                futures::future::join_all(peers),
+            );
+            resolved
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(selected.event_id, winner.as_event().id);
+        assert_eq!(selected.created_at, 100);
+        assert_eq!(selected.source_indices, [1, 3]);
+        assert_eq!(selected.authors, [winner_author]);
+        assert_eq!(selected.deadline, deadline);
+
+        let output = String::from_utf8(rows).unwrap();
+        let terminal: Value = serde_json::from_str(output.lines().last().unwrap()).unwrap();
+        assert_eq!(
+            terminal,
+            json!({"type":"follows-end","owner":owner,"event_id":winner.as_event().id,
+                "created_at":100,"status":"ready","parts":1,"authors":1,"sources":[1,3],
+                "complete":true,"at":100})
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn buffered_preview_eose_cannot_complete_at_the_shared_cutoff() {
         for elapsed in [999, 1000, 1001] {
