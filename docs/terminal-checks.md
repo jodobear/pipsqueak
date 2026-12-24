@@ -45,8 +45,9 @@ deferred.
 
 Follow [SDK replay policy and commands](../AGENTS.md#sdk-replay) for committed
 snapshots, cache preparation, locked/offline execution and the manual alternative.
-The replay's Cargo metadata, package identity and direct dependency checks bind
-the archived SDK. Its build JSON selects the actual executable for PTY checks;
+The replay's Cargo metadata binds the archived SDK. `cargo pkgid` must find
+one SDK. `cargo tree` must show that exact path and version as a direct normal
+dependency for the configured target. Its build JSON selects the actual executable for PTY checks;
 custom native targets remain supported. The selected-thread suite remains a
 separate manual replay observation, not a second ordinary native execution.
 
