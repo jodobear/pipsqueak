@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Actual PTY body selection, editor isolation and mouse-mode restoration."""
+import argparse
+import asyncio
+import json
+import os
+import signal
+from pathlib import Path
+
+from layout_oracle import last_row_ready, validated_reading_offset
+from scroll_checks import final_capture
+from terminal_vt import Failure, require
+from thread_acceptance import ThreadCase, load_bundle
+
+
+def selected(screen, event):
+    """Bind the ID preview and reverse style to this note's own metadata."""
+    try:
+        require('selected ' + event['id'][:12] in screen.row_text(screen.grid[1]),
+                'selected ID differs')
+        offset = validated_reading_offset(screen)
+        row, _ = screen.token(event['content'])
+        require(row > 1, 'missing metadata row')
+        heading = screen.grid[row - 1]
+        require(screen.row_text(heading)[offset:].rstrip() ==
+                '> by ' + event['pubkey'][:12] + '  ·  unix ' + str(event['created_at']),
+                'selected metadata differs')
+        require(dict(heading[offset].style).get('7'), 'own metadata lacks reverse style')
+        require(not any(dict(cell.style).get('7') for line in screen.grid for cell in line[:offset]),
+                'sidebar borrowed selection')
+        require(last_row_ready(screen), 'incomplete help row')
+        return True
+    except Failure:
+        return False
+
+
+def body_point(screen, event):
+    row, _ = screen.token(event['content'])
+    start = screen.row_text(screen.grid[row]).index(event['content'])
+    text_offset = 0
+    for column, cell in enumerate(screen.grid[row]):
+        text = screen.row_text([cell])
+        if text_offset == start and text:
+            return column + 1, row + 1
+        text_offset += len(text)
+    raise Failure('body text does not start on a cell boundary')
+
+
+async def one_case(command, out, mode):
+    out.mkdir(parents=True, exist_ok=False)
+    bundle = load_bundle()
+    notes = bundle['cache']
+    bundle['root'] = notes[0]
+    cache = out / 'cache.jsonl'
+    cache.write_text(''.join(json.dumps(event) + '\n' for event in notes))
+    private = out / 'private'
+    private.mkdir(mode=0o700)
+    destination = private / 'fresh.json'
+    extra = []
+    if mode == 'editor':
+        extra = ['--draft-author', bundle['author'], '--draft-out', str(destination)]
+    elif mode == 'save-error':
+        extra = ['--checkpoint-out', str(destination)]
+    async with ThreadCase([*command, *extra], out / 'pty', cache, bundle) as case:
+        await case.ready([event['content'] for event in notes])
+        await case.relay.deliver('profile', 'EOSE')
+        await case.relay.deliver('feed', 'EOSE')
+        await case.wait(lambda: selected(case.tty.screen, notes[0])
+                        and 'live eose' in case.tty.screen.text(), 'completed initial frame')
+        screen = case.tty.screen
+        require(screen.modes[1000] and screen.modes[1006], 'mouse reporting not enabled')
+        require(not screen.modes[1002] and not screen.modes[1003], 'motion reporting enabled')
+        requests = len(case.relay.requests)
+        if mode == 'selection':
+            case.tty.send(b'j')
+            await case.wait(lambda: selected(screen, notes[1]), 'keyboard second ID')
+            case.tty.send(b'k')
+            await case.wait(lambda: selected(screen, notes[0]), 'keyboard first ID')
+            column, row = body_point(screen, notes[1])
+            case.tty.send(f'\x1b[<0;{column};{row}M'.encode())
+            await case.wait(lambda: selected(screen, notes[1]), 'mouse second ID and style')
+            # A later keyboard movement is the input-consumption barrier. Every
+            # inert report must leave the second ID selected before that movement.
+            case.tty.send(b'\x1b[<0;qt;999M\x1b[M t$\x1b[<64;23;9M'
+                          b'\x1b[<0;23;9mk')
+            await case.wait(lambda: selected(screen, notes[0]), 'inert reports then keyboard first')
+            require(len(case.relay.requests) == requests, 'mouse activated remote demand')
+            await case.finish()
+        elif mode == 'editor':
+            case.tty.send(b'c')
+            await case.wait(lambda: 'Compose reply' in screen.text(), 'editor open')
+            case.tty.send(b'\x1b[<0;23;9M\x1b[M t$qnh')
+            await case.wait(lambda: '3 of 256 bytes' in screen.text() and 'qnh' in screen.text(),
+                            'mouse inert while ordinary editor keys remain text')
+            require(len(case.relay.requests) == requests, 'editor mouse activated remote demand')
+            require(not destination.exists(), 'mouse wrote an unsigned draft')
+            case.tty.send(b'\x07')
+            await case.wait(lambda: selected(screen, notes[0]), 'cancel restores selected ID')
+            await case.finish()
+            require(not destination.exists(), 'cancel wrote an unsigned draft')
+        elif mode == 'signal':
+            os.kill(case.tty.child.pid, signal.SIGTERM)
+            await case.finish(quit_key=False)
+        else:
+            destination.write_bytes(b'occupied after admission')
+            await case.finish(expected=1)
+            require(b'checkpoint I/O' in case.tty.raw, 'authoritative save error missing')
+            require(destination.read_bytes() == b'occupied after admission', 'occupied output changed')
+        require(b'\x1b[?1006l\x1b[?1000l' in case.tty.raw, 'mouse modes not disabled')
+    peer = json.loads((out / 'pty/relay.json').read_text())
+    peer.update(tasks=len(case.relay.tasks), retiring=len(case.relay.retiring))
+    sentinel = json.loads((out / 'pty/sentinel.json').read_text())
+    sentinel['errors'] = list(case.sentinel.errors)
+    final_capture(peer, sentinel, bundle['author'], bytes(case.tty.raw), case.forbidden)
+    (out / 'result.json').write_text(json.dumps(dict(case=mode, passed=True,
+        keyboard_id=notes[1]['id'], mouse_id=notes[1]['id'])) + '\n')
+
+
+async def run(command, out):
+    out.mkdir(parents=True, exist_ok=False)
+    for mode in ('selection', 'editor', 'signal', 'save-error'):
+        await one_case(command, out / mode, mode)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('command', nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    command = args.command[1:] if args.command[:1] == ['--'] else args.command
+    require(bool(command), 'missing explicit binary')
+    asyncio.run(run(command, args.out))

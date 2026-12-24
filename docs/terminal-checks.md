@@ -421,3 +421,20 @@ Run `python3 -B dev/test-layout.py` and `python3 -O -B dev/test-layout.py`, then
 `dev/check-hierarchy` with the built executable. The checker compares every row
 at 120×28 and 80×24, including the reading pane's selected style and the unchanged
 13×8 warning. Unit checks cover the 119/120-column and 11/12-row boundaries.
+
+## Mouse selection and restoration
+
+Run `python3 -B dev/check-mouse --out NEW_DIRECTORY -- BINARY` and repeat with
+`python3 -O -B`. Four actual PTY cases check keyboard/body-click ID and own-row
+reverse-style equivalence, inert legacy and malformed reports, editor text and
+cancel, SIGTERM, and a checkpoint conflict created after admission. Every case
+checks reporting modes 1000/1006, restoration, final feed/profile-only wire
+scope, peer retirement, zero hint contacts and child cleanup. Motion modes stay
+off. The save-error case retains the occupied file and requires the checkpoint
+diagnostic. No mouse action opens a remote request.
+
+Run `cargo test --locked --lib mouse` for deterministic frame invalidation,
+fragmentation across ticks, bounded malformed tails, legacy coordinates, paste
+boundaries, command capacity and separate draft confirmation. Timed Escape and
+its first following bracket have separate existing-tick boundaries. Tests keep
+both sides of that boundary and document when local paging can already occur.
