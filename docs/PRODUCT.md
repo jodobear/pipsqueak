@@ -27,7 +27,7 @@ Intended direction:
 - Android and web feasibility trials before support claims.
 - Standalone SDK examples extracted from working client behavior.
 
-Intended workflows include composing and publishing posts; following, configured-relay/global and latest feeds; explicit refresh; DMs; reactions and emoji; and image browsing. These are future workflows, not current support claims or a requirement to implement them together. A global feed means data from chosen sources, never complete visibility of Nostr.
+Broader end-to-end workflows include composing and publishing posts; persistent following, configured-relay/global and latest feeds; further refresh controls; DMs; reactions and emoji; and image browsing. These extend the bounded reader modes above. They remain future work, not current support claims or a requirement to implement them together. A global feed means data from chosen sources, never complete visibility of Nostr.
 
 Trending over the last 24 hours is a discovery candidate. Define source, time window, ranking and incomplete-data behavior before delivery. Third-party ranking services remain explicit dependencies rather than implicit protocol behavior.
 
