@@ -43,19 +43,12 @@ roots, narrow filters, cross-author/hostile replies, feed progress during and af
 thread, invalid/retired frames, source hints and shutdown. Full history remains
 deferred.
 
-Run `dev/check-sdk SDK_CHECKOUT FULL_SDK_SHA` after the pinned checks.
-Replay uses committed snapshots and runs Cargo locked and offline. Populate
-the native cache first. Cargo metadata checks the archived app and its SDK
-path without fetching other targets. `cargo pkgid` must find one SDK.
-`cargo tree` must show that exact path and version as a direct normal
-dependency for the configured target.
-
-After the headless, TUI and selected-thread tests, Cargo reports the default
-binary in its build JSON. Both PTY modes and the selected-thread check use
-that executable inside the private target directory. An explicit native
-`CARGO_BUILD_TARGET` works too. The replay controls use tiny local crates to
-check SDK selection and executable identity. See [SDK replay](../AGENTS.md#sdk-replay)
-for review and manual runs.
+Follow [SDK replay policy and commands](../AGENTS.md#sdk-replay) for committed
+snapshots, cache preparation, locked/offline execution and the manual alternative.
+The replay's Cargo metadata, package identity and direct dependency checks bind
+the archived SDK. Its build JSON selects the actual executable for PTY checks;
+custom native targets remain supported. The selected-thread suite remains a
+separate manual replay observation, not a second ordinary native execution.
 
 Suite derives from independent v5 acceptance and fault controls. Queued-shutdown
 tests adapt to Python 3.12's connection count and Python 3.13's transport tracking.
@@ -142,18 +135,8 @@ checker controls covering stale rows, reordered content, missing selection style
 wrong dimensions with otherwise valid content, a lost narrow warning and splits
 immediately after status/warning text or within the final row.
 
-![Cached synthetic notes in Ghostty](ghostty-cache.png)
-
-Original capture at app commit
-`bd2ff9fde3f4268ed1c52195f0ffb5c1b537a664`, Ghostty 1.3.1, private
-KWin/Xwayland session. Loopback relay unavailable; cached notes remained visible.
-Associated trial recorded app and Ghostty exit 0 after SIGINT to app. Image
-shows cached rendering; trial exit records support signal shutdown. Ghostty
-keyboard navigation, live delivery and native Wayland require separate evidence.
-Automated PTY checks run without a GUI.
-
-Original PNG SHA-256:
-`216aa4ae15e49898491d178b64ddd97d5cb65d08e10b32aab0fee6456d7afb80`.
+See the [historical cached capture](terminal-evidence.md#cached-terminal-capture)
+for its exact revision, image digest and limits.
 
 ## Opt-in reconnect acceptance
 
@@ -170,75 +153,13 @@ A separate two-source case verifies the last reporting source and outcome,
 persistent unresolved coverage and warning-first narrow rendering. Coverage
 remains unresolved; no timing or speed claim.
 
-An isolated KWin virtual-display Ghostty trial exercised Enter/Escape thread
-open/close, feed arrival, one reconnect and `q`. App, Ghostty and compositor
-exited zero; saved termios matched and relay sockets retired. Private HOME,
-runtime directory, D-Bus session and display excluded the user's session.
-Rootless Xwayland image capture failed with `X_GetImage BadMatch`, so this
-trial establishes functional interaction and cleanup, not visual acceptance.
+A [historical interaction trial](terminal-evidence.md#reconnect-interaction-trial)
+records separate GUI evidence and capture limitations.
 
 ## Release display latency
 
-Two 12-process campaigns used unchanged app `ab1f5202c32acd2d452238b1ca9bef5c697ab26a`
-and its locked SDK pin. Only the corrected after-read campaign measures signed-note offer to completed
-PTY-frame receipt. Initial timestamps precede the final read. Neither measures
-physical display. [All 24 samples](tui-display/samples.csv) retain
-individual delays, q-to-observed-cleanup times, idle CPU ticks and context switches.
-
-| Campaign | Timestamp | Offer-to-observation min / median / max ms | q-to-observed-cleanup range ms |
-|---|---|---:|---:|
-| Initial | Just before final read | 0.776 / 3.778 / 29.786 | 5.292–14.018 |
-| Reversed repeat | After final read, before parsing | 0.649 / 2.666 / 7.877 | 5.296–7.052 |
-
-![Signed-note offer to complete PTY-frame receipt](tui-display/latency.png)
-
-`Projection` already wakes `interact` through `Notify`. The 50 ms tick checks
-resize and standalone Escape. These observations do not identify tick-bound
-live-note latency or justify a scheduling change. First-campaign timestamps
-were sampled just before the final read and do not timestamp completed receipt.
-Keep their spread separately rather than combine distributions
-or infer an improvement. Shared-host scheduling and observer overhead remain.
-Neither campaign changes runtime, polling, output policy, limits or deadlines.
-
-Reproduce with Rust 1.100.1, release optimization, debug 0, locked/offline Cargo,
-two build jobs on CPUs 9–11, a distinct Cargo target, and the Cargo-reported
-executable. Client uses CPU 8 with two Tokio workers. Executable SHA-256 was
-`1ea1adfc62fd62feadbd9e2f5e1c56ce485591b9422917c28f89b539f450c476`.
-Use the sealed `dev/fixtures/cache.jsonl` and `bundle.json` with the existing
-independent `Case`, `Relay`, controlling `Terminal`, and VT observer. Terminal is
-120 columns by 28 rows, continuously drained through readiness notifications.
-Profile budget remains 15 seconds; no profile response is released.
-
-After cache presentation, release relay admission, send live EOSE, and await its
-presented status. Sample process CPU ticks and context switches across two quiet
-seconds. Offer the signed `after` note after delays 0, 1, 24, 49, 51 and 75 ms,
-twice in fresh processes; repeat in reverse order. Delays are relative to that
-quiet interval, not internal tick phase. Timestamp immediately before EVENT send
-and immediately after each PTY read, before VT parsing. Require the newest
-clear-screen frame to finish through row 28's final reset and contain exact signed
-content, timestamp and author prefix. Bind these to the fixture ID; TUI does not
-render an event ID. Verify those fields in the captured frame itself, not text
-concatenated from earlier frames. No note may be visible before offer. Missing
-completion within two seconds fails. Then send q and require exit 0, socket
-retirement, restored termios and terminal modes.
-
-Each run recorded 40 voluntary context switches across two seconds, consistent
-with existing 20 Hz resize checks. CPU used 0–1 ticks at 100 ticks/second;
-involuntary switches ranged 22–80. These are leader-thread `/proc` counters,
-not whole-process CPU/wakeup totals. Concurrent SDK builds on other CPUs
-overlapped both campaigns; independent Python controls also ran on CPUs 9–11
-during part of collection. These were shared-host measurements, not quiet-host
-measurements. The q metric ends after observed process cleanup/finish, including
-the driver's 5 ms exit polling, termios checks and socket-readiness checks; it
-is not a kernel process-exit timestamp.
-
-Withholding EVENT failed the observer deadline and reaped its child. All 24
-positive frame hashes and raw signed metadata passed independent post-audit.
-Release navigation, hostile-content, invalid-cache and post-EOSE PTY checks
-passed; Python terminal controls passed 94 cases in both interpreter modes.
-An earlier sandbox-only attempt could not create loopback sockets and is excluded.
-Existing stalled-frame/stop/restoration controls remain unchanged. No stalled
-reader timing or general user-latency promise follows from these draining cases.
+See the [historical display-latency report](terminal-evidence.md#release-display-latency).
+Its samples are observations, not current performance guarantees.
 
 ## Hierarchy and narrow coverage
 
@@ -439,6 +360,8 @@ fragmentation across ticks, bounded malformed tails, legacy coordinates, paste
 boundaries, command capacity and separate draft confirmation. Timed Escape and
 its first following bracket have separate existing-tick boundaries. Tests keep
 both sides of that boundary and document when local paging can already occur.
+
+## Home refresh
 
 Home replacement has its own nonempty SDK suite, `SDK_SUITE refresh`, running
 `cargo test --locked --offline --lib refresh::tests`. It follows `home-live`;

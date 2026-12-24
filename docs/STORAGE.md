@@ -1,5 +1,8 @@
 # Local drafts, offline Library and personal servers
 
+Proposed storage design. No writable Library or draft database ships today.
+The current offline reader opens prepared immutable fixtures only.
+
 Follow the [roadmap](PRODUCT.md#delivery-priorities). The first signer
 check needs no database. Start native storage with the offline writer.
 Use one SQLite database per local profile. Add Library tables as saved
