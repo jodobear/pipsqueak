@@ -33,12 +33,6 @@ nonzero on failure. Captured terminal bytes stay in `terminal.bin` files.
 Never print those files to a terminal. Remove owned scratch directory after
 review. CI uses separate ephemeral output directories and removes them on exit.
 
-Fleet blocks host loopback. Its two `dev/test-terminal.py` commands add
-`--unix-peer` to run the same inert cases over a private Unix socket. The
-fixture adapter accepts only the sentinel `ws://127.0.0.1:0`. WebSocket
-framing and assertions stay unchanged. Keep the default TCP runs above
-and actual app checks on the native builder.
-
 Self-tests exercise inert good/fault peers, VT parser, exact relay filters and
 IDs, diagnostics, cleanup and queued shutdown callbacks. Both interpreter modes
 must pass. Actual native acceptance covers three cached notes, visible selection,

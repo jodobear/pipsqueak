@@ -51,6 +51,10 @@ jobs:
         run: python3 -B dev/test-passed-pr.py
       - name: Release candidate controls
         run: python3 -B dev/test-release.py
+      - name: Layout controls
+        run: |
+          python3 -B dev/test-layout.py
+          python3 -O -B dev/test-layout.py
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
