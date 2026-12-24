@@ -1,4 +1,5 @@
 //! Headless feed runtime. The SDK owns verification, ordering, and network reads.
+mod author;
 mod compose;
 mod output;
 mod thread;
@@ -760,12 +761,14 @@ async fn run_inner(
                 match command {
                     Some(crate::ui_command::Command::Secondary { generation, open }) => pending_secondary = Some((generation, open)),
                     Some(crate::ui_command::Command::History) => history_controls.key(),
+                    Some(crate::ui_command::Command::Author { .. }) => {},
                     None => { ui_commands.take(); }
                 }
             }
             command = async { thread_commands.as_mut().unwrap().recv().await }, if thread_commands.is_some() => {
                 match command {
                     Some(command @ thread::Command::Open { .. }) => pending_thread = Some(command),
+                    Some(thread::Command::AuthorOpen { .. }) => {},
                     Some(thread::Command::Close) => pending_thread = None,
                     None => { thread_commands.take(); }
                 }
@@ -880,6 +883,8 @@ async fn run_inner(
         }
         gaps
     });
+    let (author_tx, mut author_rx) = tokio::sync::mpsc::channel(1);
+    let mut author = author::Session::default();
     let mut live = FuturesUnordered::new();
     let outcome: Result<()> = async {
         if let Some(deadline) = config.home_deadline {
@@ -909,6 +914,11 @@ async fn run_inner(
                 command = async { ui_commands.as_mut().unwrap().recv().await }, if ui_commands.is_some() => {
                     match command {
                         Some(crate::ui_command::Command::History) => history_controls.key(),
+                        Some(crate::ui_command::Command::Author { generation, note, deadline }) => {
+                            if interactive && config.home_authors.is_some() {
+                                author.command(generation, note, deadline);
+                            }
+                        }
                         Some(crate::ui_command::Command::Secondary { generation, open }) => {
                             secondary_generation = generation;
                             secondary_admission.take();secondary_live.take();secondary_snapshots.take();
@@ -924,8 +934,23 @@ async fn run_inner(
                 }
                 command = async { thread_commands.as_mut().unwrap().recv().await }, if thread_commands.is_some() => {
                     if let Some(command) = command {
-                        thread.command(command, client.clone(), relays.clone(), config.timeout, thread_tx.clone());
+                        match command {
+                            thread::Command::AuthorOpen { generation, author_generation, root, nested } => {
+                                if config.home_authors.is_some() && author.accepts(author_generation, &root) {
+                                    thread.command(thread::Command::Open { generation, root, nested }, client.clone(), vec![relays[0].clone()], config.timeout, thread_tx.clone());
+                                } else {
+                                    out.thread_update(thread::Update::Status(generation, "Author request is not active".into()))?;
+                                }
+                            }
+                            ordinary => thread.command(ordinary, client.clone(), relays.clone(), config.timeout, thread_tx.clone()),
+                        }
                     } else { thread_commands.take(); }
+                }
+                update = author.drive(config.mode, &config.relays[0], client.clone(), author_tx.clone()), if author.active() => {
+                    if let Some(update) = update { out.author_update(update)?; }
+                }
+                update = author_rx.recv() => {
+                    if let Some(update) = update { out.author_update(update)?; }
                 }
                 update = thread_rx.recv() => {
                     if let Some(update) = update { out.thread_update(update)?; }
@@ -1042,6 +1067,13 @@ async fn run_inner(
     // Signal both owners even when output or observation fails. Refresh futures stay
     // polled through SDK shutdown so partial counts can be reported accurately.
     drop(thread);
+    let author_end = author.finish().await;
+    let mut author_output: Result<()> = Ok(());
+    while let Ok(update) = author_rx.try_recv() {
+        if author_output.is_ok() {
+            author_output = out.author_update(update);
+        }
+    }
     drop(secondary_admission);
     drop(secondary_live);
     drop(secondary_snapshots);
@@ -1090,6 +1122,8 @@ async fn run_inner(
     pool.shutdown();
     let drained = network.await;
     outcome?;
+    author_output?;
+    author_end?;
     let gaps = history_stopped?;
     history_cleanup?;
     let store = stopped?;

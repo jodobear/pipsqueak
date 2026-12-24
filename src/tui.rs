@@ -75,6 +75,8 @@ struct View {
     page: Option<Timeline>,
     pages: crate::pages::Pages,
     secondary_author: Option<String>,
+    selected_author: Option<String>,
+    author_timeout: Duration,
     secondary_cache: Option<Timeline>,
     secondary: Option<Box<View>>,
     secondary_generation: u64,
@@ -143,6 +145,43 @@ impl View {
             );
         }
     }
+    fn open_author(&mut self) {
+        if self.home.is_none()
+            || self.thread.is_some()
+            || self.secondary.is_some()
+            || self.full_note
+        {
+            self.local_status("Author view requires a selected live-home note");
+            return;
+        }
+        let Some(note) = self
+            .page
+            .as_ref()
+            .and_then(|p| p.events.get(self.index()))
+            .cloned()
+        else {
+            self.local_status("Select a verified live-home note before opening its author");
+            return;
+        };
+        self.pages.pin();
+        self.secondary_generation += 1;
+        self.selected_author = Some(note.as_event().pubkey.clone());
+        let mut child = View {
+            selected: Some(note.as_event().id.clone()),
+            status: "Author attempt pending on first configured source".into(),
+            ..Default::default()
+        };
+        if let Some(page) = self.pages.for_author(&note.as_event().pubkey) {
+            child.retained_timeline(&page);
+        }
+        self.secondary = Some(Box::new(child));
+        self.ui_command(crate::ui_command::Command::Author {
+            generation: self.secondary_generation,
+            note: Some(note),
+            deadline: Instant::now() + self.author_timeout,
+        });
+        self.generation += 1;
+    }
     fn open_secondary(&mut self) {
         if self.secondary_author.is_none() {
             self.local_status("Secondary author not configured");
@@ -179,10 +218,19 @@ impl View {
         if self.secondary.is_none() {
             return;
         }
+        let author = self.selected_author.take().is_some();
         self.retire_secondary();
-        self.ui_command(crate::ui_command::Command::Secondary {
-            generation: self.secondary_generation,
-            open: false,
+        self.ui_command(if author {
+            crate::ui_command::Command::Author {
+                generation: self.secondary_generation,
+                note: None,
+                deadline: Instant::now(),
+            }
+        } else {
+            crate::ui_command::Command::Secondary {
+                generation: self.secondary_generation,
+                open: false,
+            }
         });
     }
     fn back(&mut self) {
@@ -259,10 +307,19 @@ impl View {
             ..Default::default()
         }));
         if let Some(tx) = &self.commands
-            && let Err(error) = tx.try_send(crate::thread::Command::Open {
-                generation: self.thread_generation,
-                root,
-                nested,
+            && let Err(error) = tx.try_send(if self.selected_author.is_some() {
+                crate::thread::Command::AuthorOpen {
+                    generation: self.thread_generation,
+                    author_generation: self.secondary_generation,
+                    root,
+                    nested,
+                }
+            } else {
+                crate::thread::Command::Open {
+                    generation: self.thread_generation,
+                    root,
+                    nested,
+                }
             })
         {
             assert!(
@@ -497,6 +554,40 @@ impl Output for Projection {
             child.retained_timeline(page);
             view.recheck_editor();
         }
+        view.generation += 1;
+        self.changed.notify_one();
+        Ok(())
+    }
+    fn author_update(&mut self, update: crate::author::Update) -> Result<()> {
+        let mut view = self.view.borrow_mut();
+        let generation = match &update {
+            crate::author::Update::Page(g, _, _) | crate::author::Update::Status(g, _) => *g,
+        };
+        if generation != view.secondary_generation
+            || view.selected_author.is_none()
+            || view.secondary.is_none()
+        {
+            return Ok(());
+        }
+        match update {
+            crate::author::Update::Page(_, key, page) => {
+                if view.selected_author.as_deref() != Some(&key) {
+                    return Ok(());
+                }
+                if page
+                    .events
+                    .iter()
+                    .any(|e| e.as_event().pubkey != key || e.as_event().kind != 1)
+                {
+                    return Err("author projection scope mismatch".into());
+                }
+                view.secondary.as_mut().unwrap().retained_timeline(&page);
+            }
+            crate::author::Update::Status(_, status) => {
+                view.secondary.as_mut().unwrap().status = terminal_text(&status, 256);
+            }
+        }
+        view.recheck_editor();
         view.generation += 1;
         self.changed.notify_one();
         Ok(())
@@ -1085,8 +1176,10 @@ fn paint(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Pai
         } else if is_secondary {
             format!(
                 "Pipsqueak / secondary author {} · Feed: {} new",
-                feed.secondary_author
-                    .as_deref()
+                feed.selected_author
+                    .as_ref()
+                    .or(feed.secondary_author.as_ref())
+                    .map(String::as_str)
                     .map_or("unknown", |id| &id[..12]),
                 feed.updates
             )
@@ -1645,6 +1738,10 @@ impl Keys {
                 }
                 continue;
             }
+            if self.0 == 0 && byte == b'u' {
+                view.open_author();
+                continue;
+            }
             if self.0 == 0 && byte == b'a' {
                 view.open_secondary();
                 continue;
@@ -2060,6 +2157,7 @@ pub async fn run_tui(mut config: Config, store: EventStore) -> Result<()> {
         } else {
             view.ui_sender = Some(ui_tx);
         }
+        view.author_timeout = config.timeout;
         view.secondary_author = config.secondary.clone();
         view.manual_history = config.manual_history;
     }

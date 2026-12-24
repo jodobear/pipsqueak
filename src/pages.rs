@@ -12,6 +12,21 @@ pub(crate) struct Pages {
     pub(crate) used: bool,
 }
 impl Pages {
+    pub(crate) fn pin(&mut self) {
+        if self.anchor.is_none() {
+            self.anchor = self
+                .retained
+                .as_ref()
+                .and_then(|p| p.events.get(self.start))
+                .map(|e| e.as_event().id.clone());
+        }
+    }
+    pub(crate) fn for_author(&self, key: &str) -> Option<Timeline> {
+        let mut page = self.retained.clone()?;
+        page.events
+            .retain(|event| event.as_event().pubkey == key && event.as_event().kind == 1);
+        Some(page)
+    }
     pub(crate) fn total(&self) -> usize {
         self.retained.as_ref().map_or(0, |p| p.events.len())
     }
