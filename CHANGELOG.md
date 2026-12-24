@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- Select visible note bodies with a left mouse press. Selection grants no network
+  request, thread opening or draft approval. Keyboard navigation stays available.
+  Interrupted mouse reports remain inert; Escape then q recovers from a truncated report.
+
 - Give wide feeds a separate reading pane at 120 columns and 12 rows or larger.
   Keep existing selection, keyboard commands, source warnings and narrow layouts.
   A final partial card includes metadata and at least one body line.
