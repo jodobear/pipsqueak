@@ -69,6 +69,7 @@ import private signing keys or store credentials in Library/logs.
 | Request | Bind exact event/author/draft revision/session generation |
 | Response | Verify signature, ID and every reviewed field; timeout/refusal never advances draft |
 | Edit/switch/disconnect | Invalidate approval, including switch-back; switch retires identity work/clears private views |
+| Unsaved draft on switch | Offer Stay/Discard until saving exists; then Save under original profile. Never move drafts implicitly. |
 | Reconnect | New session; preserve unsigned text/read access |
 | Publish | Separate approved destinations; cancellation cannot retract sent events |
 
