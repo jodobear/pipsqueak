@@ -227,6 +227,36 @@ class ThreadCase(i1.Case):
         require(self.tty.poll_exit() is None, 'thread close quit app')
 
 
+def initial_feed_kind(screen, event):
+    header = screen.row_text(screen.grid[0]).rstrip()
+    if header == 'Inert feed':
+        try:
+            row, _ = screen.token(event['content'])
+            metadata = screen.row_text(screen.grid[row - 1]) if row else ''
+            return 'legacy' if event['pubkey'][:12] in metadata and str(event['created_at']) in metadata else None
+        except Failure:
+            return None
+    try:
+        require(header == 'Pipsqueak / verified feed', 'complete feed header')
+        require(validated_reading_offset(screen) == 20, 'complete wide feed pane')
+        require(screen.row_text(screen.grid[-1]).rstrip() == FEED_HELP[120], 'complete initial footer')
+        require('selected ' + event['id'][:12] in screen.row_text(screen.grid[1]), 'initial selected ID')
+        screen.token(event['content'])
+        return 'app'
+    except Failure:
+        return None
+
+
+def complete_six_feed(screen):
+    try:
+        require(screen.row_text(screen.grid[0]).rstrip() == 'Pipsqueak / verified feed', 'feed redraw')
+        require(validated_reading_offset(screen) == 20, 'complete feed pane')
+        return (screen.row_text(screen.grid[1]).startswith('6 notes ')
+                and screen.row_text(screen.grid[-1]).rstrip() == FEED_HELP[120])
+    except Failure:
+        return False
+
+
 def sixth_feed_visible(screen, event, sibling):
     try:
         offset = validated_reading_offset(screen)
@@ -253,6 +283,9 @@ async def thread(command, out, bundle, open_key=b'\r', close_key=b'\x1b'):
                      'I2_HOSTILE_BEGIN', 'I2_HOSTILE_END']
     async with ThreadCase(command, out / 'thread', cache, bundle) as case:
         await case.ready([bundle['root']['content']])
+        await case.wait(lambda: initial_feed_kind(case.tty.screen, bundle['root']) is not None,
+                        'complete initial feed layout')
+        feed_kind = initial_feed_kind(case.tty.screen, bundle['root'])
         require(len(case.relay.requests) == 2, 'thread demand before keyboard open')
         await case.relay.deliver('feed', 'EOSE')
         case.tty.send(open_key)
@@ -322,9 +355,8 @@ async def thread(command, out, bundle, open_key=b'\r', close_key=b'\x1b'):
         require(close_index > escape_index, 'second thread CLOSE peer receipt preceded Escape')
         case.tty.send(b'g')
         await case.relay.deliver('feed', 'EVENT', bundle['reusedAfter'])
-        if reading_offset(case.tty.screen):
-            await case.wait(lambda: case.tty.screen.row_text(case.tty.screen.grid[1]).startswith('6 notes ')
-                            and case.tty.screen.row_text(case.tty.screen.grid[-1]).rstrip() == FEED_HELP[120],
+        if feed_kind == 'app':
+            await case.wait(lambda: complete_six_feed(case.tty.screen),
                             'six retained feed IDs before navigation')
             case.tty.send(b'jjjjj')
             progress = lambda: sixth_feed_visible(case.tty.screen, bundle['reusedAfter'], extra['duringSecond'])

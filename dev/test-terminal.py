@@ -451,6 +451,15 @@ class VerdictTests(unittest.TestCase):
         for index, char in enumerate('SUFFIX'):
             screen.grid[4][index] = Cell(char)
         self.assertFalse(accepted(screen), 'body token in sidebar')
+        for kind in ('header', 'footer'):
+            screen = self.wide_feed(events)
+            for index, char in enumerate('SUFFIX'):
+                screen.grid[4][index] = Cell(char)
+            row = 0 if kind == 'header' else 27
+            screen.grid[row] = [Cell() for _ in range(121)]
+            for index, char in enumerate('Broken app header' if kind == 'header' else 'Full note'):
+                screen.grid[row][index] = Cell(char)
+            self.assertFalse(accepted(screen), 'malformed app frame borrowed sidebar token')
         self.assertTrue(accepted(self.wide_feed(events)))
 
     def test_cache_error_wording(self):
