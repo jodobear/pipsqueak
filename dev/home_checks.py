@@ -1,5 +1,8 @@
 """Independent wire, retained-order and frame checks for synthetic home peers."""
 from layout_oracle import validated_reading_offset
+from layout_oracle import FEED_HELP
+HOME_HELP = {**FEED_HELP, 120: FEED_HELP[120] + ' · u author',
+             80: FEED_HELP[80] + ' u author'}
 import json
 import re
 from terminal_vt import require

@@ -9,12 +9,12 @@ from terminal_vt import require
 from history_checks import close_peers
 from home_checks import (
     check_author_connection, close_subscription, completed_selection, request_role,
-    ordered, selected, visible_rows,
+    HOME_HELP, ordered, selected, visible_rows,
 )
 from layout_oracle import FEED_HELP, THREAD_HELP
 F = json.loads((P / 'fixtures/home.json').read_text())
 ta.request_role = lambda msg, bundle: bundle['home_role'](msg)
-HELP = {120: FEED_HELP[120], 80: FEED_HELP[80], 63: 'q quit j/k move [/] pages t replies n nested g newest v full', 56: 'q quit j/k move [/] pages t replies n nested g newest', 13: FEED_HELP[13]}
+HELP = {120: HOME_HELP[120], 80: HOME_HELP[80], 63: 'q quit j/k move [/] pages t replies n nested g newest v full', 56: 'q quit j/k move [/] pages t replies n nested g newest', 13: FEED_HELP[13]}
 
 class AuthorRelay(ta.ThreadRelay):
     "First home relay with per-connection demand and contact checks."

@@ -104,8 +104,10 @@ anchor stay reachable with `g`, which returns home newest and clears that count.
 If the home selection or anchor is absent in the current retained snapshot,
 the affected view discloses the loss and uses
 the closest older retained note in timestamp-descending, ID-ascending order. It
-uses the closest newer note only when no older note remains. An empty store has
-no selected note. Local pages cannot establish complete history.
+uses the closest newer note only when no older note remains. Back commits that
+chosen fallback, so a nearer note arriving afterward cannot steal it. A later
+selection identity change resets full-note scrolling. An empty store has no
+selected note. Local pages cannot establish complete history.
 
 Within the author, Enter/`t` and `n` use the existing finite direct/nested window
 on the original first-source connection only, with
@@ -121,7 +123,11 @@ admission. The dedicated transport stays inert until a timely grant is accepted.
 Admission and withdrawal compete for one state. A withdrawn stage cannot rearm;
 failed or withdrawn staging starts no socket. An accepted author remains active
 until close or source failure. It never silently retries. Another author waits
-for the old driver to join. Source outcomes remain scoped to the author.
+for the old driver to join. Source outcomes remain scoped to the author. Pending, EOSE and ended state remain
+visible through unrelated primary updates and local action refusals. The author
+status counts skipped inputs as the sum of store drops, invalid, unmatched,
+future-dated and undecodable inputs reported by its SDK read. This is not a count
+of omitted notes or complete history. A live EOSE is not a closed subscription.
 
 Dedicated author transport accepts at most 65,536 bytes per message and frame,
 uses a 100 ms idle timeout and a 250 ms WebSocket close bound. After cancellation,

@@ -101,10 +101,16 @@ async fn retire(states: &mut States) -> Result<()> {
     .map_err(|_| "author demand retirement timed out after 500 ms")?
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Phase {
+    Pending,
+    Eose,
+    Ended,
+}
 pub(crate) enum Update {
     Page(u64, String, Timeline),
-    Status(u64, String),
     Ended(u64, String),
+    Report(u64, Phase, usize, String),
 }
 struct Request {
     generation: u64,
@@ -318,8 +324,10 @@ async fn run(
     let outcome: Result<()> = async {
         if !send(
             &tx,
-            Update::Status(
+            Update::Report(
                 generation,
+                Phase::Pending,
+                0,
                 "Author active on first configured source · waiting for EOSE".into(),
             ),
             &mut stopped,
@@ -343,15 +351,37 @@ async fn run(
             match event {
                 Event::Changed(changed) => {
                     let report = lease.report();
-                    let record = crate::report("author-live", &url, &report);
-                    let label = record["end"].as_str().unwrap_or("pending");
-                    let detail = record["detail"].as_str().unwrap_or("");
-                    let text = format!("Author source {label} {detail}");
-                    let update = if changed.is_err() {
-                        Update::Ended(generation, text)
+                    let phase = if changed.is_err()
+                        || matches!(
+                            report.end,
+                            Some(
+                                applecider::client::FetchEnd::Closed { .. }
+                                    | applecider::client::FetchEnd::Failed(_)
+                            )
+                        ) {
+                        Phase::Ended
+                    } else if report.is_complete() {
+                        Phase::Eose
                     } else {
-                        Update::Status(generation, text)
+                        Phase::Pending
                     };
+                    let skipped = report
+                        .dropped
+                        .saturating_add(report.invalid)
+                        .saturating_add(report.unmatched)
+                        .saturating_add(report.future_dated)
+                        .saturating_add(report.undecodable);
+                    let text = match &report.end {
+                        Some(applecider::client::FetchEnd::Eose) => "Author source eose".into(),
+                        Some(applecider::client::FetchEnd::Closed { message }) => {
+                            format!("Author source closed {message}")
+                        }
+                        Some(applecider::client::FetchEnd::Failed(error)) => {
+                            format!("Author source failed {error}")
+                        }
+                        None => "Author source pending".into(),
+                    };
+                    let update = Update::Report(generation, phase, skipped, text);
                     if !send(&tx, update, &mut stopped).await || changed.is_err() {
                         break;
                     }
@@ -449,9 +479,15 @@ pub(crate) async fn retirement_trial(mut states: States) -> Result<()> {
 #[cfg(test)]
 pub(crate) async fn blocked_send_trial() {
     let (tx, _rx) = tokio::sync::mpsc::channel(1);
-    tx.send(Update::Status(1, "queued".into())).await.unwrap();
+    tx.send(Update::Report(1, Phase::Pending, 0, "queued".into()))
+        .await
+        .unwrap();
     let (stop, mut stopped) = oneshot::channel();
-    let mut pending = Box::pin(send(&tx, Update::Status(1, "blocked".into()), &mut stopped));
+    let mut pending = Box::pin(send(
+        &tx,
+        Update::Report(1, Phase::Pending, 0, "blocked".into()),
+        &mut stopped,
+    ));
     assert!(futures::poll!(&mut pending).is_pending());
     stop.send(()).unwrap();
     assert!(

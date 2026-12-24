@@ -85,6 +85,9 @@ struct View {
     secondary_author: Option<String>,
     selected_author: Option<String>,
     author_ended: bool,
+    author_pending: bool,
+    author_admitted: bool,
+    author_skipped: usize,
     navigation_notice: String,
     selection_intent: Option<SelectionIntent>,
     viewport_row: Option<usize>,
@@ -208,6 +211,9 @@ impl View {
         self.secondary_generation += 1;
         self.selected_author = Some(note.as_event().pubkey.clone());
         self.author_ended = false;
+        self.author_pending = true;
+        self.author_admitted = false;
+        self.author_skipped = 0;
         let mut child = View {
             selected: Some(note.as_event().id.clone()),
             status: "Author attempt pending on first configured source".into(),
@@ -261,6 +267,22 @@ impl View {
             return;
         }
         let author = self.selected_author.take().is_some();
+        if author {
+            let chosen = self
+                .page
+                .as_ref()
+                .and_then(|page| {
+                    self.selected
+                        .as_ref()
+                        .and_then(|id| page.events.iter().find(|event| &event.as_event().id == id))
+                })
+                .cloned();
+            self.selection_intent = chosen.map(|note| SelectionIntent {
+                note,
+                anchor: self.pages.anchor_note(),
+                row: self.viewport_row.unwrap_or(0),
+            });
+        }
         self.retire_secondary();
         self.ui_command(if author {
             crate::ui_command::Command::Author {
@@ -505,8 +527,15 @@ impl View {
             .as_ref()
             .and_then(|intent| self.pages.restore(&intent.note, intent.anchor.as_ref()));
         if let Some((window, selected, notice)) = restored {
+            if self.selected != selected {
+                self.note_offset = 0;
+                self.pending_scroll.clear();
+                self.note_layout.get_mut().take();
+            }
             self.selected = selected;
-            self.navigation_notice = notice.into();
+            if self.selected_author.is_some() || !notice.is_empty() {
+                self.navigation_notice = notice.into();
+            }
             self.viewport_row = self.selection_intent.as_ref().map(|intent| intent.row);
             self.set_page(&window, false);
         } else {
@@ -638,8 +667,8 @@ impl Output for Projection {
         let mut view = self.view.borrow_mut();
         let generation = match &update {
             crate::author::Update::Page(g, _, _)
-            | crate::author::Update::Status(g, _)
-            | crate::author::Update::Ended(g, _) => *g,
+            | crate::author::Update::Ended(g, _)
+            | crate::author::Update::Report(g, _, _, _) => *g,
         };
         if generation != view.secondary_generation
             || view.selected_author.is_none()
@@ -661,12 +690,27 @@ impl Output for Projection {
                 }
                 view.secondary.as_mut().unwrap().retained_timeline(&page);
             }
-            crate::author::Update::Status(_, status) => {
-                view.secondary.as_mut().unwrap().status = terminal_text(&status, 256);
-            }
             crate::author::Update::Ended(_, status) => {
                 view.author_ended = true;
+                view.author_pending = false;
                 view.secondary.as_mut().unwrap().status = terminal_text(&status, 256);
+            }
+            crate::author::Update::Report(_, phase, skipped, status) => {
+                use crate::author::Phase;
+                let previous = if view.author_ended {
+                    Phase::Ended
+                } else if !view.author_pending {
+                    Phase::Eose
+                } else {
+                    Phase::Pending
+                };
+                view.author_admitted = true;
+                view.author_skipped = view.author_skipped.max(skipped);
+                if phase >= previous {
+                    view.author_ended = phase == Phase::Ended;
+                    view.author_pending = phase == Phase::Pending;
+                    view.secondary.as_mut().unwrap().status = terminal_text(&status, 256);
+                }
             }
         }
         view.recheck_editor();
@@ -1109,6 +1153,13 @@ fn shortcuts(feed: &View, view: &View, width: usize) -> String {
         .page
         .as_ref()
         .is_some_and(|page| !page.events.is_empty());
+    let home_author = feed.home.is_some()
+        && !back
+        && view.selected.as_ref().is_some_and(|id| {
+            view.page
+                .as_ref()
+                .is_some_and(|page| page.events.iter().any(|event| &event.as_event().id == id))
+        });
     let compose = selected && feed.cached && feed.editor.is_some();
     let replies = selected && !thread;
     let wide = [
@@ -1121,6 +1172,7 @@ fn shortcuts(feed: &View, view: &View, width: usize) -> String {
         (!thread).then_some("[/] pages"),
         author.then_some("a author"),
         history.then_some("h history"),
+        home_author.then_some("u author"),
     ]
     .into_iter()
     .flatten()
@@ -1145,6 +1197,7 @@ fn shortcuts(feed: &View, view: &View, width: usize) -> String {
         selected.then_some("v full"),
         author.then_some("a author"),
         history.then_some("h history"),
+        home_author.then_some("u author"),
     ];
     for group in groups.into_iter().flatten() {
         if row.width() + group.width() >= width {
@@ -1220,6 +1273,48 @@ fn interrupted_warning(primary: &str, secondary: &str, width: usize) -> String {
         return "coverage unresolved 2nd ended".into();
     }
     "coverage unresolved".into()
+}
+
+fn author_status(feed: &View, view: &View, columns: usize) -> String {
+    let phase = if feed.author_ended {
+        "Author ended"
+    } else if feed.author_pending {
+        if feed.author_admitted {
+            "Author pending"
+        } else {
+            "Author attempt pending"
+        }
+    } else {
+        "Author EOSE"
+    };
+    let skipped = if feed.author_skipped == 0 {
+        String::new()
+    } else {
+        format!(" · skipped {} inputs", feed.author_skipped)
+    };
+    let compact = if feed.author_skipped == 0 {
+        phase.into()
+    } else {
+        format!("{phase} · skip {}", feed.author_skipped)
+    };
+    let tiny = if feed.author_ended {
+        "Author ended"
+    } else if feed.author_pending {
+        "Author pend"
+    } else {
+        "Author EOSE"
+    };
+    [
+        format!("Status: {phase}{skipped} · {}", view.status),
+        format!("{phase}{skipped}"),
+        compact,
+        phase.into(),
+        tiny.into(),
+        "Author".into(),
+    ]
+    .into_iter()
+    .find(|label| whole_field_fits(label, columns))
+    .unwrap_or_default()
 }
 
 #[derive(Clone, Debug)]
@@ -1405,8 +1500,21 @@ fn paint(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Pai
     }
     if let Some(home) = &feed.home {
         let mut fields = vec!["coverage unresolved".to_owned()];
-        if feed.selected_author.is_some() && feed.author_ended {
-            fields.push("author ended".into());
+        if feed.selected_author.is_some() {
+            fields.push(
+                if feed.author_ended {
+                    "author ended"
+                } else if feed.author_pending {
+                    if feed.author_admitted {
+                        "author pending"
+                    } else {
+                        "author attempt"
+                    }
+                } else {
+                    "author EOSE"
+                }
+                .into(),
+            );
         }
         if home.list_id.is_none() {
             fields.push("list pending".into());
@@ -1426,7 +1534,14 @@ fn paint(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Pai
                 && feed.ended_sources.is_empty()
                 && !(feed.selected_author.is_some() && feed.author_ended)
             {
-                fields.push("initial EOSE".into());
+                fields.push(
+                    if feed.selected_author.is_some() {
+                        "home EOSE"
+                    } else {
+                        "initial EOSE"
+                    }
+                    .into(),
+                );
             }
             if !home.skipped.is_empty() {
                 fields.push(format!("skipped {}", home.skipped.len()));
@@ -1448,13 +1563,15 @@ fn paint(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Pai
             fields[0] = "! unresolved".into();
             continuity = fields.join(" ");
         }
-        if continuity.chars().count() > width && feed.selected_author.is_some() && feed.author_ended
-        {
+        if continuity.chars().count() > width && feed.selected_author.is_some() {
             fields = fields
                 .into_iter()
                 .map(|field| {
                     field
                         .replace("author ended", "author end")
+                        .replace("author pending", "a pending")
+                        .replace("author attempt", "a attempt")
+                        .replace("author EOSE", "a EOSE")
                         .replace("skipped ", "skip ")
                 })
                 .collect();
@@ -1731,14 +1848,22 @@ fn paint(feed: &View, thread: Option<&View>, columns: usize, rows: usize) -> Pai
                 .find(|label| whole_field_fits(label, columns))
                 .unwrap_or_default()
             }
+        } else if is_secondary && feed.selected_author.is_some() {
+            author_status(feed, view, columns)
         } else if columns < 35 || rows < 7 {
             let source_view = if feed.home.is_some() { feed } else { view };
             let notice = if source_view.retry_exhausted && feed.home.is_none() {
                 "Retry limit"
             } else if !source_view.ended_sources.is_empty() {
                 "Source ended"
-            } else if feed.selected_author.is_some() && feed.author_ended {
-                "Author ended"
+            } else if feed.selected_author.is_some() {
+                if feed.author_ended {
+                    "Author ended"
+                } else if feed.author_pending {
+                    "Author pend"
+                } else {
+                    "Author EOSE"
+                }
             } else if let Some(home) = &feed.home {
                 if home.list_id.is_none() {
                     "List pending"
@@ -2973,6 +3098,162 @@ mod tests {
     }
 
     #[test]
+    fn author_pending_eose_and_skips_survive_local_denials_and_primary_eose() {
+        let rows = notes();
+        let mut projection = Projection::default();
+        *projection.view.borrow_mut() = home_for_author(&rows);
+        projection.view.borrow_mut().open_author();
+        let generation = projection.view.borrow().secondary_generation;
+        projection
+            .author_update(crate::author::Update::Report(
+                generation,
+                crate::author::Phase::Pending,
+                2,
+                "Author source pending".into(),
+            ))
+            .unwrap();
+        projection.view.borrow_mut().status = "live eose healthy primary".into();
+        Keys::default().consume(b"ua", &mut projection.view.borrow_mut());
+        for (columns, lines) in [(120, 28), (80, 24), (32, 10), (13, 8)] {
+            let view = projection.view.borrow();
+            let text = String::from_utf8(frame(&view, columns, lines)).unwrap();
+            assert!(
+                text.contains(if columns == 13 {
+                    "Author pend"
+                } else {
+                    "Author pending"
+                }),
+                "{text}"
+            );
+            assert!(!text.contains("Initial EOSE"));
+            if columns >= 32 {
+                assert!(
+                    text.contains("skip 2") || text.contains("skipped 2 inputs"),
+                    "{text}"
+                );
+            }
+            assert!(text.contains("q quit"));
+        }
+        projection
+            .author_update(crate::author::Update::Report(
+                generation,
+                crate::author::Phase::Eose,
+                2,
+                "Author source eose".into(),
+            ))
+            .unwrap();
+        let text = String::from_utf8(frame(&projection.view.borrow(), 80, 24)).unwrap();
+        assert!(
+            text.contains("Author EOSE") && text.contains("home EOSE"),
+            "{text}"
+        );
+        projection
+            .author_update(crate::author::Update::Ended(
+                generation,
+                "Author source closed".into(),
+            ))
+            .unwrap();
+        projection
+            .author_update(crate::author::Update::Report(
+                generation,
+                crate::author::Phase::Pending,
+                0,
+                "late pending".into(),
+            ))
+            .unwrap();
+        assert!(projection.view.borrow().author_ended);
+        assert_eq!(projection.view.borrow().author_skipped, 2);
+        assert!(
+            !projection
+                .view
+                .borrow()
+                .secondary
+                .as_ref()
+                .unwrap()
+                .status
+                .contains("late pending")
+        );
+    }
+    #[test]
+    fn author_hint_is_home_only_exact_and_does_not_change_narrow_priorities() {
+        let rows = notes();
+        let mut home = home_for_author(&rows);
+        assert_eq!(
+            shortcuts(&home, &home, 119),
+            "j/k ↑/↓ move · Enter replies · n nested · g newest · q quit · v full · [/] pages · u author"
+        );
+        assert_eq!(
+            shortcuts(&home, &home, 79),
+            "q quit j/k move [/] pages t replies n nested g newest v full u author"
+        );
+        for (width, expected) in [
+            (
+                62,
+                "q quit j/k move [/] pages t replies n nested g newest v full",
+            ),
+            (55, "q quit j/k move [/] pages t replies n nested g newest"),
+            (12, "q quit · j/k"),
+        ] {
+            assert_eq!(shortcuts(&home, &home, width), expected);
+        }
+        for selected in [None, Some("f".repeat(64))] {
+            home.selected = selected;
+            assert!(!shortcuts(&home, &home, 119).contains("u author"));
+        }
+        let mut ordinary = View::default();
+        ordinary.retained_timeline(&page(&rows));
+        assert!(!shortcuts(&ordinary, &ordinary, 119).contains("u author"));
+        home.selected = Some(rows[0].as_event().id.clone());
+        home.open_author();
+        assert!(!shortcuts(&home, home.active_child().unwrap(), 119).contains("u author"));
+    }
+    #[test]
+    fn author_back_commits_fallback_and_new_identity_resets_scroll() {
+        use nostr::prelude::{EventBuilder, FinalizeEvent, Keys as NostrKeys, Kind, Timestamp};
+        let key = NostrKeys::generate();
+        let make = |time, content: String| {
+            VerifiedEvent::try_from(
+                serde_json::from_value::<applecider::event::Event>(
+                    serde_json::to_value(
+                        EventBuilder::new(Kind::TextNote, content)
+                            .custom_created_at(Timestamp::from_secs(time))
+                            .finalize(&key)
+                            .unwrap(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let a = make(100, "newest".into());
+        let b = make(90, "selected".into());
+        let c = make(70, "line\n".repeat(500));
+        let nearer = make(80, "later nearer".into());
+        let mut view = home_for_author(&[a.clone(), b, c.clone()]);
+        view.move_by(1);
+        view.open_author();
+        view.retained_timeline(&page(&[a.clone(), c.clone()]));
+        view.close_secondary();
+        assert_eq!(view.selected.as_deref(), Some(c.as_event().id.as_str()));
+        Keys::default().consume_sized(b"vJJ", &mut view, 80);
+        let offset = view.note_offset;
+        assert!(offset > 0);
+        view.retained_timeline(&page(&[a.clone(), nearer.clone(), c.clone()]));
+        assert_eq!(view.selected.as_deref(), Some(c.as_event().id.as_str()));
+        assert_eq!(
+            view.note_offset, offset,
+            "later nearer row stole full-note scroll"
+        );
+        view.retained_timeline(&page(&[a, nearer.clone()]));
+        assert_eq!(
+            view.selected.as_deref(),
+            Some(nearer.as_event().id.as_str())
+        );
+        assert_eq!(view.note_offset, 0, "changed identity kept prior scroll");
+    }
+
+    #[test]
     fn author_action_requires_exact_current_verified_selection() {
         let rows = notes();
         for selected in [None, Some("f".repeat(64))] {
@@ -3051,7 +3332,12 @@ mod tests {
         let current = projection.view.borrow().secondary_generation;
         assert_ne!(first, current);
         projection
-            .author_update(crate::author::Update::Status(first, "stale".into()))
+            .author_update(crate::author::Update::Report(
+                first,
+                crate::author::Phase::Pending,
+                0,
+                "stale".into(),
+            ))
             .unwrap();
         projection
             .author_update(crate::author::Update::Page(first, key.clone(), page(&[])))
@@ -3080,7 +3366,12 @@ mod tests {
                 .contains("stale")
         );
         projection
-            .author_update(crate::author::Update::Status(current, "current".into()))
+            .author_update(crate::author::Update::Report(
+                current,
+                crate::author::Phase::Pending,
+                0,
+                "current".into(),
+            ))
             .unwrap();
         assert_eq!(
             projection.view.borrow().secondary.as_ref().unwrap().status,
