@@ -1722,6 +1722,16 @@ impl Keys {
     }
 }
 
+fn paint_input_frame(
+    mouse: &mut mouse::Mouse,
+    feed: &View,
+    child: Option<&View>,
+    size: (usize, usize),
+) -> Painted {
+    mouse.invalidate();
+    paint(feed, child, size.0, size.1)
+}
+
 struct InputFrame<'a> {
     rendered: Option<((usize, usize), u64)>,
     pending: bool,
@@ -1745,6 +1755,19 @@ fn consume_input(
         if matches!(byte, 3 | 4) {
             return keys.consume_sized(&[byte], view, size.0);
         }
+        if view.editor.as_ref().is_some_and(Editor::raw_sequence) {
+            if !ordinary.is_empty() {
+                if keys.consume_sized(&ordinary, view, size.0) {
+                    return true;
+                }
+                ordinary.clear();
+            }
+            mouse.cancel();
+            if keys.consume_sized(&[byte], view, size.0) {
+                return true;
+            }
+            continue;
+        }
         if byte == 7 {
             if !ordinary.is_empty() {
                 if keys.consume_sized(&ordinary, view, size.0) {
@@ -1764,6 +1787,19 @@ fn consume_input(
             }
             ordinary.clear();
         }
+        if view.editor.as_ref().is_some_and(Editor::raw_sequence) {
+            if !ordinary.is_empty() {
+                if keys.consume_sized(&ordinary, view, size.0) {
+                    return true;
+                }
+                ordinary.clear();
+            }
+            mouse.cancel();
+            if keys.consume_sized(&[byte], view, size.0) {
+                return true;
+            }
+            continue;
+        }
         let stamp = (!pending
             && rendered == Some((size, view.generation))
             && view.editor.as_ref().is_none_or(Editor::permits_mouse))
@@ -1773,7 +1809,22 @@ fn consume_input(
         });
         match mouse.feed(byte, stamp) {
             mouse::Input::Byte(byte) => ordinary.push(byte),
-            mouse::Input::Keys(bytes) => ordinary.extend(bytes),
+            mouse::Input::Keys(bytes) => {
+                if bytes == [27] {
+                    if !ordinary.is_empty() {
+                        if keys.consume_sized(&ordinary, view, size.0) {
+                            return true;
+                        }
+                        ordinary.clear();
+                    }
+                    if keys.consume_sized(&bytes, view, size.0) {
+                        return true;
+                    }
+                    keys.escape(view);
+                } else {
+                    ordinary.extend(bytes);
+                }
+            }
             mouse::Input::Pending => {}
             mouse::Input::Press { column, row } => {
                 if !ordinary.is_empty() {
@@ -1924,12 +1975,12 @@ async fn interact(
                 if !view.cached && (view.thread.is_some() || view.secondary.is_some()) {
                     // Early input may select a thread before terminal entry completes.
                     // Paint the feed first, then redraw the selection without another key.
-                    let painted = paint(&view, None, size.0, size.1);
+                    let painted = paint_input_frame(&mut mouse, &view, None, size);
                     hits = painted.hits;
                     pending = Some((painted.bytes, true));
                     rendered = None;
                 } else {
-                    let painted = paint(&view, view.active_child(), size.0, size.1);
+                    let painted = paint_input_frame(&mut mouse, &view, view.active_child(), size);
                     hits = painted.hits;
                     pending = Some((painted.bytes, !view.cached));
                     rendered = Some((size, generation));
@@ -2732,6 +2783,92 @@ mod tests {
             rx.try_recv().unwrap(),
             crate::thread::Command::Open { .. }
         ));
+    }
+
+    #[test]
+    fn mouse_report_cannot_rebind_after_two_repaints_without_input() {
+        let mut view = View::default();
+        view.timeline(&page(&notes()));
+        let generation = view.generation;
+        let selected = view.selected.clone();
+        let mut keys = Keys::default();
+        let mut mouse = mouse::Mouse::default();
+        let first = paint_input_frame(&mut mouse, &view, None, (120, 28));
+        consume_input(
+            b"\x1b[<0;",
+            &mut keys,
+            &mut mouse,
+            &mut view,
+            (120, 28),
+            InputFrame {
+                rendered: Some(((120, 28), generation)),
+                pending: false,
+                hits: &first.hits,
+            },
+        );
+        paint_input_frame(&mut mouse, &view, None, (119, 28));
+        let again = paint_input_frame(&mut mouse, &view, None, (120, 28));
+        consume_input(
+            b"23;9M",
+            &mut keys,
+            &mut mouse,
+            &mut view,
+            (120, 28),
+            InputFrame {
+                rendered: Some(((120, 28), generation)),
+                pending: false,
+                hits: &again.hits,
+            },
+        );
+        assert_eq!(view.selected, selected);
+    }
+
+    #[test]
+    fn mouse_hit_limit_covers_fifty_unicode_note_previews() {
+        use nostr::prelude::{EventBuilder, FinalizeEvent, Keys as NoteKeys, Kind, Timestamp};
+        let keys = NoteKeys::generate();
+        let events = (0..50)
+            .map(|i| {
+                let note = EventBuilder::new(Kind::TextNote, "界a".repeat(512))
+                    .custom_created_at(Timestamp::from_secs(100 + i))
+                    .finalize(&keys)
+                    .unwrap();
+                VerifiedEvent::try_from(
+                    serde_json::from_value::<applecider::event::Event>(
+                        serde_json::to_value(note).unwrap(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let timeline = page(&events);
+        let expected = timeline.events[1].as_event().id.clone();
+        let mut view = View::default();
+        view.timeline(&timeline);
+        let painted = paint(&view, None, 120, 300);
+        assert_eq!(painted.hits.len(), 150);
+        assert!(
+            painted
+                .hits
+                .iter()
+                .all(|hit| hit.row < 298 && hit.end <= 119)
+        );
+        let generation = view.generation;
+        let painted = paint(&view, None, 120, 28);
+        consume_input(
+            b"\x1b[<0;24;9M",
+            &mut Keys::default(),
+            &mut mouse::Mouse::default(),
+            &mut view,
+            (120, 28),
+            InputFrame {
+                rendered: Some(((120, 28), generation)),
+                pending: false,
+                hits: &painted.hits,
+            },
+        );
+        assert_eq!(view.selected.as_ref(), Some(&expected));
     }
 
     fn draft_editor() -> Editor {

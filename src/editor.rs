@@ -84,6 +84,10 @@ impl Editor {
         self.pasted || self.edit.is_some() && self.prefix != 0
     }
 
+    pub fn raw_sequence(&self) -> bool {
+        self.pasted || self.control || self.prefix != 0
+    }
+
     pub fn permits_mouse(&self) -> bool {
         !self.active() && !self.pasted && !self.control && self.prefix == 0
     }

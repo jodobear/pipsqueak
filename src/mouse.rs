@@ -16,6 +16,7 @@ pub(super) struct Mouse {
     bytes: Vec<u8>,
     first: Option<Stamp>,
     malformed: bool,
+    legacy_remaining: usize,
 }
 impl Mouse {
     pub fn idle(&self) -> bool {
@@ -28,8 +29,22 @@ impl Mouse {
         self.bytes.clear();
         self.first = None;
         self.malformed = false;
+        self.legacy_remaining = 0;
+    }
+    pub fn invalidate(&mut self) {
+        self.first = None;
     }
     pub fn feed(&mut self, byte: u8, stamp: Option<Stamp>) -> Input {
+        if !self.idle() && self.first != stamp {
+            self.invalidate();
+        }
+        if self.legacy_remaining > 0 {
+            self.legacy_remaining -= 1;
+            if self.legacy_remaining == 0 {
+                self.reset();
+            }
+            return Input::Pending;
+        }
         if byte == 27 {
             let prior = if self.bytes.len() < 3 {
                 self.bytes.clone()
@@ -47,6 +62,12 @@ impl Mouse {
         }
         if self.idle() {
             return Input::Byte(byte);
+        }
+        if self.bytes.len() == 2 && byte == b'M' {
+            self.bytes.push(byte);
+            self.legacy_remaining = 3;
+            self.invalidate();
+            return Input::Pending;
         }
         if self.bytes.len() < 3 {
             let expected = if self.bytes.len() == 1 { b'[' } else { b'<' };
@@ -104,6 +125,9 @@ impl Mouse {
     // Only an ambiguous ordinary Escape prefix returns to the keyboard parser.
     // Recognized mouse reports remain inert during editing across timer ticks.
     pub fn expire(&mut self, editing: bool) -> Vec<u8> {
+        if self.legacy_remaining > 0 {
+            return Vec::new();
+        }
         if editing && self.bytes.starts_with(b"\x1b[<") {
             return Vec::new();
         }
