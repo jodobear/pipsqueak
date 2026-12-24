@@ -2541,6 +2541,54 @@ mod tests {
     }
 
     #[test]
+    fn mouse_pending_frame_alone_blocks_selection() {
+        let rows = page(&notes());
+        let mut view = View::default();
+        view.timeline(&rows);
+        let initial = view.selected.clone();
+        let generation = view.generation;
+        let painted = paint(&view, None, 120, 28);
+        let mut keys = Keys::default();
+        let mut mouse = mouse::Mouse::default();
+        consume_input(
+            b"\x1b[<0;23;9M",
+            &mut keys,
+            &mut mouse,
+            &mut view,
+            (120, 28),
+            InputFrame {
+                rendered: Some(((120, 28), generation)),
+                pending: true,
+                hits: &painted.hits,
+            },
+        );
+        assert_eq!(
+            view.generation, generation,
+            "pending test must not change generation"
+        );
+        assert_eq!(
+            view.selected, initial,
+            "pending output alone must reject a click"
+        );
+        consume_input(
+            b"\x1b[<0;23;9M",
+            &mut keys,
+            &mut mouse,
+            &mut view,
+            (120, 28),
+            InputFrame {
+                rendered: Some(((120, 28), generation)),
+                pending: false,
+                hits: &painted.hits,
+            },
+        );
+        assert_eq!(
+            view.selected.as_deref(),
+            Some(rows.events[1].as_event().id.as_str())
+        );
+    }
+
+    #[test]
     fn mouse_inside_configured_idle_paste_or_editor_is_inert() {
         let mut view = View {
             cached: true,

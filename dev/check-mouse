@@ -86,8 +86,9 @@ async def one_case(command, out, mode):
                           observed_selected_prefix=screen.row_text(screen.grid[1]).split('selected ')[1].split()[0])
             # A later keyboard movement is the input-consumption barrier. Every
             # inert report must leave the second ID selected before that movement.
-            case.tty.send(b'\x1b[<0;qt;999M\x1b[M t$\x1b[<64;23;9M'
-                          b'\x1b[<0;23;9mk')
+            column, row = body_point(screen, notes[2])
+            case.tty.send(b'\x1b[<0;qt;999M\x1b[M t$'
+                          + f'\x1b[<64;{column};{row}M\x1b[<0;{column};{row}mk'.encode())
             await case.wait(lambda: selected(screen, notes[0], mode == 'editor'), 'inert reports then keyboard first')
             require(len(case.relay.requests) == requests, 'mouse activated remote demand')
             await case.finish()
