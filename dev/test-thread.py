@@ -265,6 +265,10 @@ class SixthFeedChecks(unittest.TestCase):
         screen.grid[0] = [Cell() for _ in range(121)]
         put(0, 0, 'Inert thread')
         self.assertIsNone(acceptance.initial_feed_kind(screen, event))
+        for label in ('Inert feed', 'Inert model feed'):
+            screen.grid[0] = [Cell() for _ in range(121)]
+            put(0, 0, label)
+            self.assertEqual(acceptance.initial_feed_kind(screen, event), 'legacy')
 
     def test_sixth_identity_and_own_style_are_required(self):
         screen = Screen(29, 121)

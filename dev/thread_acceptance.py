@@ -229,7 +229,7 @@ class ThreadCase(i1.Case):
 
 def initial_feed_kind(screen, event):
     header = screen.row_text(screen.grid[0]).rstrip()
-    if header == 'Inert feed':
+    if header in ('Inert feed', 'Inert model feed'):
         try:
             row, _ = screen.token(event['content'])
             metadata = screen.row_text(screen.grid[row - 1]) if row else ''
