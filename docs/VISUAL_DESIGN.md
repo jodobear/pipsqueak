@@ -71,25 +71,15 @@ changes.
 
 ## Identities and signing
 
-See [signer lifecycle](ARCHITECTURE.md#identities-and-external-signers). Show active identity
-separately from feed owner; public key proves no ownership. Before contact show expected signer
-account/destinations. Review exact author, target/event and signer. Report pending/refused/timeout
-or Signed, unpublished. Publication separate. Switching offers Stay/Discard until saving exists,
-then save under original profile; never move drafts implicitly.
+- [Signer/session rules](ARCHITECTURE.md#identities-and-external-signers). Show identity separately from feed owner; complete review before signing, publication separate.
 
 ## Offline writer
 
-Proposed New draft/Drafts without feed/account. Multiline plain text, undo/redo, paste, resize-safe
-source/cursor. Explicit save first, visible save state and retry; failed save stays open. Draft list
-by first nonblank line/edit time; confirm discard. Add autosave only with crash/revision recovery.
-This differs from fixture browsing and current 256-byte single-line export.
+- [Writer outcomes](PRODUCT.md#delivery-priorities), [draft persistence](STORAGE.md#drafts). Full-width text; footer shows save state and editor actions. Preserve cursor on resize.
 
 ## Keep and revisit
 
-Proposed Library: bookmark retains reference, highlight retains selected excerpt/source/range across
-reflow, Keep offline retains chosen text with media separate. Missing text asks before lookup.
-Private on-device by default; independent removal, explicit partial save such as text saved/image
-missing. No refresh on open. [Storage](STORAGE.md) owns persistence details.
+- [Library data/lifetimes](STORAGE.md#what-goes-where). Distinguish reference, excerpt and saved copy. Display partial saves and missing text without implicit lookup.
 
 ## Markdown and preview
 
@@ -98,15 +88,11 @@ nothing. On failure retain source. Sign actual outgoing text, not styled renderi
 
 ## Scheduled posts
 
-After immediate publication: show exact revision, author, destinations, date/time/zone. Initially
-app must run online. Review/reschedule/cancel; edits need fresh approval. Missed time offers manual
-review, no silent late send; uncertain delivery differs from waiting.
+- [Dispatch/recovery rules](ARCHITECTURE.md#drafts-and-scheduled-publishing). Show revision, identity, destinations, local time/zone, pending/missed/unknown outcome; Review, Reschedule, Cancel.
 
 ## Sources and offline status
 
-Sources names endpoints/roles and explicit tests; Library names on-device availability. Failure
-names affected service, keeps saved content usable. Offline has no retry. See [source
-policy](STORAGE.md#sources).
+- [Source policy](STORAGE.md#sources). Sources lists endpoints/results; Library lists on-device content. Name failed service; keep saved content readable.
 
 ## Recipes
 
@@ -116,10 +102,7 @@ acquire grants. Defer shared queries/multi-view orchestration.
 
 ## Dictation
 
-Explicit start/stop with host/transcription destination/time visible. Local recognizer required
-Offline; no silent host switch. Result editable, concurrent typing preserved; late results bound to
-original draft. Cancel recording/result only, discard audio, never interpret speech as
-commands/approval. Existing unsigned editor limit remains 256 UTF-8 bytes.
+- [Host ownership](ARCHITECTURE.md#later-reader-workflows). Show capture/transcription destination and elapsed time; explicit start/stop/cancel. Result editable; no speech-triggered commands/approval. Local recognizer required Offline; no silent host switch. Preserve concurrent text; retain 256-byte unsigned-editor limit.
 
 ## Future social view
 

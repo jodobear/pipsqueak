@@ -4,53 +4,43 @@
 pipsqueak --offline "$PRIVATE_GENERATION" --tui
 ```
 
-This first reader accepts an already prepared, trusted, private and immutable
-single-author fixture generation. It is not a public backup exchange or a home
-save command. It creates no file, source grant, refresh, discovery or export.
-Do not combine it with author/home selectors, sources, timeout, history,
-checkpoint, reconnect, draft or save options. No dummy relay is needed.
+## Preconditions
 
-The directory contains `state`, an unchanged SDK version 1 checkpoint, and
-`metadata.json`. Both must be private regular files in a private directory. For example, use
-mode 0700 for the directory and 0600 for both files. No group or other permission
-bits are allowed; owner-only read-only files also work.
-Metadata is at most 64 KiB; state is at most 16 MiB and 65,536 retained events.
-Named/open file and directory identities, original bytes, SHA256 and revision
-are checked before and after the SDK path loader, then before terminal setup.
-An observed change refuses presentation. These checks do not authenticate the
-metadata or provide atomicity against an untrusted concurrent writer. The caller
-must keep the generation trusted and immutable throughout the session.
+- Prepared, trusted, private, immutable single-author generation. Not backup exchange, Home save or writable Library.
+- No creation, export, refresh, discovery or network grant. No dummy relay.
+- Refuse selectors, sources, timeout, history, checkpoint, reconnect, draft/save options.
+- Caller must keep generation immutable throughout session. Identity/digest checks detect observed changes, not authenticate metadata or defeat untrusted concurrent writers.
 
-Metadata `fixture_version` is 0. Required fields are `binding`, `owner`, `authors`,
-`saved_at`, `time_basis`, `stale`, `network_permission`, `coverage` and `gaps`.
-Binding contains exactly `name`, `device`, `inode`, `sha256` and `revision`.
-The name is `state`. Its identity and digest must match the opened generation.
-Copying the directory does not preserve that identity. This reader never rebinds
-it. The owner is one valid lowercase hex public key; authors is exactly `[owner]`.
-Every retained kind-1 row must stay inside that scope. Profiles and saved relay
-sightings grant no current evidence or contact permission.
+## Files and metadata
 
-`saved_at` is a positive integer. `time_basis` states what that time represents;
-it does not establish freshness or a completed network sync. `stale` is true and
-`network_permission` is false. Coverage is `unknown` with no gap records, or
-`unresolved` with up to 1,000 original version-1 records. Gap queries retain the
-same author and kind, original bounded interval and explicit saved loopback primary.
-The saved-time basis must include a non-whitespace character with positive
-display width. Invisible-only labels are refused. Saved primaries are descriptive only. Unknown fields, policies, malformed scalar
-types, positional arrays, duplicate fields and duplicate canonical gaps refuse.
+| Input | Required value/bound |
+|---|---|
+| Directory/files | Private directory and regular `state`/`metadata.json`; e.g.0700/0600; no group/other bits, owner-read-only allowed |
+| State | Unchanged SDK v1 checkpoint; ≤16MiB,65,536 retained events |
+| Metadata | ≤64KiB, `fixture_version:0`; exact objects, no unknown/duplicate fields, positional arrays or malformed types |
+| `binding` | Exactly name/device/inode/sha256/revision; name=`state`, matches opened identity/bytes/revision; copies refuse, never rebound |
+| `owner`, `authors` | Valid lowercase hex key, exactly `[owner]`; every retained kind-1 row inside scope |
+| `saved_at`, `time_basis` | `saved_at`: positive integer; `time_basis`: string with non-whitespace positive-width content; neither proves freshness/sync |
+| `stale`, `network_permission` | `true`, `false` |
+| `coverage`, `gaps` | unknown with no gaps, or unresolved with ≤1,000 original v1 records |
+| Gap queries | Same author/kind, original bounded interval, saved explicit loopback primary; duplicate canonical gaps refuse |
 
-Use `j`/`k`, `[`/`]`, `g`, `v`, full-note `J`/`K`, then `q`. Selection and local
-pages use retained verified rows. Conversations, history, another author and
-drafts remain unavailable. At 13×8, `! unknown` or `! unresolved` preserves the
-coverage policy; `stale gN` gives the exact gap count. Saved time/basis remain on
-the wide status row after local movement. Fields that do not fit are omitted
-whole. Smaller grids may not fit every notice. Resize before interpreting them.
+- Named/open file and directory identity, original bytes, SHA256/revision checked around SDK loader and before terminal setup; observed change refuses presentation.
+- Saved profiles/sightings/primaries are descriptive, not current evidence or permission.
 
-Run `python3 -B dev/test-offline.py` and `python3 -O -B dev/test-offline.py`
-for altered observation controls. Run `python3 -B dev/check-offline --binary target/debug/pipsqueak --out NEW_DIRECTORY`,
-then repeat with `-O` and another directory. The check prepares only synthetic
-private fixtures. It verifies exact retained IDs, paging, local-only actions,
-full-note return, narrow resizing, refusals before alternate screen, unchanged
-input bytes and terminal/process cleanup. Separate connection-observer checks
-are required to establish zero DNS/connect attempts; absence of a relay receipt
-alone cannot prove that boundary.
+## Browse
+
+- `j/k`, `[/]`, `g`, `v`, full-note `J/K`, `q`. Verified local rows only.
+- No conversations, other authors, history or drafts.
+- At13×8: `! unknown`/`! unresolved`, `stale gN` exact gap count. Wide status retains saved time/basis after movement.
+- Omit fields whole when too narrow; resize before interpreting missing notices.
+
+## Verify
+
+```sh
+python3 -B dev/test-offline.py
+python3 -B dev/check-offline --binary BINARY --out NEW_DIRECTORY
+```
+
+- Repeat with `-O` and fresh output directory; [select Cargo binary](terminal-checks.md#build-and-run).
+- Separate resolver/connect observer required for zero-contact proof; absent relay receipt alone is insufficient.
