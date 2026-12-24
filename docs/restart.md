@@ -145,14 +145,15 @@ Any future attempt needs a new grant.
 
 Run from the repository root with the pinned toolchain. Use synthetic local
 state and owned loopback peers; no public relay or real keys are needed.
+Build and select `BINARY` using [Cargo JSON](terminal-checks.md). The output
+directory must be new.
 
 ```sh
 cargo test --locked --test headless checkpoint_
 python3 -B dev/check-restart --out NEW_PRIVATE_DIR -- BINARY
 ```
 
-Build and select `BINARY` using [Cargo JSON](terminal-checks.md). The output
-directory must be new. A failed check exits nonzero; inspect its diagnostics
+A failed check exits nonzero; inspect its diagnostics
 before removing owned scratch. Native CI and committed SDK replay include
 these checks. Keep live save/restore observations separate from proof of durable
 storage after abrupt termination; the failure limits above still apply.
