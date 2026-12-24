@@ -1,3 +1,5 @@
+//! Pipsqueak TUI integration example, not a standalone SDK or portable-core example.
+//! Requires this app's native terminal/runtime dependencies.
 //! Call the public terminal entry point directly, independently of CLI routing.
 use pipsqueak::{Config, Result, load_cache, run_tui};
 

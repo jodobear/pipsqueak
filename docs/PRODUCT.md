@@ -27,6 +27,10 @@ the next reader feature.
 
 ### Terminal reader
 
+These rows are acceptance targets, including behavior already implemented.
+Compare the existing checks with each row; deliver only missing behavior or
+presentation improvements.
+
 | Reader action | Visible result | Failure and cleanup to test |
 |---|---|---|
 | 1. Read an older Home note during arrivals | [Read](VISUAL_DESIGN.md#reader-baseline) shows new notes beside the feed name. The selected note stays in place until an explicit jump. | On eviction, explain the fallback. Quit during arrivals and restore the terminal. |
