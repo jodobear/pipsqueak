@@ -7,7 +7,38 @@ with one more home arrival.
 These are proposals with synthetic names and data. The study makes no requests
 and saves nothing. See [current controls](../README.md#terminal-feed).
 
-## One feed, three layouts
+## Reader with optional detail
+
+**Next study.** Start in Read with a short action bar. Keep active filters,
+arrivals, failures and gaps visible. Put occasional actions in Commands.
+
+Try **Details** before adding a global Normal/Advanced switch. Open it for
+one note (Esc closes) or pin it to follow selection in Read or Scan. Keep
+layout and pin per feed for the session. On narrow screens, collapse the
+pin to a button. Reopen below the note on demand. Restore it when space
+returns. If focus loses its pane, return focus to the note.
+
+Preserve selection, pending arrivals, keys and permissions. Changing
+presentation never starts a request, marks notes read or adds a Back step.
+Consider presets only if readers repeatedly change several settings together.
+
+## Unified reading flow
+
+Navigate to a feed, read, explore an author or conversation, then return to
+the retained note and visible row. Following, selected sources, Latest,
+Trending and saved feeds should share this flow as they become available.
+Keep source scope beside the feed name. Recovery belongs beside the failure.
+
+Keep author key and age legible in the default row. Offer Read and Scan per
+feed. Keep the sidebar short; put named feeds and deeper tools behind an
+explicit expansion. Details adds evidence without changing the feed.
+Future compose, react and message actions use the same contextual commands,
+with audience and targets explicit before submission.
+
+## Current study
+
+The [prototype](design-study.html) still treats Inspect as a third layout.
+Use it to evaluate the contents of Details. Pinning is a proposal.
 
 ![Inspect explains the selected note beside the feed](tui/inspect.png)
 
@@ -17,9 +48,7 @@ and saves nothing. See [current controls](../README.md#terminal-feed).
 | [Scan](tui/scan.png) | Align age, author and one-line excerpt. Preview the selection below. | Long text never pushes the next row away. |
 | [Inspect](tui/inspect.png) | Explain the match. Separate configured sources from observed relays. | Show unknowns. Never fetch on focus. Move details below on narrow screens. |
 
-Give each feed its own layout. Try Narrow and Monochrome independently.
-Reset study restores defaults. Keep appearance, named filters and source
-permissions separate. A preset cannot grant access.
+Try Narrow and Monochrome independently. Reset study restores defaults.
 
 ## Components
 
@@ -52,6 +81,42 @@ Leave Super to the desktop.
 A left press on summary text only selects. Sidebar and footer clicks are
 proposals. Give every action a keyboard path. Ignore hover and stale clicks.
 
+## What to try first
+
+| Reader task | Adaptation |
+|---|---|
+| Catch up | Borrow [Grimoire’s held arrivals](https://github.com/purrgrammer/grimoire/blob/55481f35bfd69c87aac5e652d98f7d6f45d5c732/src/components/ReqViewer.tsx#L1092-L1150). Show “4 new” until the reader jumps to newest. Keep list refresh separate. |
+| Explain a note | Combine [noStrudel’s event inspector](https://github.com/hzrd149/nostrudel/blob/c42f6567728b7d200f14316e7d76c0ff51dd47b0/src/components/debug-modal/index.tsx) with [Grimoire’s relay status](https://github.com/purrgrammer/grimoire/blob/55481f35bfd69c87aac5e652d98f7d6f45d5c732/src/components/ReqViewer.tsx#L1480-L1610). Show the match reason first, then source evidence and IDs. |
+| Follow a conversation | Adapt [noStrudel’s folding](https://github.com/hzrd149/nostrudel/blob/c42f6567728b7d200f14316e7d76c0ff51dd47b0/src/views/thread/components/thread-post.tsx#L51-L161). Say “3 loaded replies hidden”. Keep missing parents visible. Expanding local rows requests nothing. |
+| Reuse a filter | Pair [noStrudel’s feed filters](https://github.com/hzrd149/nostrudel/blob/c42f6567728b7d200f14316e7d76c0ff51dd47b0/src/views/home/index.tsx#L24-L100) with [Grimoire’s named queries](https://github.com/purrgrammer/grimoire/blob/55481f35bfd69c87aac5e652d98f7d6f45d5c732/src/components/SpellsViewer.tsx#L229-L319). Try “Following · hide known replies” on retained notes. Show hidden count and Undo. Keep uncertain matches visible. |
+| Find an action | Adapt [Grimoire’s launcher](https://github.com/purrgrammer/grimoire/blob/55481f35bfd69c87aac5e652d98f7d6f45d5c732/src/components/CommandLauncher.tsx#L103-L179). Search eligible actions locally. Show actual keys. Choosing a suggestion previews it; execution stays explicit. Preserve input after errors. |
+
+Test arrivals and Details first. Then folding and named filters. The
+[core](ARCHITECTURE.md#intended-ownership) owns feed rules and evidence.
+Each UI owns presentation. Filters and layouts grant no access.
+
+## Theming
+
+Start with one dark palette. Changing the accent must preserve warnings.
+
+| Role | Starting color |
+|---|---|
+| Background / selected row / divider | `#030404` / `#0C1C16` / `#222A27` |
+| Text / metadata | `#EDF1EF` / `#A0ACA7` |
+| Focus / warning | `#87EAC1` / `#F1BC75` |
+
+Next test terminal defaults, monochrome and an adjustable accent. Preview
+against a selected note and a failed refresh. Offer Apply, Cancel and Reset.
+Allow local role overrides later if presets prove limiting. Keep density,
+sidebar, keys and media policy separate. Skip scripts and per-widget skins.
+
+Allow bounded appearance choices for separators, indicators, icon fallback
+and spacing after the palette works. Preserve cell alignment and text
+markers without color. Test contrast in truecolor, reduced-color and
+terminal-default palettes before claiming support. Font choice belongs to
+the terminal host. Remappable keys need conflict detection and matching
+help text. Store preferences only through explicit local settings.
+
 ## Future social view
 
 ![A bounded image and observed activity under the note](tui/social.png)
@@ -69,8 +134,9 @@ unknown. Reading never sends a reaction.
 
 ## Implementation checks
 
-- Start near-black `#030404`, text `#EDF1EF`, metadata `#A0ACA7`, focus
-  `#87EAC1`, warning `#F1BC75`. Keep warnings readable without color.
+- Compare a temporary peek with a pinned pane. In Scan, resize during
+  arrivals, open an author and return. Check event ID, visible row, focus
+  and new count. Repeat without color. Warnings and exit must stay legible.
 - Test [home](home.md), [offline](offline.md) and [terminal behavior](terminal-checks.md)
   during arrivals, resize and eviction. Check glyphs and cleanup in a real terminal.
 - Try existing rendering and input first. Justify a new dependency with the
@@ -80,8 +146,6 @@ unknown. Reading never sends a reaction.
 
 ## References
 
-[noStrudel](https://github.com/hzrd149/nostrudel/blob/c42f6567728b7d200f14316e7d76c0ff51dd47b0/src/components/debug-modal/index.tsx) informs event inspection.
-[Grimoire](https://github.com/purrgrammer/grimoire/blob/55481f35bfd69c87aac5e652d98f7d6f45d5c732/src/components/ReqViewer.tsx#L1092-L1150) separates arrivals from reading.
 [Herdr](https://herdr.dev/tui/docs/configuration/) informs layout choices.
 [Hyprland](https://github.com/hyprwm/Hyprland/blob/main/example/hyprland.lua) informs directional focus.
 [Rex](https://www.superlogical.com/rex/docs/customize/key-sequences) illustrates prefix conflicts.

@@ -33,6 +33,11 @@ Trending over the last 24 hours is a discovery candidate. Define source, time wi
 
 Richer media, animated GIFs and video are later capability-dependent work. Keep text, alt text, links and external playback fallbacks useful. Intended TUI styling starts near-black with restrained accents and clear typography; configurable theming comes later. Basic mouse selection works alongside keyboard navigation. Broader pointer actions remain future work. See the [terminal design study](VISUAL_DESIGN.md) for proposed layouts and controls.
 
+The intended reader starts simple, with optional details and contextual commands.
+Advanced information uses the same navigation and permissions. Evaluate presets
+after individual controls. Theme colors, layout preferences and feed rules remain
+independent. See [UX direction](VISUAL_DESIGN.md#reader-with-optional-detail).
+
 Account/signing integration, DM privacy, media sources, moderation, search and notifications need scoped implementation decisions and acceptance. Public composing/publishing is an intended workflow, not permission for live sends or expanded grants. Reading permission never implies signing, delivery or persistence permission.
 
 ## Product ownership
