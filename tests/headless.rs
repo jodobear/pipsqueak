@@ -3575,10 +3575,10 @@ impl CheckpointDir {
         Self::under(&std::env::temp_dir()).unwrap()
     }
 
-    // Successful gap round trips exercise real pipes and the unchanged 100 ms
+    // Successful gap and two-process round trips use real pipes and the same 100 ms
     // drain bound. Avoid making that success depend on persistent-disk fsync
     // latency when Linux tmpfs is available. All GapRestart cases, including
-    // conflicts, share this fixture. Other checkpoint/failure fixtures still use
+    // conflicts, share this fixture. Ordinary-disk and failure controls still use
     // the ordinary temporary directory. This is not a durability or
     // scheduling guarantee; unsupported or unavailable tmpfs falls back.
     fn gap_fixture() -> Self {
@@ -3666,7 +3666,8 @@ fn gap_fixture_falls_back_without_changing_ordinary_checkpoint_root() {
 
 #[tokio::test]
 async fn checkpoint_two_process_live_restore_keeps_sources_and_fresh_scope() {
-    let directory = CheckpointDir::new();
+    // This checks restored sources/scope, not persistent-disk sync latency.
+    let directory = CheckpointDir::gap_fixture();
     let saved = directory.0.join("saved");
     let cache = Cache::new("");
     let (first, old_url) = listener().await;
