@@ -639,8 +639,14 @@ el('mono').onclick=()=>{term.classList.toggle('mono');render();term.focus({preve
 el('reset').onclick=()=>{initLibrary();term.classList.remove('mono');el('preset').value='Standard';preset('Feed');term.focus({preventScroll:true})}
 function resize(){
   const next=term.clientWidth<=640
+  // A pinned pane changes which commands are available at narrow widths.
+  const action=menu?choices()[cursor][0]:null
   if(next!==small&&current().pin)rail=''
   small=next
+  if(menu){
+    cursor=choices().findIndex(([id])=>id===action)
+    if(cursor<0){menu=false;cursor=0}
+  }
   render()
 }
 preset('Feed')
