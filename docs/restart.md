@@ -1,72 +1,37 @@
 # Local restart checkpoints
 
-Unix loopback callers may restore a local SDK checkpoint instead of importing kind-1
-JSONL cache. Default cache behavior remains unchanged. Choose exactly one input:
+## Save and reopen
 
 ```sh
 pipsqueak --checkpoint-in state-1 --checkpoint-out state-2 \
   --author AUTHOR_HEX --relay ws://127.0.0.1:8080 --timeout-ms 2000
 ```
 
-Public Rust call order is `Config::parse`, then `load_cache(&config)`, then
-`run`, `run_with_commands`, `run_stdout` or `run_tui` with that config/store.
-`load_cache` owns startup bounds and destination preflight. Checkpoint configs
-with an independently injected store bypass that validation and are unsupported.
-Save rechecks the private parent; SDK publication remains authoritative.
+- Unix loopback only. Choose cache or checkpoint input; first save: `--cache notes.jsonl --checkpoint-out state-1`. Optional `--tui`.
+- Fresh output names, trusted private parent e.g.0700; trust every ancestor/owner. Input immutable during load.
+- Rust hosts: `Config::parse` → `load_cache(&config)` → run with same config/store. Injected checkpoint store unsupported; save rechecks parent.
 
-Use `--cache notes.jsonl --checkpoint-out state-1` for the first generation.
-Add `--tui` for terminal use. Each output must be a fresh filename. Provision
-its parent directory privately, mode 0700, and trust its owner and every path
-ancestor. Keep input immutable during load. Checkpoints contain event bodies,
-profiles, relay sightings and rank history. They are trusted local state, not
-an exchange format for untrusted writers. The caller checks a private parent;
-SDK validates a regular input file and re-verifies retained signed events.
-Both input and serialized output are limited to 16 MiB. No automatic parent directories,
-generation rotation, overwrite, migration or background autosave.
+| Boundary | Contract |
+|---|---|
+| Format | Trusted SDK checkpoint, not untrusted exchange; regular input, retained signatures reverified |
+| Size | Input/output≤16MiB, retained rows≤65,536; restored capacity65,536 |
+| Restored data | Revision, admission order, profiles, sightings, hidden cutoffs; oldest excess remembered cutoffs expire beyond65,536 |
+| Permission | Current CLI scope only. Saved routes/hints grant nothing; no cursor/coverage proof. Scope change does not erase stored data. |
+| Publication | Synchronized staging, fresh hard link, directory sync; no overwrite, automatic parent/rotation/migration/autosave |
 
-Startup restores revision, admission order, profile slots, sightings and hidden
-retention cutoffs before contacting relays. More than 65,536 retained rows is
-rejected. Caller capacity is always reset to 65,536, independent of the stored
-capacity. The SDK retains its bounded cutoff policy: an import containing more
-than 65,536 remembered cutoffs expires the oldest excess ranks. No claim of
-unbounded historical rank preservation. Normal Pipsqueak generations already use
-this capacity. Invalid or oversized
-input fails before contact. Only current command-line authors, relays and
-options authorize demand. Restored sources and signed hints never add routes.
-A checkpoint is not consent, network permission, a replay cursor or proof of
-gap coverage. Changing launch scope does not erase retained trusted state;
-current selectors still determine displayed rows and remote requests.
+## Stop and failures
 
-Graceful stop, EOF or handled terminal signal retires secondary/thread readers,
-settles SDK and transport owners, then saves the recovered store before the
-headless `stopped` record. Stop before network admission saves the initial store.
-The TUI restores terminal state after owner teardown and before starting file work.
-Checkpoint save uses the SDK's synchronized staging file, fresh hard-link
-publication and directory sync. Save runs on a blocking worker so pipe draining
-and terminal restoration can progress. Filesystem completion has no wall-clock
-bound. Opt-in save can delay process completion; it does not extend the 100 ms
-pipe output-drain deadline. A save finishing after that deadline cannot emit a
-successful final pipe record. Output failure can race publication: a checkpoint
-may be intact even when the app exits nonzero without `stopped`. Inspect state
-and diagnostics separately. Opt-out runtime and output behavior remain unchanged.
+1. Retire readers and settle owners. Pre-admission stop saves initial store.
+2. TUI restores terminal; blocking worker saves recovered store.
+3. Emit successful headless `stopped` only if save/output complete within pipe deadline.
 
-Save failure exits nonzero and emits no successful `stopped`. A `checkpoint
-published but finalization failed` error means the destination may already exist;
-inspect it before choosing a new generation. Never blindly retry or overwrite.
-If the pipe also fails, stderr reports the pipe failure followed by the
-checkpoint error. The process still exits nonzero without `stopped`.
-Owner/transport failure before recovered-state delivery skips save. Later output
-failure does not undo a published generation. No promise of persistence after abrupt kill,
-machine sleep, host-grant suspension, power loss before successful save, or
-arbitrary filesystem stalls. Existing generation remains untouched.
+- Save has no filesystem wall-clock bound; may delay exit but never extends100ms output deadline.
+- Nonzero exit/missing `stopped` can coexist with published checkpoint. Inspect files and diagnostics separately.
+- Published-but-finalization-failed: destination may exist. Keep prior generation; use fresh destination after inspection. Never blindly retry/overwrite.
+- Pipe error precedes distinct checkpoint error. Owner failure before recovered state skips save; later output failure cannot undo publication.
+- No durability promise after abrupt kill, sleep, grant suspension, power loss or arbitrary filesystem stall.
 
 ## Carry unresolved history across restarts
-
-For loopback history, add `--checkpoint-out state-1 --history-gaps-out gaps-1`
-to a bounded traversal. Use two fresh names in a trusted private directory.
-On restart, supply the same primary relay, author and original query, including
-the original page size. Run these commands from a private directory and stop
-each session after its history summary.
 
 ```sh
 pipsqueak --cache notes.jsonl --checkpoint-out state-1 \
@@ -79,39 +44,22 @@ pipsqueak --checkpoint-in state-1 --history-gaps-in gaps-1 \
   --history-since 99 --history-until 101 --history-page-size 4
 ```
 
-Restore without a repair grant reports each unresolved second as `history-gap` with status `restored`
-and the original exact-second filter. The `history-end` record has end
-`restored`, zero history requests, no primary cursor and `complete: false`.
-The TUI shows the unresolved count. Only current live and profile grants
-apply at startup. Omit manual traversal, repair, request and deadline options
-for a read-only restore. To carry the seconds forward again, add both output options with
-fresh names. A store checkpoint alone carries no gap records.
+- Two fresh destinations, same canonical primary/author/original query/page size. Stop after summary.
+- Read-only restore omits manual/traversal/repair/request/deadline options. Existing live/profile grants still apply.
+- Output: restored gap filters; `history-end` restored, zero history requests, null primary cursor, complete:false. TUI shows count.
+- Store alone contains no gaps. Reported tied seconds survive empty repair/event eviction; no unfinished-traversal recovery or coverage proof.
 
-Each observed gap survives empty repair responses and event eviction.
-This list covers reported tied seconds only. It cannot recover unfinished
-traversal or establish complete coverage.
+| Gap storage | Bound/identity |
+|---|---|
+| `SECOND.json` | ≤1,000 original SDK records,≤16KiB each |
+| `index.json` | ≤64KiB; sorted seconds, canonical primary/exact query, checkpoint filename/device/inode/revision |
+| Copy/mismatch | Refuse before display/contact; trusted-local consistency, not authentication |
 
-Keep each pair immutable. The private directory contains up to 1,000 SDK
-`SECOND.json` files of at most 16 KiB each and a 64 KiB maximum `index.json`.
-The index binds the canonical primary, exact query and sorted seconds to the
-checkpoint filename, device, inode and revision. Copying the checkpoint
-breaks the binding. These checks detect accidental mismatches in trusted
-local storage. They do not authenticate files. Pipsqueak validates the pair
-before showing cached data or opening relays.
-
-The blocking save worker writes gap records first, then the unchanged v1
-checkpoint, then the index. These steps commit separately. A failure can
-leave a partial directory or published checkpoint. Keep the prior pair,
-inspect the error and files, and use fresh destinations for any later save.
-No automatic retry, cleanup or rollback. The pipe deadline still applies.
-Restore queues gap announcements and the summary together. With many gaps
-and long relay URLs these may exceed the 1 MiB queue even with an active
-reader. Use regular-file output for large reports.
+- Save order: records → unchanged v1 checkpoint → index. Separate publications; partial output possible.
+- Keep pair immutable/prior generation. No automatic rollback, cleanup or retry. Both fresh outputs needed to carry gaps forward.
+- Large restored reports/long URLs can exceed1MiB queue even with reader; redirect stdout to regular file.
 
 ### Request one missing second
-
-After inspecting restored gaps, choose one reported second and a currently
-approved non-primary relay. For example, if second 100 was unresolved, run
 
 ```sh
 pipsqueak --checkpoint-in state-1 --history-gaps-in gaps-1 \
@@ -122,38 +70,19 @@ pipsqueak --checkpoint-in state-1 --history-gaps-in gaps-1 \
   --history-requests 1 --history-deadline-ms 4000
 ```
 
-Each `--relay` still grants live and profile reads. Only the explicit repair
-target gets the finite request for the chosen author and second. The saved
-primary and original query must match. No primary traversal, sibling repair
-or automatic retry follows. The saved index grants no permission.
-
-All five repair and budget flags in the last three lines are required.
-The repair size must be 1 through 1,000. The smaller of the current and
-original sizes is the wire hint. The relay may ignore it. Normal request
-and deadline limits apply, including the per-page timeout. A larger request
-budget still allows just one repair. This command works with `--tui`.
-The command line grants that attempt. Omit `--history-manual`.
-
-The chosen job starts `pending`. The summary reports `attempted` after a clean
-page, or an `interrupted` job on stop, deadline or incomplete response.
-The page's SDK cursor can be empty. The job keeps its exact pending filter
-and remains unresolved even after EOSE or new admissions. Other seconds stay
-`restored`. To save events and unresolved work again, add both fresh outputs.
-Any future attempt needs a new grant.
+- All five repair/budget flags required; omit `--history-manual`. Works with TUI.
+- Explicit configured non-primary relay, saved primary/query match. Relay flags still grant live/profile reads.
+- One reported second/request only; no traversal, sibling repair or retry. Index grants nothing.
+- Size1..1000; wire hint=min(current,original), relay may ignore. Existing request/per-page/total deadline bounds apply.
+- Job pending→attempted after clean page; interrupted on stop/deadline/incomplete. Keep exact filter/unresolved even after EOSE/admission/empty cursor. Other gaps restored.
+- Each later attempt needs fresh grant. Save again with both fresh outputs.
 
 ## Executable acceptance
-
-Run from the repository root with the pinned toolchain. Use synthetic local
-state and owned loopback peers; no public relay or real keys are needed.
-Build and select `BINARY` using [Cargo JSON](terminal-checks.md). The output
-directory must be new.
 
 ```sh
 cargo test --locked --test headless checkpoint_
 python3 -B dev/check-restart --out NEW_PRIVATE_DIR -- BINARY
 ```
 
-A failed check exits nonzero; inspect its diagnostics
-before removing owned scratch. Native CI and committed SDK replay include
-these checks. Keep live save/restore observations separate from proof of durable
-storage after abrupt termination; the failure limits above still apply.
+- Owned synthetic loopback; select [Cargo binary](terminal-checks.md#build-and-run), fresh output directory.
+- Inspect failures before owned cleanup. Successful round trip does not prove abrupt-termination durability.

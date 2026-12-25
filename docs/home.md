@@ -46,25 +46,30 @@ Live-primary verified selection plus `u` opens a **new connection to first confi
 disclosing selected key. Exact filter `{"authors":[SELECTED_PUBLIC_KEY],"kinds":[1],"limit":50}`. No
 profile/history/reconnect; selection/mouse/resize/hints grant nothing. Missing/stale ID refuses.
 
-Child starts at chosen retained note, independent selection/pages. Primary progresses in shared
-store. Departure ID, ordering key, anchor/usable screen slot and arrivals survive hidden updates and
-resize. Back commits nearest older retained fallback, else nearest newer, else empty when departed
-note is absent; disclose loss. Temporary disappearance/reappearance before Back preserves original
-intent. After Back later arrivals/re-added authors cannot steal fallback; identity change resets
-scroll.
+### Return and selection
 
-Enter/`t` or `n` uses original first primary socket only:
-`{"#e":[SELECTED_NOTE_ID],"kinds":[1],"limit":50}`. Replies may cross authors. Ended original
-session refuses rather than reconnecting or using sibling. Back leaves thread then author; `g`
-closes both, Home newest, clears arrivals. Old generations inert, including A→B→A.
+| State | Back behavior |
+|---|---|
+| Opening | Start child at chosen retained note; independent selection/pages; primary continues |
+| While away | Freeze departure ID/order key/anchor/usable row and arrivals; transient disappearance does not change intent |
+| Return | Restore retained selection/usable row after resize |
+| Evicted | Disclose loss; nearest older retained, else newer, else empty |
+| After Back | Fallback becomes current intent; later arrivals/re-added authors cannot steal it; identity change resets scroll |
+| `g` | Close author/thread, Home newest, clear arrival count |
 
-Action timeout covers local admission. Accepted author lasts until close/failure; next open waits
-old driver join. Scoped pending/EOSE/ended survives primary updates. Skipped count sums
-dropped/invalid/unmatched/future/undecodable inputs, not missing notes.
+### Replies
 
-Dedicated pool: 65,536-byte message/frame, 100 ms idle, 250 ms close; after cancel observe
-demand-free state ≤500 ms then shutdown/join. KeepingAlive is not ACK; stalled transport may lose
-CLOSE. Main mode limits unchanged.
+- Enter/`t` or `n`: original first primary socket only, `{"#e":[SELECTED_NOTE_ID],"kinds":[1],"limit":50}`; cross-author replies allowed.
+- Original session ended: refuse, no reconnect/sibling fallback.
+- Back leaves thread, then author. Missing/stale selection refuses demand; old callbacks inert, including A→B→A.
+
+### Admission and cleanup
+
+- Action deadline covers local SDK admission. Failed/late/withdrawn stage opens no socket; withdrawal cannot rearm.
+- Accepted author lasts until close/failure. Next open waits driver join; no automatic retry.
+- Scoped pending/EOSE/ended survives primary updates. Skipped=sum of dropped/invalid/unmatched/future/undecodable inputs, not missing notes.
+- Dedicated pool:65,536-byte frame/message,100ms idle,250ms close. After cancel observe demand-free state≤500ms, then shutdown/join.
+- KeepingAlive is not ACK; stalled transport may lose CLOSE. Main limits unchanged.
 
 ## Explicit live-home refresh
 
